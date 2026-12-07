@@ -3030,6 +3030,7 @@ function renderAccountModalPanels(a) {
     <div class="am-table-card">${amModelTable(a)}</div>
   </section>
   <section class="am-panel" data-am-panel="quota">
+    <div class="am-card" style="margin-bottom:14px"><div class="am-card-head"><div><h3 class="am-card-title">保底积分</h3><div class="am-card-sub">触底自动换号</div></div><span class="badge ${a.creditsFloor > 0 && (a.credits.remain <= a.creditsFloor) ? "badge-error" : (a.creditsFloor > 0 ? "badge-active" : "badge-plan")}">${a.creditsFloor > 0 ? (a.credits.remain <= a.creditsFloor ? "已触底" : "保护中") : "未启用"}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>保底积分（credit）</label><input data-am-floor value="${a.creditsFloor || 0}"><span class="hint">剩余积分 ≤ 此值时，执行器返回 429 让 CPA 换号；0 表示不保护。当前剩余 ${amInt(a.credits.remain)}</span></div></div><div class="am-quota-note" style="margin-top:14px">保底只是“停放”：账号不会被禁用，充值后把保底改回 0 或提高保底即可恢复派单。</div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-floor-save>保存保底</button></div></div></div>
     <div class="am-quota-editor">
       <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">Token 限额配置</h3><div class="am-card-sub">账号总额度 + 模型子额度</div></div><span class="badge badge-plan">${amEscape(q.period)}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>账号总额度</label><input data-am-quota-limit value="${q.limit}"><span class="hint">0 表示不限制；当前 ${amQuotaLimitText(q.limit)}</span></div><div class="am-field"><label>重置周期</label>${amSelectHtml("data-am-quota-period", "period", [
         { value: "daily", label: "daily（自然日）" },
@@ -4023,6 +4024,29 @@ document.getElementById("accountModalBody").addEventListener("click", async (e) 
     }
     return;
   }
+  const floorSave = e.target.closest("[data-am-floor-save]");
+  if (floorSave) {
+    const id = state.accountModalId;
+    if (!id) return;
+    const input = document.querySelector("[data-am-floor]");
+    const floor = Math.max(0, Number(input && input.value) || 0);
+    busy(floorSave, true);
+    try {
+      await postManagementJSON("/v0/management/plugins/workbuddy/credits-floor", {
+        auth_index: id,
+        floor
+      });
+      const account = accounts.find((item) => item.id === id);
+      if (account) account.creditsFloor = floor;
+      openAccountModal(id);
+      toast("保底积分已保存", floor > 0 ? `剩余积分 ≤ ${floor} 时自动换号` : "已关闭保底保护");
+    } catch (err) {
+      toast("保存保底失败", err && err.message ? err.message : String(err));
+    } finally {
+      busy(floorSave, false);
+    }
+    return;
+  }
   const save = e.target.closest("[data-am-quota-save]");
   if (save) {
     const id = state.accountModalId;
@@ -4943,6 +4967,9 @@ function mapAccountItem(item, prev) {
     proxy: item.proxy_url || item.proxy || "",
     createdAt: item.created_at || "",
     tokenQuota: item.token_quota || item.tokenQuota || {},
+    // Per-account credits floor (0 = unprotected). Drives the modal input and the
+    // "已触底" badge; the executor rejects with 429 once remain <= floor.
+    creditsFloor: Number(item.credits_floor ?? item.creditsFloor ?? 0) || 0,
     modelUsage: item.model_usage || item.modelUsage || [],
     creditHistory: item.credit_history || item.creditHistory || [],
     todayConsumed: typeof item.today_consumed === "number" ? item.today_consumed : undefined,

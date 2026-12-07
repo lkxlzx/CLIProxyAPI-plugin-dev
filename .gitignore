@@ -20,3 +20,6 @@ Thumbs.db
 
 # Local scratch
 *.log
+
+# Agent/session tooling state (plans, transcripts) — not project source
+.zcode/

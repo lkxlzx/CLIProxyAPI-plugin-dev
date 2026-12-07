@@ -11,6 +11,7 @@ import (
 
 	"github.com/lkxlzx/workbuddy-plugin/v3/feature/account"
 	"github.com/lkxlzx/workbuddy-plugin/v3/feature/activity"
+	"github.com/lkxlzx/workbuddy-plugin/v3/feature/floor"
 	"github.com/lkxlzx/workbuddy-plugin/v3/feature/health"
 	"github.com/lkxlzx/workbuddy-plugin/v3/feature/model"
 	"github.com/lkxlzx/workbuddy-plugin/v3/feature/oauth"
@@ -66,6 +67,8 @@ func managementRegistrationEnvelope() ([]byte, error) {
 		{Method: http.MethodGet, Path: "/plugins/token-quota", Description: "Read token quota."},
 		{Method: http.MethodPost, Path: "/plugins/token-quota", Description: "Set token quota."},
 		{Method: http.MethodPost, Path: "/plugins/token-quota/reset", Description: "Reset token quota."},
+		{Method: http.MethodGet, Path: "/plugins/credits-floor", Description: "Read per-account credits floor."},
+		{Method: http.MethodPost, Path: "/plugins/credits-floor", Description: "Set per-account credits floor."},
 		{Method: http.MethodGet, Path: "/plugins/growth/tasks", Description: "Growth tasks."},
 		{Method: http.MethodPost, Path: "/plugins/growth/tasks", Description: "Growth tasks."},
 		{Method: http.MethodPost, Path: "/plugins/growth/tasks/run", Description: "Run growth tasks."},
@@ -158,6 +161,10 @@ func dispatchManagement(method, path string, req internal.ManagementRequest) int
 		return schedule.HandleTokenQuotaSet(req.Body)
 	case method == http.MethodPost && path == "/plugins/token-quota/reset":
 		return schedule.HandleTokenQuotaReset(req.Body)
+	case method == http.MethodGet && path == "/plugins/credits-floor":
+		return floor.HandleCreditsFloorGet()
+	case method == http.MethodPost && path == "/plugins/credits-floor":
+		return floor.HandleCreditsFloorSet(req.Body)
 	case method == http.MethodGet && path == "/plugins/scheduling":
 		return schedule.HandleSchedulingGet()
 	case method == http.MethodPost && path == "/plugins/scheduling":

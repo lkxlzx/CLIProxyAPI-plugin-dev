@@ -111,6 +111,10 @@ func HandleAccountsList() internal.ManagementResponse {
 			// value and the proxy tab shows/edits the actual setting.
 			view["proxy"] = acc.ProxyURL
 			view["proxy_url"] = acc.ProxyURL
+			// Per-account credits floor (auth-doc field). accountFields already lifted
+			// it into acc.Fields, so this needs no extra host round-trip and the list
+			// can render the guard badge on first paint.
+			view["credits_floor"] = shared.ToFloat(acc.Fields["credits_floor"])
 		}
 		// Credits + account info + models via infoengine, NON-BLOCKING cached
 		// reads. The list must render immediately: a cold or failing upstream
@@ -299,6 +303,9 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 	// Canonical proxy for the detail/proxy tab (UI reads `proxy`).
 	view["proxy"] = acc.ProxyURL
 	view["proxy_url"] = acc.ProxyURL
+	// Normalise the credits floor to a float regardless of how the auth doc stored
+	// it (raw number vs string), so the modal input renders a number.
+	view["credits_floor"] = shared.ToFloat(acc.Fields["credits_floor"])
 	// Request counters + last-request outcome — reuse the host's unified request
 	// records (lifetime success/failed + recent_requests buckets) instead of a
 	// plugin-side stats engine. FindAccountEntry builds a slim entry, so look up

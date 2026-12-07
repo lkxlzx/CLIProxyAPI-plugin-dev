@@ -25,6 +25,7 @@ ABI(plugin_abi.go) → feature(6 模块) → provider_dispatch(switch)
 - **模型目录**：真 `/v3/config` 富化解析（credits/proOnly/tiers/variant/reasoningEfforts）+ 多 provider 注册
 - **活动中心**：签到（CA delivery→claim→confirm；WB daily-checkin）、成长任务（accept/claim）、猫猫旅行、连登 tier/抽奖、Buddy 盲盒、每日活跃上报、全自动领取/自动旅行调度器
 - **Token 配额**：请求级准入拦截（intercept_after 估算+预留，超限 429）+ 精确 usage 记账 + 周期滚动
+- **保底积分**：每账号可设 `credits_floor`，剩余积分 ≤ 保底值时执行器准入返回 429（retry_after=300s），触发 CPA 自动换号；余额未知时放行并记 warn，避免上游抖动误伤全部账号
 - **智能调度**：按临期/近效期余额回写 priority/weight（CPA 原生 WeightedRoundRobinSelector 消费）
 - **请求状态**：每账号最近一次请求结果 → 面板"可用状态"列
 

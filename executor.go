@@ -14,6 +14,7 @@ import (
 
 	"github.com/lkxlzx/workbuddy-plugin/v3/core"
 	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
+	"github.com/lkxlzx/workbuddy-plugin/v3/feature/floor"
 	"github.com/lkxlzx/workbuddy-plugin/v3/feature/schedule"
 	"github.com/lkxlzx/workbuddy-plugin/v3/internal"
 	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
@@ -87,6 +88,15 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 	// return 429 so the host cools it down and fails over — before paying the
 	// cost of building the signed spec.
 	if exceeded, retryAfter, msg := schedule.PrecheckTokenQuota(authIndex, "", model, body); exceeded {
+		return shared.UpstreamErr(429, retryAfter, msg), nil
+	}
+	// Credits-floor admission: when the account's remaining credits have fallen
+	// to its configured floor, reject with 429 so CPA fails over instead of
+	// draining the account to zero. Checked AFTER quota: an over-quota account is
+	// the more specific diagnosis. Non-blocking (cached balance); an unknown
+	// balance passes through so one upstream hiccup can't park every account.
+	if exceeded, retryAfter, msg := floor.PrecheckCreditsFloor(authIndex, acc); exceeded {
+		internal.RecordRequestStatus(authIndex, "", internal.ClassifyStatus(429), 429, msg)
 		return shared.UpstreamErr(429, retryAfter, msg), nil
 	}
 	// Attach the discovered model catalogue (if cached) so the core can clamp
