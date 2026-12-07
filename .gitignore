@@ -32,3 +32,10 @@ Thumbs.db
 # Reverse-engineering workspace (asar dumps, capture logs, probe scripts).
 # Large and machine-local; never committed.
 .wb-analysis/
+
+# Transient GitHub API responses used during release verification
+/runs.json
+/jobs.json
+/reljobs.json
+/checks.json
+/rel.json
