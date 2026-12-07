@@ -1,0 +1,405 @@
+package wb_cn
+
+// growth.go: CN growth-center upstream surface (ported from V2 growth.go,
+// endpoints verified against production API). Three upstream hosts cooperate:
+//   - growth domain  https://copilot.tencent.com (realmBaseURL) — task list /
+//     accept, travel, streak, lottery, buddy quota/open, energy, heatmap;
+//   - billing domain https://www.codebuddy.cn (billingBase) — chat activity
+//     report (/v2/report) + gift / compensation claims;
+//   - web domain     https://www.workbuddy.cn (growthWebBaseCN) — the ONLY host
+//     that serves POST /activity/growth/tasks/<code>/claim.
+//
+// Realm gating: growth center only exists for CN accounts.
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/lkxlzx/workbuddy-plugin/v3/core"
+	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
+)
+
+// GrowthClientToken mints the client_token idempotency token the streak redeem /
+// lottery draw / buddy open endpoints expect (front-end randomUUID semantics).
+func GrowthClientToken() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%s-%s-%s-%s-%s",
+		hex.EncodeToString(b[0:4]), hex.EncodeToString(b[4:6]), hex.EncodeToString(b[6:8]),
+		hex.EncodeToString(b[8:10]), hex.EncodeToString(b[10:16]))
+}
+
+// growth-center endpoint paths (do NOT "normalize" the /v2 prefix away —
+// tasks carry it, travel/streak do not).
+const (
+	growthTasksListPath   = "/v2/activity/growth/tasks"
+	growthTasksAcceptPath = "/v2/activity/growth/tasks/accept"
+
+	growthTravelStatusPath = "/activity/growth/buddy/travel/status"
+	growthTravelDepartPath = "/activity/growth/buddy/travel/depart"
+	growthTravelClaimPath  = "/activity/growth/buddy/travel/claim"
+
+	growthStreakPath         = "/activity/growth/streak"
+	growthRedeemPath         = "/activity/growth/redeem"
+	growthLotterySummary     = "/activity/growth/lottery/summary"
+	growthLotteryChancesPath = "/activity/growth/lottery/chances"
+	growthLotteryDrawPath    = "/activity/growth/lottery/draw"
+	growthBuddyQuotaPath     = "/activity/growth/buddy/quota"
+	growthBuddyOpenPath      = "/activity/growth/buddy/open"
+	growthEnergyPath         = "/activity/growth/energy"
+	growthHeatmapPath        = "/activity/growth/heatmap"
+
+	billingReportPath       = "/v2/report"
+	billingClaimGiftPath    = "/billing/meter/claim-gift"
+	billingClaimCompensPath = "/billing/meter/claim-compensation"
+)
+
+// growthWebBaseCN hosts the web growth-center claim endpoint.
+const growthWebBaseCN = "https://www.workbuddy.cn"
+
+// growthBucketKey scopes per-account concurrency.
+func growthBucketKey(acc *core.Account) string { return "workbuddy-cn|" + acc.UID }
+
+// growthSpec builds a spec on the growth/billing domain with billing headers.
+func growthSpec(acc *core.Account, base, method, path string, body any) (*engine.RequestSpec, error) {
+	t, err := tokensOf(acc)
+	if err != nil {
+		return nil, err
+	}
+	var payload []byte
+	if body != nil {
+		payload, _ = json.Marshal(body)
+	}
+	h := billingHeaders(acc, t)
+	if base == billingBase {
+		h.Set("Origin", billingBase)
+		h.Set("Referer", billingBase+"/")
+	}
+	return &engine.RequestSpec{
+		Method: method, URL: base + path, Headers: h, Body: payload,
+		ProxyURL: acc.ProxyURL, BucketKey: growthBucketKey(acc),
+	}, nil
+}
+
+// GrowthListTasksSpec returns the task-list request.
+func (Core) GrowthListTasksSpec(acc *core.Account) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "GET", growthTasksListPath, nil)
+}
+
+// GrowthAcceptTasksSpec enrolls tasks: body {"task_codes":[...]}.
+func (Core) GrowthAcceptTasksSpec(acc *core.Account, codes []string) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "POST", growthTasksAcceptPath, map[string]any{"task_codes": codes})
+}
+
+// GrowthClaimSpec claims ONE task reward on the WEB domain (workbuddy.cn).
+func (Core) GrowthClaimSpec(acc *core.Account, taskCode string) (*engine.RequestSpec, error) {
+	t, err := tokensOf(acc)
+	if err != nil {
+		return nil, err
+	}
+	h := billingHeaders(acc, t)
+	h.Set("Origin", growthWebBaseCN)
+	h.Set("Referer", growthWebBaseCN+"/profile/growth-center")
+	h.Set("x-client-platform", "web")
+	if acc.UID != "" {
+		h.Set("X-User-Id", acc.UID)
+	}
+	if t.Domain != "" {
+		h.Set("X-Domain", t.Domain)
+	}
+	return &engine.RequestSpec{
+		Method: "POST", URL: growthWebBaseCN + "/activity/growth/tasks/" + pathEscape(taskCode) + "/claim",
+		Headers: h, ProxyURL: acc.ProxyURL, BucketKey: growthBucketKey(acc),
+	}, nil
+}
+
+// GrowthStreakSpec returns the streak/tier payload request.
+func (Core) GrowthStreakSpec(acc *core.Account) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "GET", growthStreakPath, nil)
+}
+
+// GrowthLotteryChancesSpec returns the primary chances endpoint.
+func (Core) GrowthLotteryChancesSpec(acc *core.Account) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "GET", growthLotteryChancesPath, nil)
+}
+
+// GrowthLotterySummarySpec returns the legacy chances fallback endpoint.
+func (Core) GrowthLotterySummarySpec(acc *core.Account) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "GET", growthLotterySummary, nil)
+}
+
+// GrowthTravelStatusSpec returns cat-travel status.
+func (Core) GrowthTravelStatusSpec(acc *core.Account) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "GET", growthTravelStatusPath, nil)
+}
+
+// GrowthTravelDepartSpec departs the cat to a location.
+func (Core) GrowthTravelDepartSpec(acc *core.Account, locationID int) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "POST", growthTravelDepartPath, map[string]any{"location_id": locationID})
+}
+
+// GrowthTravelClaimSpec claims an arrived trip.
+func (Core) GrowthTravelClaimSpec(acc *core.Account, recordID int64) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "POST", growthTravelClaimPath, map[string]any{"record_id": recordID})
+}
+
+// GrowthBuddyQuotaSpec returns the buddy box quota (energy sink).
+func (Core) GrowthBuddyQuotaSpec(acc *core.Account) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "GET", growthBuddyQuotaPath, nil)
+}
+
+// GrowthBuddyOpenSpec spends energy to open buddy boxes.
+func (Core) GrowthBuddyOpenSpec(acc *core.Account, count int) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "POST", growthBuddyOpenPath, map[string]any{"count": count, "client_token": GrowthClientToken()})
+}
+
+// GrowthEnergySpec returns the energy balance.
+func (Core) GrowthEnergySpec(acc *core.Account) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "GET", growthEnergyPath, nil)
+}
+
+// GrowthRedeemSpec exchanges one streak tier.
+func (Core) GrowthRedeemSpec(acc *core.Account, tier any) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "POST", growthRedeemPath, map[string]any{"tier": tier, "client_token": GrowthClientToken()})
+}
+
+// GrowthLotteryDrawSpec spends one lottery chance.
+func (Core) GrowthLotteryDrawSpec(acc *core.Account) (*engine.RequestSpec, error) {
+	return growthSpec(acc, realmBaseURL, "POST", growthLotteryDrawPath, map[string]any{"client_token": GrowthClientToken()})
+}
+
+// --- parsers ---------------------------------------------------------------
+
+// GrowthAPIEnvelope is the raw {code,msg,data} envelope used by growth endpoints.
+type GrowthAPIEnvelope struct {
+	Code int             `json:"code"`
+	Msg  string          `json:"msg"`
+	Data json.RawMessage `json:"data"`
+}
+
+// UnwrapGrowthData validates the envelope and returns data (or an error).
+func UnwrapGrowthData(raw []byte) (json.RawMessage, error) {
+	var env GrowthAPIEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("parse envelope: %w", err)
+	}
+	if env.Code != 0 {
+		return nil, &GrowthBizError{Code: env.Code, Msg: env.Msg}
+	}
+	return env.Data, nil
+}
+
+// GrowthBizError is a business-level (code != 0) upstream rejection.
+type GrowthBizError struct {
+	Code int
+	Msg  string
+}
+
+func (e *GrowthBizError) Error() string { return fmt.Sprintf("code=%d msg=%s", e.Code, e.Msg) }
+
+// GrowthTask is one entry of the growth task list.
+type GrowthTask struct {
+	TaskCode     string `json:"task_code"`
+	Title        string `json:"title,omitempty"`
+	Description  string `json:"description,omitempty"`
+	TaskDesc     string `json:"task_desc,omitempty"`
+	RewardCredit int64  `json:"reward_credit,omitempty"`
+	RewardEnergy int64  `json:"reward_energy,omitempty"`
+	TaskType     string `json:"task_type,omitempty"`
+	JumpURL      string `json:"jump_url,omitempty"`
+	Locked       bool   `json:"locked,omitempty"`
+	AcceptStatus string `json:"accept_status,omitempty"`
+	Status       string `json:"status,omitempty"`
+	Target       int64  `json:"target"`
+	Current      int64  `json:"current"`
+	Claimable    bool   `json:"claimable,omitempty"`
+	Claimed      bool   `json:"claimed,omitempty"`
+}
+
+// ParseGrowthTasks decodes the task list, folding progress object over flat fields.
+func ParseGrowthTasks(data json.RawMessage) []GrowthTask {
+	var resp struct {
+		Tasks []struct {
+			GrowthTask
+			Progress json.RawMessage `json:"progress"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil
+	}
+	out := make([]GrowthTask, 0, len(resp.Tasks))
+	for _, t := range resp.Tasks {
+		task := t.GrowthTask
+		if len(t.Progress) > 0 && string(t.Progress) != "null" {
+			var pr struct {
+				Current int64 `json:"current"`
+				Target  int64 `json:"target"`
+			}
+			if json.Unmarshal(t.Progress, &pr) == nil && (pr.Target > 0 || pr.Current > 0) {
+				task.Current, task.Target = pr.Current, pr.Target
+			}
+		}
+		task.Claimed = task.AcceptStatus == "claimed"
+		task.Claimable = !task.Claimed && !task.Locked &&
+			(task.AcceptStatus == "completed" || (task.Target > 0 && task.Current >= task.Target))
+		out = append(out, task)
+	}
+	return out
+}
+
+// GrowthAcceptResult is one per-task outcome of a batch accept call.
+type GrowthAcceptResult struct {
+	TaskCode string `json:"task_code"`
+	Status   string `json:"status"`
+	Message  string `json:"message"`
+}
+
+// ParseGrowthAccept decodes accept results (falls back to "ok" per code).
+func ParseGrowthAccept(data json.RawMessage, codes []string) ([]GrowthAcceptResult, error) {
+	var resp struct {
+		Results []GrowthAcceptResult `json:"results"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("growth accept: decode response: %w", err)
+	}
+	if len(resp.Results) > 0 {
+		return resp.Results, nil
+	}
+	out := make([]GrowthAcceptResult, 0, len(codes))
+	for _, code := range codes {
+		out = append(out, GrowthAcceptResult{TaskCode: code, Status: "ok"})
+	}
+	return out, nil
+}
+
+// GrowthClaimResult is the credit/energy granted by a task claim.
+type GrowthClaimResult struct {
+	AlreadyClaimed bool  `json:"already_claimed"`
+	Credit         int64 `json:"credit"`
+	Energy         int64 `json:"energy"`
+}
+
+// GrowthStreakFull is the streak + tiers payload.
+type GrowthStreakFull struct {
+	Streak struct {
+		Days              int    `json:"days"`
+		MonthTotalDays    int    `json:"month_total_days"`
+		NextTier          string `json:"next_tier"`
+		NextTierRemaining int    `json:"next_tier_remaining"`
+	} `json:"streak"`
+	MakeupCards struct {
+		Balance int `json:"balance"`
+		Max     int `json:"max"`
+	} `json:"makeup_cards"`
+	RedemptionStatus struct {
+		Tier7dStatus  string `json:"tier_7d_status"`
+		Tier14dStatus string `json:"tier_14d_status"`
+		Tier28dStatus string `json:"tier_28d_status"`
+	} `json:"redemption_status"`
+}
+
+// GrowthLotteryChances holds both endpoint shapes (balance|chances).
+type GrowthLotteryChances struct {
+	Balance int `json:"balance"`
+	Chances int `json:"chances"`
+}
+
+// GrowthTravel is the travel status payload.
+type GrowthTravel struct {
+	State             string `json:"state"`
+	DailyLimitReached bool   `json:"daily_limit_reached"`
+	RecordID          int64  `json:"record_id"`
+	RewardCredit      int64  `json:"reward_credit"`
+}
+
+// GrowthTravelReward is the claim response.
+type GrowthTravelReward struct {
+	Credit       int64 `json:"credit"`
+	RewardCredit int64 `json:"reward_credit"`
+}
+
+// GrowthBuddyQuota is the buddy box quota.
+type GrowthBuddyQuota struct {
+	Affordable   int `json:"affordable"`
+	CostPerOpen  int `json:"cost_per_open"`
+	MaxOpenCount int `json:"max_open_count"`
+}
+
+// GrowthEnergy is the energy balance.
+type GrowthEnergy struct {
+	Balance int64 `json:"balance"`
+}
+
+// pathEscape is url.PathEscape without importing net/url twice in callers.
+func pathEscape(s string) string { return strings.ReplaceAll(strings.TrimSpace(s), "/", "%2F") }
+
+// growthChatEvent mirrors the client chat_request_send telemetry event. UserID
+// is REQUIRED — with it missing the server answers 200 but silently drops the
+// event. The full field list is intentional (upstream tightened validation).
+type growthChatEvent struct {
+	EventCode             string `json:"eventCode"`
+	Timestamp             int64  `json:"timestamp"`
+	ReportDelay           int    `json:"reportDelay"`
+	Mode                  string `json:"mode"`
+	ConversationID        string `json:"conversationId"`
+	RequestID             string `json:"requestId"`
+	InputLength           int    `json:"inputLength"`
+	RequestModelID        string `json:"requestModelId"`
+	RequestModelName      string `json:"requestModelName"`
+	IsPlan                bool   `json:"isPlan"`
+	IsAutoExecuteTerminal bool   `json:"isAutoExecuteTerminal"`
+	IsAutoModify          bool   `json:"isAutoModify"`
+	CodebaseEnable        bool   `json:"codebaseEnable"`
+	MaxToken              int    `json:"maxToken"`
+	MaxSteps              int    `json:"maxSteps"`
+	Temperature           int    `json:"temperature"`
+	MaxRetries            int    `json:"maxRetries"`
+	MentionContexts       []any  `json:"mentionContexts"`
+	KnowledgeID           []any  `json:"knowledgeId"`
+	KnowledgeName         []any  `json:"knowledgeName"`
+	CodebaseID            string `json:"codebaseId"`
+	MentionContextCount   int    `json:"mentionContextCount"`
+	Command               string `json:"command"`
+	ExpertID              string `json:"expertId"`
+	RecommendID           string `json:"recommendId"`
+	SkillID               string `json:"skillId"`
+	SkillCount            int    `json:"skillCount"`
+	TotalCount            int    `json:"totalCount"`
+	FileURI               string `json:"fileUri"`
+	PresentAt             int64  `json:"presentAt"`
+	TraceID               string `json:"traceId"`
+	RootRequestID         string `json:"rootRequestId"`
+	ParentConversationID  string `json:"parentConversationId"`
+	AgentName             string `json:"agentName"`
+	AgentType             string `json:"agentType"`
+	UserID                string `json:"userId"`
+}
+
+// ReportActivitySpec posts one chat_request_send event to the billing domain
+// (/v2/report). Verifies the day's activity, which lights the growth streak.
+func (Core) ReportActivitySpec(acc *core.Account) (*engine.RequestSpec, error) {
+	tok, err := tokensOf(acc)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UnixMilli()
+	convID := "wb-" + GrowthClientToken()
+	ev := growthChatEvent{
+		EventCode: "chat_request_send", Timestamp: now, Mode: "craft",
+		ConversationID: convID, RequestID: convID, InputLength: 12,
+		RequestModelID: "deepseek-v4-flash", RequestModelName: "DeepSeek V4 Flash",
+		MentionContexts: []any{}, KnowledgeID: []any{}, KnowledgeName: []any{},
+		PresentAt: now, RootRequestID: convID, ParentConversationID: convID,
+		AgentName: "default", AgentType: "conversation", UserID: acc.UID,
+	}
+	payload, _ := json.Marshal([]growthChatEvent{ev})
+	h := billingHeaders(acc, tok)
+	return &engine.RequestSpec{
+		Method: "POST", URL: billingBase + billingReportPath, Headers: h, Body: payload,
+		ProxyURL: acc.ProxyURL, BucketKey: growthBucketKey(acc),
+	}, nil
+}

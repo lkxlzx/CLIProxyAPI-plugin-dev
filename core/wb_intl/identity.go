@@ -1,0 +1,369 @@
+package wb_intl
+
+// identity.go: outbound header envelopes, byte-aligned with the official
+// WorkBuddy CN desktop client (V2 request_headers.go / client_identity.go /
+// fingerprint.go). Three purposes:
+//   - chat     POST /v2/chat/completions  (model traffic, "workbuddy" desktop product)
+//   - billing  /v2/billing/*, report      (usage/credit/check-in/growth)
+//   - config   /v3/config                 (model catalogue)
+//
+// Fingerprint fidelity is load-bearing: WorkBuddy rejects mismatched clients
+// (code 11-128 "unapproved channel"). Every header, its name casing, and the
+// per-account device token must match the official client exactly.
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/lkxlzx/workbuddy-plugin/v3/core"
+	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+)
+
+// --- id generation (V2 newMessageID/newUUIDv7/newRequestTraceID/randomHex) ---
+
+func wbRandomHex(n int) string { return shared.RandomHex(n) }
+
+func wbMessageID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return wbRandomHex(16)
+	}
+	return hex.EncodeToString(b)
+}
+
+func formatUUID(b [16]byte) string {
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+func wbUUIDv7() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return formatUUID(b)
+	}
+	ms := uint64(time.Now().UnixMilli())
+	b[0] = byte(ms >> 40)
+	b[1] = byte(ms >> 32)
+	b[2] = byte(ms >> 24)
+	b[3] = byte(ms >> 16)
+	b[4] = byte(ms >> 8)
+	b[5] = byte(ms)
+	b[6] = (b[6] & 0x0f) | 0x70
+	b[8] = (b[8] & 0x3f) | 0x80
+	return formatUUID(b)
+}
+
+// wbDeviceToken returns a stable per-account X-Device-Token. Uses the imported
+// real token if present, else synthesizes a deterministic "v3:...#0#..." shaped
+// value (V2 accountDeviceToken/syntheticDeviceToken).
+func wbDeviceToken(acc *core.Account, t credTokens) string {
+	if tok := strings.TrimSpace(t.DeviceToken); tok != "" {
+		return tok
+	}
+	seed := strings.TrimSpace(acc.UID)
+	if seed == "" {
+		seed = strings.TrimSpace(t.AccessToken)
+	}
+	if seed == "" {
+		return ""
+	}
+	// Prefix with the provider key so the same uid on different realms never
+	// yields the same synthetic device token (no cross-provider correlation).
+	return wbSyntheticDeviceToken("workbuddy|" + seed)
+}
+
+func wbSyntheticDeviceToken(seed string) string {
+	const seg0Len = 500
+	const seg2Len = 354
+	expand := func(label string, n int) []byte {
+		out := make([]byte, 0, n)
+		var counter uint32
+		for len(out) < n {
+			h := sha256.New()
+			h.Write([]byte("workbuddy-device-token|"))
+			h.Write([]byte(label))
+			h.Write([]byte("|"))
+			h.Write([]byte(seed))
+			h.Write([]byte{byte(counter), byte(counter >> 8), byte(counter >> 16), byte(counter >> 24)})
+			out = append(out, h.Sum(nil)...)
+			counter++
+		}
+		return out[:n]
+	}
+	seg0 := base64.StdEncoding.EncodeToString(expand("seg0", seg0Len))
+	seg2 := base64.StdEncoding.EncodeToString(expand("seg2", seg2Len))
+	return "v3:" + seg0 + "#0#" + seg2
+}
+
+// --- stainless + trace header families ---
+
+// The official WorkBuddy desktop client is a Windows/x64 app. Report a Windows
+// x64 stainless profile regardless of the CPA host OS (fingerprint match).
+func wbStainlessOS() string   { return "Windows" }
+func wbStainlessArch() string { return "x64" }
+
+// applyWBStainless sets the OpenAI Node SDK stainless headers (workbuddy desktop).
+func applyWBStainless(h http.Header, includeTimeout bool) {
+	h.Set("X-Stainless-Lang", "js")
+	h.Set("X-Stainless-Package-Version", openAISDKPackageVersion)
+	h.Set("X-Stainless-OS", wbStainlessOS())
+	h.Set("X-Stainless-Arch", wbStainlessArch())
+	h.Set("X-Stainless-Runtime", "node")
+	h.Set("X-Stainless-Runtime-Version", openAISDKRuntimeVersion)
+	h.Set("X-Stainless-Retry-Count", "0")
+	if includeTimeout {
+		h.Set("X-Stainless-Timeout", "1200")
+	}
+}
+
+// applyWBTrace sets the trace family for the workbuddy desktop product
+// (withParent=true): X-Trace-ID/X-B3-*, traceparent, b3 with parent span.
+func applyWBTrace(h http.Header) {
+	trace := wbMessageID()
+	span := wbRandomHex(8)
+	h.Set("X-Trace-ID", trace)
+	h.Set("X-B3-TraceId", trace)
+	h.Set("X-B3-SpanId", span)
+	h.Set("X-B3-Sampled", "1")
+	h.Set("traceparent", "00-"+trace+"-"+span+"-01")
+	parent := wbRandomHex(8)
+	h.Set("b3", trace+"-"+span+"-1-"+parent)
+	h.Set("X-B3-ParentSpanId", parent)
+}
+
+// --- chat headers (workbuddy desktop product, V2 default case) ---
+
+func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conversationID string) http.Header {
+	h := http.Header{}
+	if conversationID == "" {
+		conversationID = "conv-" + shared.RandomHex(12)
+	}
+	messageID := wbMessageID()
+	conversationRequestID := messageID // main-conversation: request id drives both
+	uid := strings.TrimSpace(acc.UID)
+	if uid == "" {
+		uid = "anonymous"
+	}
+	enterpriseID := strings.TrimSpace(t.EnterpriseID)
+	token := strings.TrimSpace(t.AccessToken)
+	product := normalizeProduct(t.Product)
+	_, endpointXDomain := chatEndpoint(product)
+	xDomain := firstNonEmpty(hostFromURL(acc.Domain), endpointXDomain, chatXDomain)
+
+	h.Set("Content-Type", "application/json")
+	h.Set("X-Product", "SaaS")
+	h.Set("X-Domain", xDomain)
+	h.Set("X-User-Id", uid)
+	if token != "" {
+		h.Set("Authorization", "Bearer "+token)
+	}
+	if strings.HasPrefix(token, "ck_") || strings.HasPrefix(token, "pt_") {
+		h.Set("X-API-Key", token)
+	}
+	if enterpriseID != "" {
+		h.Set("X-Enterprise-Id", enterpriseID)
+		h.Set("X-Tenant-Id", enterpriseID)
+	}
+
+	switch product {
+	case prodVSCode:
+		h.Set("X-Agent-Intent", "craft")
+		h.Set("X-Agent-Type", "main")
+		h.Set("X-IDE-Type", "VSCode")
+		h.Set("X-IDE-Name", "VSCode")
+		h.Set("X-IDE-Version", vscodeIDEVersion)
+		h.Set("X-Product-Version", vscodeProductVersion)
+		h.Set("X-Env-ID", "production")
+		h.Set("User-Agent", productUA(product))
+		h.Set("Accept", "application/json, text/plain, */*")
+		h.Set("X-Requested-With", "XMLHttpRequest")
+		h.Set("Origin", "https://"+xDomain)
+		h.Set("Referer", "https://"+xDomain+"/")
+		h.Set("X-CodeBuddy-Request", "1")
+		h.Set("Accept-Language", acceptLanguage)
+		h.Set("X-Request-Trace-Id", wbUUIDv7())
+		h.Set("X-Conversation-ID", conversationID)
+		h.Set("X-Conversation-Request-ID", conversationRequestID)
+		h.Set("X-Conversation-Message-ID", messageID)
+		h.Set("X-Request-ID", conversationRequestID)
+		if strings.TrimSpace(model) != "" {
+			now := fmt.Sprintf("%d", time.Now().UnixMilli())
+			h.Set("X-Model-ID", strings.TrimSpace(model))
+			h.Set("monitor_promptPrepareStartTime", now)
+			h.Set("monitor_httpSendTime", now)
+		}
+		h.Set("X-Private-Data", "true") // INTL sets private-data=true
+		// No device token on intl.
+		applyWBTraceParent(h)
+
+	case prodIDE:
+		ideVer := ideProductVersionIntl
+		h.Set("X-Agent-Intent", "craft")
+		h.Set("X-Agent-Type", "main")
+		h.Set("X-IDE-Type", ideIDEType)
+		h.Set("X-IDE-Name", ideIDEType)
+		h.Set("X-IDE-Version", ideVer)
+		h.Set("X-Product-Version", ideVer)
+		h.Set("X-Env-ID", "production")
+		h.Set("User-Agent", productUA(product))
+		h.Set("Content-Type", "application/json;charset=UTF-8")
+		h.Set("Accept", "*/*")
+		h.Set("Accept-Language", "*")
+		h.Set("Accept-Encoding", "br, gzip, deflate")
+		h.Set("Sec-Fetch-Mode", "cors")
+		h.Set("X-Requested-With", "XMLHttpRequest")
+		h.Set("X-Request-Trace-Id", wbUUIDv7())
+		h.Set("X-Conversation-ID", conversationID)
+		h.Set("X-Conversation-Request-ID", conversationRequestID)
+		h.Set("X-Conversation-Message-ID", messageID)
+		h.Set("X-Request-ID", conversationRequestID)
+		if strings.TrimSpace(model) != "" {
+			now := fmt.Sprintf("%d", time.Now().UnixMilli())
+			h.Set("X-Model-ID", strings.TrimSpace(model))
+			h.Set("monitor_promptPrepareStartTime", now)
+			h.Set("monitor_httpSendTime", now)
+		}
+		h.Set("X-Private-Data", "true")
+		applyWBTraceParent(h)
+
+	case prodCLI:
+		h.Set("X-Agent-Intent", "craft")
+		h.Set("X-Agent-Purpose", "conversation")
+		h.Set("X-Agent-Runtime", "local-agent")
+		h.Set("X-Agent-Type", "main")
+		h.Set("X-IDE-Type", "CLI")
+		h.Set("X-IDE-Name", "CLI")
+		h.Set("X-IDE-Version", cliVersionIntl)
+		h.Set("User-Agent", productUA(product))
+		h.Set("Accept", "application/json")
+		h.Set("X-Private-Data", "true") // INTL
+		h.Set("X-Conversation-ID", conversationID)
+		h.Set("X-Conversation-Request-ID", conversationRequestID)
+		h.Set("X-Root-Request-ID", conversationRequestID)
+		h.Set("X-Conversation-Message-ID", messageID)
+		h.Set("X-Request-ID", messageID)
+		applyWBStainless(h, true)
+		applyWBTraceCLI(h)
+
+	default: // workbuddy desktop
+		h.Set("X-Agent-Intent", "craft")
+		h.Set("X-Agent-Purpose", "conversation")
+		h.Set("X-Agent-Type", "main")
+		h.Set("X-Agent-Runtime", "local-agent")
+		h.Set("X-IDE-Type", "WorkBuddy")
+		h.Set("X-IDE-Name", "WorkBuddy")
+		h.Set("X-IDE-Version", desktopClientVersionIntl)
+		h.Set("User-Agent", desktopUA)
+		h.Set("Accept", "application/json")
+		h.Set("Accept-Encoding", "gzip, compress, deflate, br")
+		h.Set("X-Requested-With", "XMLHttpRequest")
+		h.Set("X-CodeBuddy-Request", "1")
+		h.Set("acp-connection-id", wbUUIDv7())
+		// INTL desktop: no caller_method, X-Private-Data=true, no device token.
+		h.Set("X-Private-Data", "true")
+		h.Set("X-Conversation-ID", conversationID)
+		h.Set("X-Conversation-Request-ID", conversationRequestID)
+		h.Set("X-Root-Request-ID", conversationRequestID)
+		h.Set("X-Conversation-Message-ID", messageID)
+		h.Set("X-Request-ID", messageID)
+		applyWBStainless(h, false)
+		h.Set("baggage", "buddyId=,buddyName=,codebuddy.session_id="+conversationID+",codebuddy.conversation_request_id="+conversationRequestID)
+		applyWBTrace(h)
+	}
+	return h
+}
+
+// configHeaders builds headers for /v3/config (uses realm UA + json accept).
+func configHeaders(t credTokens, uid string) http.Header {
+	h := http.Header{}
+	h.Set("Accept", "application/json, text/plain, */*")
+	h.Set("User-Agent", realmUA)
+	h.Set("Origin", realmBaseURL)
+	h.Set("Referer", realmBaseURL+"/")
+	if t.AccessToken != "" {
+		h.Set("Authorization", "Bearer "+t.AccessToken)
+	}
+	h.Set("X-User-Id", firstNonEmpty(uid, "anonymous"))
+	h.Set("X-Domain", realmDomain)
+	return h
+}
+
+// billingHeaders builds the header envelope for billing/usage/checkin/growth
+// calls. Per V2 applyBillingShell + applyBillingIdentity + applyFinishing:
+// NO Origin/Referer, Accept=application/json, growth desktop UA, X-Product SaaS
+// for CN, X-Request-ID, and device token for CN non-enterprise.
+func billingHeaders(acc *core.Account, t credTokens) http.Header {
+	h := http.Header{}
+	h.Set("Content-Type", "application/json")
+	h.Set("Accept", "application/json")
+	h.Set("User-Agent", desktopUA)
+	token := strings.TrimSpace(t.AccessToken)
+	if token != "" {
+		h.Set("Authorization", "Bearer "+token)
+	}
+	uid := strings.TrimSpace(acc.UID)
+	if uid != "" {
+		h.Set("X-User-Id", uid)
+	}
+	if d := strings.TrimSpace(t.Domain); d != "" {
+		h.Set("X-Domain", hostFromURL(d))
+	} else {
+		h.Set("X-Domain", realmDomain)
+	}
+	// INTL billing does NOT set X-Product (only CN sets SaaS).
+	h.Set("X-Request-ID", wbMessageID())
+	// finishing: enterprise id, api key. INTL never sends a device token.
+	if eid := strings.TrimSpace(t.EnterpriseID); eid != "" {
+		h.Set("X-Enterprise-Id", eid)
+		h.Set("X-Tenant-Id", eid)
+	}
+	if strings.HasPrefix(token, "ck_") || strings.HasPrefix(token, "pt_") {
+		h.Set("X-API-Key", token)
+	}
+	return h
+}
+
+func firstNonEmpty(vs ...string) string { return shared.FirstNonEmpty(vs...) }
+
+func hostFromURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		s = s[:i]
+	}
+	return s
+}
+
+var _ = fmt.Sprintf
+
+func applyWBTraceParent(h http.Header) {
+	trace := wbMessageID()
+	span := wbRandomHex(8)
+	parent := wbRandomHex(8)
+	h.Set("X-Trace-ID", trace)
+	h.Set("X-B3-TraceId", trace)
+	h.Set("X-B3-SpanId", span)
+	h.Set("X-B3-Sampled", "1")
+	h.Set("b3", trace+"-"+span+"-1-"+parent)
+	h.Set("X-B3-ParentSpanId", parent)
+}
+
+func applyWBTraceCLI(h http.Header) {
+	trace := wbMessageID()
+	span := wbRandomHex(8)
+	parent := wbRandomHex(8)
+	h.Set("X-Trace-ID", trace)
+	h.Set("X-B3-TraceId", trace)
+	h.Set("X-B3-SpanId", span)
+	h.Set("X-B3-Sampled", "1")
+	h.Set("traceparent", "00-"+trace+"-"+span+"-01")
+	h.Set("b3", trace+"-"+span+"-1-"+parent)
+	h.Set("X-B3-ParentSpanId", parent)
+}

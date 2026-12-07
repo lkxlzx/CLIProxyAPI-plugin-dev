@@ -1,0 +1,563 @@
+package account
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lkxlzx/workbuddy-plugin/v3/core"
+	"github.com/lkxlzx/workbuddy-plugin/v3/hostauth"
+	"github.com/lkxlzx/workbuddy-plugin/v3/internal"
+	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+)
+
+func HandleAccountsList() internal.ManagementResponse {
+	files, err := hostauth.ListAuthFiles()
+	if err != nil {
+		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error(), "accounts": []any{}, "summary": map[string]any{}})
+	}
+	accounts := make([]map[string]any, 0, len(files))
+	stats := map[string]int{"cn": 0, "intl": 0, "codearts": 0}
+	var totalRemain, totalUsed, totalSize float64
+
+	for _, e := range files {
+		acc, _ := internal.AccountFromEntry(e)
+		prov := core.Provider("")
+		if acc != nil {
+			prov = acc.Provider
+		} else if p := hostauth.ProviderOfEntry(e); p != "" {
+			prov = p
+		}
+		if prov == "" {
+			continue // unknown provider — skip
+		}
+		region := internal.ProviderRegion(prov)
+		view := map[string]any{
+			"auth_index": e.AuthIndex,
+			"auth_id":    e.ID,
+			"name":       e.Name,
+			"label":      shared.FirstNonEmpty(e.Label, e.Name),
+			"provider":   string(prov),
+			"region":     region,
+			"disabled":   e.Disabled,
+			"status":     internal.AcctStatus(e),
+			"note":       e.Note,
+			"success":    e.Success,
+			"failed":     e.Failed,
+		}
+		// Last request: prefer the host's unified recent_requests history; the
+		// plugin's in-memory status only labels the latest result this session.
+		if lastAt, hasAny := internal.LastRequestFromEntry(e); hasAny {
+			view["last_request_at"] = lastAt
+			view["latest_request_status"] = "已请求"
+		}
+		if rs, ok := internal.LookupRequestStatus(e.AuthIndex, e.ID); ok {
+			view["latest_request_status"] = rs.Status
+			view["latest_request"] = map[string]any{"status": rs.Status, "time": rs.Time.Format(time.RFC3339)}
+			if _, has := view["last_request_at"]; !has {
+				view["last_request_at"] = rs.Time.Format(time.RFC3339)
+			}
+			if rs.Message != "" {
+				view["status_message"] = rs.Message
+			}
+		}
+		if acc != nil {
+			view["nickname"] = shared.FirstNonEmpty(acc.Nickname, acc.UID)
+			view["uid_masked"] = shared.MaskUID(acc.UID)
+			view["proxy_url"] = acc.ProxyURL
+			// Surface every account-level attribute the credential carries so the
+			// UI can use any of them (and future needs don't require backend
+			// changes). Core-level values already set above take precedence.
+			for k, v := range acc.Fields {
+				if _, exists := view[k]; !exists {
+					view[k] = v
+				}
+			}
+			// UI contract: token expiry as `token_expires_at` (unix seconds) for the
+			// credential-validity column. The auth block's expiresAt is the CURRENT
+			// token expiry (updated on refresh); the top-level expiresAt can be a
+			// stale value from initial import, so auth_meta wins.
+			if v, ok := view["token_expires_at"]; !ok || v == nil {
+				// CodeArts: the credential's real validity is the refresh_token
+				// expiry (~30d), NOT the 2h STS expiration (auto-renewed). Use
+				// refresh_expires_at when present so the column is meaningful.
+				if exp, ok := numericFromAny(acc.Fields["refresh_expires_at"]); ok {
+					view["token_expires_at"] = exp
+				}
+				if v, ok := view["token_expires_at"]; !ok || v == nil {
+					am, _ := acc.Fields["auth_meta"].(map[string]any)
+					if exp, ok := numericFromAny(am["expiresAt"]); ok {
+						view["token_expires_at"] = exp
+					} else if iso, ok := am["expiration"].(string); ok && strings.Contains(iso, "-") {
+						// ISO timestamp (e.g. CodeArts STS) — parse as time, NOT number.
+						if t, e := parseISOUnix(iso); e == nil {
+							view["token_expires_at"] = t
+						}
+					} else if exp, ok := numericFromAny(am["expiration"]); ok {
+						view["token_expires_at"] = exp
+					} else if exp, ok := numericFromAny(acc.Fields["expiresAt"]); ok {
+						view["token_expires_at"] = exp // last resort: top-level expiresAt
+					}
+				}
+			}
+			// Canonical proxy: the UI reads `proxy`; make it authoritative from
+			// acc.ProxyURL (proxy_url/proxy resolved) so a stale empty `proxy`
+			// field carried in the credential never masks the real configured
+			// value and the proxy tab shows/edits the actual setting.
+			view["proxy"] = acc.ProxyURL
+			view["proxy_url"] = acc.ProxyURL
+		}
+		// Credits + account info + models via infoengine, NON-BLOCKING cached
+		// reads. The list must render immediately: a cold or failing upstream
+		// (e.g. an unreachable CodeArts /snap-manager host) is warmed in the
+		// background and its value shows up on a later poll. Blocking here made
+		// the CodeArts tab show 0 until a 30s upstream timeout completed.
+		if acc != nil && !e.Disabled {
+			if cr, cerr := internal.Info.GetCachedCredits(acc); cerr == nil && cr != nil {
+				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
+				view["credits"] = map[string]any{
+					"remain": cr.Remain, "used": cr.Used, "size": cr.Size, "percent": cr.Percent,
+					"remain_percent": cr.Percent, "expiring": cr.Expiring, "unit": cr.Unit,
+					"updated": cr.Updated, "updated_at": cr.Updated, "packages": cr.Packages,
+				}
+				view["credit_history"] = internal.CreditHistoryFor(acc)
+				view["today_consumed"] = internal.TodayConsumedFromLedger(acc)
+				internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
+				totalRemain += cr.Remain
+				totalUsed += cr.Used
+				totalSize += cr.Size
+			}
+			if acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderCodeArts {
+				view["welfare_granted"] = internal.RoundCredit(internal.WelfareGrantedFor(acc))
+			}
+			// Check-in status for the "每日任务" board. WB has a status endpoint;
+			// CodeArts has none, so we infer from the credit packages: a successful
+			// check-in grants a "赠送积分包" (bonus, +100) which appears on the next
+			// credit refresh — that package's presence == checked-in today.
+			if ckv := internal.CheckinView(acc, e.AuthIndex); ckv != nil {
+				view["checkin"] = ckv
+			}
+			// Intl daily-activity block (no check-in; lit/streak from activity_history).
+			if dv := internal.ActivityView(acc, e.AuthIndex); dv != nil {
+				view["daily"] = dv
+			}
+			if pkg := shared.FirstNonEmpty(acc.PackageName); pkg != "" {
+				view["package"] = pkg
+				view["plan"] = map[string]any{"name": pkg, "paid": acc.PlanPaid, "trial": acc.PlanTrial}
+			}
+			if ai := internal.Info.GetCachedAccountInfo(acc); ai != nil {
+				if _, has := view["plan"]; !has && ai.Package != "" {
+					view["package"] = ai.Package
+					view["plan"] = map[string]any{"name": ai.Package, "paid": ai.PlanPaid, "trial": ai.PlanTrial}
+				}
+				view["domain"] = ai.Domain
+				view["platform"] = ai.Platform
+				// Per-model token usage is recorded in token_quota.models (real
+				// upstream usage). Merge it into the model catalog so the
+				// "模型使用" table shows actual input/output/used tokens instead of
+				// all-zero placeholders.
+				perModel := tokenQuotaModels(acc)
+				mu := make([]any, 0, len(ai.Models))
+				for _, m := range ai.Models {
+					row := map[string]any{"model": m.ID, "name": m.Name, "total_tokens": 0}
+					if u, ok := perModel[m.ID]; ok {
+						row["input_tokens"] = u.input
+						row["output_tokens"] = u.output
+						row["cached_tokens"] = u.cached
+						row["used_tokens"] = u.used
+						row["total_tokens"] = u.used
+						row["requests"] = u.requests
+					}
+					mu = append(mu, row)
+				}
+				view["model_usage"] = mu
+			}
+		}
+		// Provider display fallbacks: CodeArts credentials don't carry platform /
+		// chat endpoint / a human domain, and GetAccountInfo can blank them.
+		if acc != nil && acc.Provider == core.ProviderCodeArts {
+			if strings.TrimSpace(shared.Str(view["platform"])) == "" {
+				view["platform"] = "CodeArts"
+			}
+			if strings.TrimSpace(shared.Str(view["domain"])) == "" || isOpaqueID(shared.Str(view["domain"])) {
+				view["domain"] = "codearts.huaweicloud.com"
+			}
+		}
+		if strings.TrimSpace(shared.Str(view["chat_endpoint"])) == "" && acc != nil {
+			if ep := internal.ChatEndpointFor(acc); ep != "" {
+				view["chat_endpoint"] = ep
+			}
+		}
+		stats[region]++
+		accounts = append(accounts, view)
+	}
+	sort.SliceStable(accounts, func(i, j int) bool {
+		return shared.Str(accounts[i]["label"]) < shared.Str(accounts[j]["label"])
+	})
+	summary := map[string]any{
+		"account_count": len(accounts),
+		"cn_count":      stats["cn"],
+		"intl_count":    stats["intl"],
+		"ca_count":      stats["codearts"],
+		"remain":        shared.Round2(totalRemain),
+		"used":          shared.Round2(totalUsed),
+		"size":          shared.Round2(totalSize),
+		"fetched_at":    time.Now().Format(time.RFC3339),
+	}
+	return internal.JSONResp(http.StatusOK, map[string]any{"summary": summary, "accounts": accounts, "fetched_at": time.Now().Format(time.RFC3339)})
+}
+
+type perModelUsage struct {
+	input, output, cached, used, requests int64
+}
+
+// tokenQuotaModels extracts per-model token usage from the credential's
+// token_quota.models block (real upstream usage recorded by the plugin's
+// accounting). Returns an empty map when unavailable.
+func tokenQuotaModels(acc *core.Account) map[string]perModelUsage {
+	out := map[string]perModelUsage{}
+	if acc == nil {
+		return out
+	}
+	tq, ok := acc.Fields["token_quota"].(map[string]any)
+	if !ok {
+		return out
+	}
+	models, ok := tq["models"].(map[string]any)
+	if !ok {
+		return out
+	}
+	num := func(v any) int64 {
+		switch n := v.(type) {
+		case float64:
+			return int64(n)
+		case int64:
+			return n
+		case int:
+			return int64(n)
+		}
+		return 0
+	}
+	for name, raw := range models {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		out[name] = perModelUsage{
+			input:    num(m["input_tokens"]),
+			output:   num(m["output_tokens"]),
+			cached:   num(m["cached_tokens"]),
+			used:     num(m["used_tokens"]),
+			requests: num(m["requests"]),
+		}
+	}
+	return out
+}
+
+// isOpaqueID reports whether s looks like a raw backend id (e.g. a 32-char hex
+// CodeArts domain_id) rather than a human-readable host/domain.
+func isOpaqueID(s string) bool {
+	if len(s) < 16 || strings.ContainsAny(s, ".:/ ") {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func HandleAccountDetail(idx string) internal.ManagementResponse {
+	e, sa, err := internal.FindAccountEntry(idx)
+	if err != nil {
+		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
+	}
+	acc, perr := internal.AccountFromEntry(e)
+	if perr != nil {
+		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": perr.Error()})
+	}
+	ctx, cancel := internal.ReqCtx()
+	defer cancel()
+	view := map[string]any{
+		"auth_index": e.AuthIndex, "name": e.Name, "uid": acc.UID,
+		"nickname": acc.Nickname, "domain": acc.Domain, "proxy_url": acc.ProxyURL,
+		"provider": string(acc.Provider), "region": internal.ProviderRegion(acc.Provider),
+		"package_name": acc.PackageName, "plan_paid": acc.PlanPaid, "plan_trial": acc.PlanTrial,
+	}
+	// Expose all account-level attributes to the UI.
+	for k, v := range acc.Fields {
+		if _, exists := view[k]; !exists {
+			view[k] = v
+		}
+	}
+	// Canonical proxy for the detail/proxy tab (UI reads `proxy`).
+	view["proxy"] = acc.ProxyURL
+	view["proxy_url"] = acc.ProxyURL
+	// Request counters + last-request outcome — reuse the host's unified request
+	// records (lifetime success/failed + recent_requests buckets) instead of a
+	// plugin-side stats engine. FindAccountEntry builds a slim entry, so look up
+	// the full one from the host auth list.
+	if files, ferr := hostauth.ListAuthFiles(); ferr == nil {
+		for _, fe := range files {
+			if fe.AuthIndex != e.AuthIndex {
+				continue
+			}
+			view["success"] = fe.Success
+			view["failed"] = fe.Failed
+			if lastAt, hasAny := internal.LastRequestFromEntry(fe); hasAny {
+				view["last_request_at"] = lastAt
+				view["latest_request_status"] = "已请求"
+			}
+			// The plugin's in-memory status (this session) only adds the latest
+			// result label/message; it is not the source of truth for counts.
+			if rs, ok := internal.LookupRequestStatus(fe.AuthIndex, fe.ID); ok {
+				view["latest_request_status"] = rs.Status
+				if rs.Message != "" {
+					view["status_message"] = rs.Message
+				}
+			}
+			break
+		}
+	}
+	// Provider-specific display fields the codearts credential lacks but the UI
+	// renders unconditionally: platform + chat endpoint. WB carries platform in
+	// its credential already; for codearts derive them from the provider.
+	if strings.TrimSpace(shared.Str(view["platform"])) == "" && acc.Provider == core.ProviderCodeArts {
+		view["platform"] = "CodeArts"
+	}
+	if acc.Provider == core.ProviderCodeArts {
+		if d := shared.Str(view["domain"]); d == "" || isOpaqueID(d) {
+			view["domain"] = "codearts.huaweicloud.com"
+		}
+	}
+	if strings.TrimSpace(shared.Str(view["chat_endpoint"])) == "" {
+		if ep := internal.ChatEndpointFor(acc); ep != "" {
+			view["chat_endpoint"] = ep
+		}
+	}
+	if cr, cerr := internal.Info.GetCredits(ctx, acc); cerr == nil && cr != nil {
+		view["credits"] = cr
+	}
+	if ai, aerr := internal.Info.GetAccountInfo(ctx, acc); aerr == nil && ai != nil {
+		if _, ok := view["package"]; !ok {
+			view["package"] = ai.Package
+		}
+		view["models"] = ai.Models
+	}
+	_ = sa
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "account": view})
+}
+
+func HandleAccountDisabled(body []byte) internal.ManagementResponse {
+	var req struct {
+		AuthIndex string `json:"auth_index"`
+		Disabled  bool   `json:"disabled"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+	}
+	err := hostauth.UpdateAuth(req.AuthIndex, func(doc map[string]json.RawMessage) (bool, error) {
+		disabledRaw, _ := json.Marshal(req.Disabled)
+		doc["disabled"] = disabledRaw
+		return true, nil
+	})
+	if err != nil {
+		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+	}
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "disabled": req.Disabled})
+}
+
+func HandleAccountProxy(body []byte) internal.ManagementResponse {
+	var req struct {
+		AuthIndex string `json:"auth_index"`
+		ProxyURL  string `json:"proxy_url"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+	}
+	// Validate the proxy URL before persisting: a malformed/unsupported value
+	// would later fail url.Parse in the engine and SILENTLY fall back to a
+	// direct connection (leaking the real egress IP while the user believes a
+	// proxy is set). Mirrors V2: scheme ∈ {http,https,socks5,socks5h} + host.
+	if p := strings.TrimSpace(req.ProxyURL); p != "" {
+		u, perr := url.Parse(p)
+		if perr != nil || u.Scheme == "" || u.Host == "" {
+			return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid proxy_url"})
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "unsupported proxy scheme: " + u.Scheme})
+		}
+	}
+	err := hostauth.UpdateAuth(req.AuthIndex, func(doc map[string]json.RawMessage) (bool, error) {
+		if strings.TrimSpace(req.ProxyURL) == "" {
+			delete(doc, "proxy_url")
+		} else {
+			proxyRaw, _ := json.Marshal(strings.TrimSpace(req.ProxyURL))
+			doc["proxy_url"] = proxyRaw
+		}
+		return true, nil
+	})
+	if err != nil {
+		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+	}
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "proxy_url": req.ProxyURL})
+}
+
+func HandleRefresh() internal.ManagementResponse {
+	return HandleAccountsList()
+}
+
+func HandleAccountsCredits() internal.ManagementResponse {
+	files, err := hostauth.ListAuthFiles()
+	if err != nil {
+		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error(), "items": []any{}})
+	}
+	// The 2.5s foreground poll must return REAL balances. We fetch each account's
+	// credits CONCURRENTLY (bounded) via GetCreditsFresh — which synchronously
+	// refreshes stale entries instead of the background stale-while-revalidate
+	// path (that path served old balances, making the panel look slow). One
+	// bounded round-trip window covers the whole batch.
+	ctx, cancel := internal.ReqCtxFor(20 * time.Second)
+	defer cancel()
+
+	entries := make([]hostauth.HostAuthEntry, 0, len(files))
+	for _, e := range files {
+		if !e.Disabled {
+			entries = append(entries, e)
+		}
+	}
+	results := make([]map[string]any, len(entries))
+	const maxConc = 8
+	sem := make(chan struct{}, maxConc)
+	var wg sync.WaitGroup
+	for i := range entries {
+		wg.Add(1)
+		go func(j int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			e := entries[j]
+			acc, aerr := internal.AccountFromEntry(e)
+			if aerr != nil || acc == nil {
+				return
+			}
+			// Piggyback short-lived STS refresh so CodeArts never 401s on the read.
+			if rc, ok := core.Dispatch(acc.Provider).(core.RefreshableCredential); ok && rc.ExpiresSoon(acc) {
+				if fresh := internal.RefreshCredentialLocked(core.Dispatch(acc.Provider), e.AuthIndex, acc); fresh != nil {
+					acc = fresh
+				}
+			}
+			it := map[string]any{"auth_index": e.AuthIndex, "auth_id": e.ID}
+			if cr, cerr := internal.Info.GetCreditsFresh(ctx, acc); cerr == nil && cr != nil {
+				it["remain"] = cr.Remain
+				it["used"] = cr.Used
+				it["size"] = cr.Size
+				it["remain_percent"] = cr.Percent
+				it["updated_at"] = cr.Updated
+				it["packages"] = cr.Packages
+				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
+				it["credit_history"] = internal.CreditHistoryFor(acc)
+				it["today_consumed"] = internal.TodayConsumedFromLedger(acc)
+			}
+			// Piggyback check-in / daily-activity state so the same poll refreshes the
+			// "每日任务" board (CheckinView is 8s-cached, no extra upstream load).
+			if ckv := internal.CheckinView(acc, e.AuthIndex); ckv != nil {
+				it["checkin"] = ckv
+			}
+			if dv := internal.ActivityView(acc, e.AuthIndex); dv != nil {
+				it["daily"] = dv
+			}
+			results[j] = it
+		}(i)
+	}
+	wg.Wait()
+
+	items := make([]map[string]any, 0, len(results))
+	for _, r := range results {
+		if r != nil {
+			items = append(items, r)
+		}
+	}
+	return internal.JSONResp(http.StatusOK, map[string]any{
+		"items":       items,
+		"server_date": shared.TodayCST(),
+	})
+}
+
+func packageMaps(pkgs []core.CreditPackage) []map[string]any {
+	out := make([]map[string]any, 0, len(pkgs))
+	for _, p := range pkgs {
+		out = append(out, map[string]any{
+			"name": p.Name, "remain": p.Remain, "used": p.Used, "size": p.Size,
+			"days": p.Days, "cycle_end": p.CycleEnd, "expired": p.Expired,
+		})
+	}
+	return out
+}
+
+func HandleAccountProduct(body []byte) internal.ManagementResponse {
+	var req struct {
+		AuthIndex string `json:"auth_index"`
+		Product   string `json:"product"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+	}
+	err := hostauth.UpdateAuth(req.AuthIndex, func(doc map[string]json.RawMessage) (bool, error) {
+		prodRaw, _ := json.Marshal(strings.TrimSpace(req.Product))
+		doc["product"] = prodRaw
+		// Mirror into auth.product (the chat headers read it from the auth block).
+		if authRaw, ok := doc["auth"]; ok {
+			var auth map[string]json.RawMessage
+			if json.Unmarshal(authRaw, &auth) == nil {
+				auth["product"] = prodRaw
+				if ab, jerr := json.Marshal(auth); jerr == nil {
+					doc["auth"] = ab
+				}
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+	}
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "auth_index": req.AuthIndex, "product": req.Product})
+}
+
+func numericFromAny(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), n > 0
+	case int64:
+		return n, n > 0
+	case int:
+		return int64(n), n > 0
+	case string:
+		var f float64
+		if _, err := fmt.Sscanf(strings.TrimSpace(n), "%f", &f); err == nil {
+			return int64(f), f > 0
+		}
+	}
+	return 0, false
+}
+
+func parseISOUnix(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty")
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05.000Z", "2006-01-02T15:04:05Z", "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.Unix(), nil
+		}
+	}
+	return 0, fmt.Errorf("unrecognized time %q", s)
+}

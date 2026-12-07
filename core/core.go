@@ -1,0 +1,278 @@
+// Package core defines the provider Core contract and shared domain types.
+//
+// Three fully-independent cores implement Core: wb_cn, wb_intl, codearts.
+// A Core is a PURE PARAMETER LOADER + PARSER: it produces engine.RequestSpec
+// (identity/sign/decode) and parses raw responses into domain structs. It does
+// NOT do networking (engine) or caching orchestration (infoengine).
+package core
+
+import (
+	"time"
+
+	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
+)
+
+// Provider identifies the credential family. Must match CPA provider keys.
+type Provider string
+
+const (
+	ProviderWBIntl   Provider = "workbuddy"
+	ProviderWBCN     Provider = "workbuddy-cn"
+	ProviderCodeArts Provider = "codearts"
+)
+
+// Account is the single source of truth passed between layers. Every per-account
+// field (credential/uid/device profile/proxy/priority) lives here so downstream
+// modules never re-parse credentials.
+type Account struct {
+	Provider Provider
+	UID      string // stable account id (fingerprint key = provider|uid)
+	Nickname string
+	Domain   string
+	ProxyURL string
+	Priority int64
+	Weight   int64
+	Disabled bool
+
+	// Plan version read from the credential (tier.package). Empty if unknown.
+	PackageName string
+	PlanPaid    bool
+	PlanTrial   bool
+
+	// Models is the discovered model catalogue, attached by the executor/feature
+	// layer from the infoengine cache before a chat request. It is NOT persisted
+	// with the credential; it lets the core clamp max_tokens to the model's real
+	// advertised output limit. Nil when unknown.
+	Models []ModelInfo
+	// Raw is the full credential document (StorageJSON) as persisted.
+	Raw []byte
+	// Opaque carries provider-specific credential material (tokens/ak/sk/etc).
+	Opaque map[string]any
+	// Fields exposes every account-level attribute the credential carries
+	// (tier, credits meta, product, realm, expiresAt, source, tasksEnabled,
+	// enterpriseId, ...) to the feature/UI-contract layer. The UI decides which
+	// of these to render; the core's job is to surface them all (never omit, so
+	// new UI needs don't require a core change). Secret material (raw tokens /
+	// ak / sk) is NOT placed here.
+	Fields map[string]any
+}
+
+// Identity is the per-account request identity. Stable fields are deterministic
+// per (provider|uid); per-request values are produced by the core when loading
+// a spec. See Stage-1 design: same account → identical stable fields; different
+// account (or provider) → different.
+type Identity struct {
+	UserAgent   string
+	MachineID   string
+	SessionID   string
+	DeviceToken string
+	// Headers are stable identity headers (X-* family). Per-request headers
+	// (trace id, timestamps, signatures) are added by the core's spec loader.
+	Headers map[string]string
+}
+
+// CreditSnapshot is the unified credit model (WB & CA normalized).
+// JSON tags MUST be lowercase to match the UI contract (a.credits.remain /
+// .updated / .packages / .percent / ...); HandleAccountDetail serializes this
+// struct directly, so missing tags would emit "Remain"/"Updated" and the detail
+// modal (which reads lowercase) would show blanks.
+type CreditSnapshot struct {
+	Remain   float64         `json:"remain"`
+	Used     float64         `json:"used"`
+	Size     float64         `json:"size"`
+	Percent  float64         `json:"percent"`
+	Expiring float64         `json:"expiring"`
+	Unit     string          `json:"unit"`
+	Packages []CreditPackage `json:"packages"`
+	Updated  string          `json:"updated"`
+}
+
+type CreditPackage struct {
+	// JSON tags match the UI contract (p.name/p.remain/p.size/p.used/p.days/
+	// p.cycleEnd/p.expired). Without these, Go serialises the field names
+	// (Name/Remain/...) and the panel shows NaN/undefined for every package.
+	Name     string  `json:"name"`
+	Remain   float64 `json:"remain"`
+	Used     float64 `json:"used"`
+	Size     float64 `json:"size"`
+	Days     int     `json:"days"`
+	CycleEnd string  `json:"cycleEnd"`
+	Expired  bool    `json:"expired"`
+}
+
+// AccountInfo is the account-detail snapshot.
+type AccountInfo struct {
+	UID       string
+	Nickname  string
+	Domain    string
+	Platform  string
+	ChatURL   string
+	Package   string
+	PlanPaid  bool
+	PlanTrial bool
+	EndDate   string
+	Credits   *CreditSnapshot
+	Models    []ModelInfo
+}
+
+// ModelInfo is one catalogue entry.
+type ModelInfo struct {
+	ID          string
+	Name        string
+	Description string
+	DescZh      string
+	ContextLen  int
+	MaxOut      int
+	SupportsImg bool
+	Reasoning   bool
+	ToolCall    bool
+	OnlyReason  bool
+	Credits     string
+	Benefit     bool
+	ProOnly     bool
+	FreeTier    bool
+	Vendor      string
+	// ReasoningEfforts are the selectable effort levels (e.g. low/medium/high/max).
+	ReasoningEfforts []string
+	DefaultEffort    string
+	// RelatedModels maps a variant role (free/paid/lite/...) to another model id.
+	RelatedModels map[string]string
+	// Promotions are the active marketing campaigns (night discount, limited-time
+	// free, etc.) attached to this model by the live /v3/config modelPromotions.
+	Promotions []ModelPromotion
+}
+
+// ModelPromotion is one live marketing campaign from /v3/config modelPromotions,
+// resolved onto the model(s) it targets.
+type ModelPromotion struct {
+	ID                string         `json:"id"`
+	Label             string         `json:"label"`             // badge.label, e.g. 夜间折扣 / 限时免费
+	Factor            *float64       `json:"factor"`            // discount.factor (0 = free, 0.5 = half), nil if badge-only
+	DiscountedCredits string         `json:"discountedCredits"` // e.g. "0.50x" / "0x"
+	DisplayMode       string         `json:"displayMode"`       // strikethrough / replace
+	HoverText         string         `json:"hoverText"`         // hover.textZh
+	Schedule          map[string]any `json:"schedule"`          // daily/validFrom/validUntil
+}
+
+// Stream is re-exported for cores to return (alias of engine.Stream).
+type Stream = engine.Stream
+
+// Core is the provider contract. Implementations are stateless w.r.t. account
+// data; all per-account inputs come via *Account. Networking goes through the
+// returned RequestSpec → engine. No caching here (infoengine does that).
+type Core interface {
+	Provider() Provider
+
+	// Credentials
+	ParseCredential(raw []byte) (*Account, error)
+	RefreshToken(acc *Account) error
+
+	// Identity
+	BuildIdentity(acc *Account) (Identity, error)
+
+	// Spec loaders (produce a provider-signed RequestSpec for engine)
+	SpecChat(acc *Account, body []byte, model string, stream bool) (*engine.RequestSpec, error)
+	SpecCredits(acc *Account) (*engine.RequestSpec, error)
+	SpecAccountInfo(acc *Account) (*engine.RequestSpec, error)
+	SpecModels(acc *Account) (*engine.RequestSpec, error)
+
+	// Parsers (raw response bytes → domain)
+	ParseCredits(raw []byte) (*CreditSnapshot, error)
+	ParseAccountInfo(raw []byte) (*AccountInfo, error)
+	ParseModels(raw []byte) ([]ModelInfo, error)
+}
+
+// Dispatch returns the Core for a provider (switch, not registry — only 3).
+func Dispatch(p Provider) Core {
+	switch p {
+	case ProviderCodeArts:
+		return codeArtsCore
+	case ProviderWBCN:
+		return wbCNCore
+	case ProviderWBIntl:
+		return wbIntlCore
+	default:
+		return nil
+	}
+}
+
+// coreImpls are wired by each core package's init (set via Register).
+var (
+	wbIntlCore   Core
+	wbCNCore     Core
+	codeArtsCore Core
+)
+
+// Register is called by each core implementation's init().
+func Register(p Provider, c Core) {
+	switch p {
+	case ProviderWBIntl:
+		wbIntlCore = c
+	case ProviderWBCN:
+		wbCNCore = c
+	case ProviderCodeArts:
+		codeArtsCore = c
+	}
+}
+
+// Finalize computes Size/Percent from Remain/Used if not set.
+func (c *CreditSnapshot) Finalize() {
+	if c.Size == 0 {
+		c.Size = c.Remain + c.Used
+	}
+	if c.Size > 0 {
+		c.Percent = float64(int64(c.Remain/c.Size*10000+0.5)) / 100
+	}
+}
+
+// OAuthStart describes a login start result.
+type OAuthStart struct {
+	URL   string
+	State string
+}
+
+// OAuthResult is the outcome of one poll.
+type OAuthResult struct {
+	Status  string // "pending" | "success" | "error"
+	Message string
+	Account *Account // set when Status=="success"
+}
+
+// OAuthCore is an OPTIONAL capability: providers that support interactive OAuth
+// implement it. Feature/oauth discovers it via type-assertion.
+type OAuthCore interface {
+	// StartOAuth begins a login; returns an authorize URL + state token.
+	StartOAuth(metadata map[string]any) (*OAuthStart, error)
+	// PollOAuth checks one login; metadata carries state + any callback code.
+	PollOAuth(state string, metadata map[string]any) (*OAuthResult, error)
+}
+
+// RefreshableCredential is an OPTIONAL capability: providers whose access
+// credential expires (e.g. CodeArts STS tokens, ~2h) implement it so the
+// executor can proactively refresh before issuing a request instead of hitting
+// a 401 after expiry.
+type RefreshableCredential interface {
+	// ExpiresSoon reports whether the credential is expired or within the
+	// refresh window (so it should be refreshed before use).
+	ExpiresSoon(acc *Account) bool
+}
+
+// RefreshPlanner is an OPTIONAL capability: a core whose credentials have a
+// predictable renewal time can tell the host when to refresh them.
+type RefreshPlanner interface {
+	// NextRefreshAfter returns the earliest time the host should refresh.
+	NextRefreshAfter(acc *Account) time.Time
+}
+
+// ModelDo executes one RequestSpec through the host engine and returns the raw
+// response body. Provided to MultiModelFetcher so a core can orchestrate several
+// upstream model sources itself while still using the shared engine.
+type ModelDo func(spec *engine.RequestSpec) ([]byte, error)
+
+// MultiModelFetcher is an OPTIONAL capability for providers whose model
+// catalogue is assembled from MULTIPLE upstream endpoints (e.g. CodeArts:
+// builtin + agent-center + benefit). When implemented, InfoEngine uses it
+// instead of the single SpecModels/ParseModels pair.
+type MultiModelFetcher interface {
+	FetchModels(acc *Account, do ModelDo) ([]ModelInfo, error)
+}

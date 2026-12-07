@@ -1,0 +1,22 @@
+# Build artifacts — produced by `go build -buildmode=c-shared`, distributed
+# separately (releases / CPA plugin dir), never committed.
+dist/
+*.dll
+*.so
+*.exe
+*.h.bak
+
+# Go toolchain outputs
+*.test
+*.out
+/build/
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local scratch
+*.log

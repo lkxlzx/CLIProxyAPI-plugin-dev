@@ -1,0 +1,224 @@
+package internal
+
+// welfare.go: local credit ledger + welfare-granted accumulator, ported from V2
+// credit_history.go. WorkBuddy exposes package balances but no transaction
+// history endpoint, so we record observed balance changes and welfare claims
+// locally in a sidecar *.dat file (keyed by uid), and surface:
+//   - 已获取福利积分 (welfare_granted): accrues only at claim actions;
+//   - credit_history: the balance-change ledger the UI renders;
+//   - today_consumed: today's consumption computed server-side.
+
+import (
+	"strings"
+	"sync"
+
+	"github.com/lkxlzx/workbuddy-plugin/v3/core"
+	"github.com/lkxlzx/workbuddy-plugin/v3/hostauth"
+	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+)
+
+const (
+	creditHistoryFileName = "workbuddy-credit-history.dat"
+	creditHistoryLimit    = 100
+)
+
+type CreditHistoryEntry struct {
+	Time    string  `json:"time"`
+	Type    string  `json:"type"`
+	Amount  float64 `json:"amount"`
+	Balance float64 `json:"balance"`
+	Used    float64 `json:"used"`
+	Note    string  `json:"note,omitempty"`
+}
+
+type CreditHistoryAccount struct {
+	AuthIndex          string               `json:"auth_index,omitempty"`
+	AuthID             string               `json:"auth_id,omitempty"`
+	UID                string               `json:"uid,omitempty"`
+	Label              string               `json:"label,omitempty"`
+	LastRemain         float64              `json:"last_remain"`
+	LastUsed           float64              `json:"last_used"`
+	LastSize           float64              `json:"last_size"`
+	WelfareGranted     float64              `json:"welfare_granted,omitempty"`
+	WelfareDedupedKeys []string             `json:"welfare_deduped_keys,omitempty"`
+	Packages           []map[string]any     `json:"packages,omitempty"`
+	Entries            []CreditHistoryEntry `json:"entries,omitempty"`
+}
+
+type CreditHistoryFile struct {
+	Version  int                             `json:"version"`
+	Accounts map[string]CreditHistoryAccount `json:"accounts"`
+}
+
+var welfareMu sync.Mutex
+
+func CreditHistoryPath() string {
+	return shared.ResolveStorePath(hostauth.AuthDir(), creditHistoryFileName)
+}
+
+func LoadCreditHistory() *CreditHistoryFile {
+	st := &CreditHistoryFile{Version: 1, Accounts: map[string]CreditHistoryAccount{}}
+	shared.LoadJSONFile(CreditHistoryPath(), st)
+	if st.Accounts == nil {
+		st.Accounts = map[string]CreditHistoryAccount{}
+	}
+	return st
+}
+
+func SaveCreditHistory(st *CreditHistoryFile) { _ = shared.SaveJSONFile(CreditHistoryPath(), st) }
+
+// CreditKey namespaces by provider so the SAME uid on different realms (a user's
+// WorkBuddy intl + cn accounts share a uid) never collide in the ledger.
+func CreditKey(provider string, uid string) string {
+	if s := strings.TrimSpace(uid); s != "" {
+		return strings.TrimSpace(provider) + "|uid:" + s
+	}
+	return ""
+}
+
+func RoundCredit(v float64) float64 { return float64(int64(v*100+0.5)) / 100 }
+
+// RecordCreditSnapshot diffs the latest balance against the last observed one
+// and appends consume/grant ledger entries.
+func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, used, size float64, packages []map[string]any) {
+	if acc == nil {
+		return
+	}
+	key := CreditKey(string(acc.Provider), acc.UID)
+	if key == "" {
+		return
+	}
+	welfareMu.Lock()
+	defer welfareMu.Unlock()
+	st := LoadCreditHistory()
+	account, exists := st.Accounts[key]
+	if !exists {
+		st.Accounts[key] = CreditHistoryAccount{
+			AuthIndex: authIndex, AuthID: authID, UID: acc.UID, Label: acc.Nickname,
+			LastRemain: remain, LastUsed: used, LastSize: size, Packages: packages,
+			Entries: []CreditHistoryEntry{{Time: shared.NowCSTString(), Type: "snapshot", Balance: remain, Used: used, Note: "初始余额"}},
+		}
+		SaveCreditHistory(st)
+		return
+	}
+	changed := false
+	now := shared.NowCSTString()
+	deltaUsed := used - account.LastUsed
+	deltaRemain := remain - account.LastRemain
+	consumed := deltaUsed
+	if consumed <= 0.000001 && deltaRemain < -0.000001 {
+		consumed = -deltaRemain
+	}
+	if consumed > 0.000001 {
+		account.Entries = append(account.Entries, CreditHistoryEntry{Time: now, Type: "consume", Amount: -RoundCredit(consumed), Balance: remain, Used: used, Note: "积分消耗"})
+		changed = true
+	}
+	if deltaRemain > 0.000001 && deltaUsed <= 0.000001 {
+		account.Entries = append(account.Entries, CreditHistoryEntry{Time: now, Type: "grant", Amount: RoundCredit(deltaRemain), Balance: remain, Used: used, Note: "积分增加"})
+		changed = true
+	}
+	account.Packages = packages
+	if changed {
+		account.LastRemain = remain
+		account.LastUsed = used
+		account.LastSize = size
+		if len(account.Entries) > creditHistoryLimit {
+			account.Entries = account.Entries[len(account.Entries)-creditHistoryLimit:]
+		}
+	}
+	st.Accounts[key] = account
+	SaveCreditHistory(st)
+}
+
+// AddWelfareGrantDeduped accrues a claim reward into the welfare total, once
+// per dedupeKey (dated), preventing double counting across manual+auto runs.
+func AddWelfareGrantDeduped(acc *core.Account, amount float64, dedupeKey string) bool {
+	if acc == nil || amount <= 0 {
+		return false
+	}
+	key := CreditKey(string(acc.Provider), acc.UID)
+	if key == "" {
+		return false
+	}
+	dedupeKey = strings.TrimSpace(dedupeKey)
+	welfareMu.Lock()
+	defer welfareMu.Unlock()
+	st := LoadCreditHistory()
+	account, exists := st.Accounts[key]
+	if !exists {
+		account = CreditHistoryAccount{UID: acc.UID, Label: acc.Nickname}
+	}
+	if dedupeKey != "" {
+		for _, k := range account.WelfareDedupedKeys {
+			if k == dedupeKey {
+				return false
+			}
+		}
+	}
+	account.WelfareGranted = RoundCredit(account.WelfareGranted + amount)
+	if dedupeKey != "" {
+		account.WelfareDedupedKeys = append(account.WelfareDedupedKeys, dedupeKey)
+		if len(account.WelfareDedupedKeys) > 30 {
+			account.WelfareDedupedKeys = account.WelfareDedupedKeys[len(account.WelfareDedupedKeys)-30:]
+		}
+	}
+	st.Accounts[key] = account
+	SaveCreditHistory(st)
+	return true
+}
+
+// WelfareGrantedFor returns the accumulated welfare credits for an account.
+func WelfareGrantedFor(acc *core.Account) float64 {
+	key := CreditKey(string(acc.Provider), acc.UID)
+	if key == "" {
+		return 0
+	}
+	welfareMu.Lock()
+	defer welfareMu.Unlock()
+	st := LoadCreditHistory()
+	if a, ok := st.Accounts[key]; ok {
+		return a.WelfareGranted
+	}
+	return 0
+}
+
+// CreditHistoryFor returns the ledger entries for an account (UI credit_history).
+func CreditHistoryFor(acc *core.Account) []map[string]any {
+	key := CreditKey(string(acc.Provider), acc.UID)
+	if key == "" {
+		return []map[string]any{}
+	}
+	welfareMu.Lock()
+	defer welfareMu.Unlock()
+	st := LoadCreditHistory()
+	a, ok := st.Accounts[key]
+	if !ok {
+		return []map[string]any{}
+	}
+	out := make([]map[string]any, 0, len(a.Entries))
+	for _, e := range a.Entries {
+		out = append(out, map[string]any{"time": e.Time, "type": e.Type, "amount": e.Amount, "balance": e.Balance, "used": e.Used, "note": e.Note})
+	}
+	return out
+}
+
+// TodayConsumedFromLedger sums today's consume entries (host-local date).
+func TodayConsumedFromLedger(acc *core.Account) float64 {
+	today := shared.TodayCST()
+	total := 0.0
+	for _, e := range CreditHistoryFor(acc) {
+		if shared.Str(e["type"]) != "consume" {
+			continue
+		}
+		tm := shared.Str(e["time"])
+		if len(tm) < 10 || tm[:10] != today {
+			continue
+		}
+		amt := shared.ToFloat(e["amount"])
+		if amt < 0 {
+			amt = -amt
+		}
+		total += amt
+	}
+	return RoundCredit(total)
+}
