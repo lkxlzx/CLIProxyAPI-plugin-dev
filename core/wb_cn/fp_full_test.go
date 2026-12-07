@@ -24,8 +24,8 @@ func TestFullFingerprintIsolation(t *testing.T) {
 	if !sameDeviceTokenBody(wbDeviceToken(a1, t1), wbDeviceToken(a1, t1)) {
 		t.Fatal("device token body unstable per account")
 	}
-	if wbDeviceToken(a1, t1) == wbDeviceToken(a2, t2) {
-		t.Fatal("device token shared across accounts")
+	if sameDeviceTokenBody(wbDeviceToken(a1, t1), wbDeviceToken(a2, t2)) {
+		t.Fatal("device token body shared across accounts")
 	}
 
 	// Per-request ids: two requests from the SAME account must have DIFFERENT
@@ -78,7 +78,8 @@ func TestSharedRealDeviceTokenDeduped(t *testing.T) {
 	if d2 == shared {
 		t.Fatalf("second account must NOT reuse the shared real device token")
 	}
-	if d2 != wbSyntheticDeviceToken("workbuddy-cn|dedup-B") {
+	// Compare bodies only: the synthetic token restamps the timestamp每 call.
+	if !sameDeviceTokenBody(d2, wbSyntheticDeviceToken("workbuddy-cn|dedup-B")) {
 		t.Fatalf("second account should get its own synthesized token")
 	}
 }

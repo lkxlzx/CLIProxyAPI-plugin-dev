@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   check:
@@ -20,18 +21,29 @@ jobs:
       - name: Vet
         run: |
           export CC="zig cc -target x86_64-linux-gnu"
-          CGO_ENABLED=1 go vet ./...
+          CGO_ENABLED=1 go vet ./... 2>&1 | tee vet.log
       - name: Test (race)
+        # -count=1 disables the result cache so a stale pass never masks a flaky
+        # fail; tee captures the full log for the artifact below.
         run: |
           export CC="zig cc -target x86_64-linux-gnu"
-          CGO_ENABLED=1 go test -race ./...
-      - name: Test diagnostics (on failure)
-        # Surface per-package -race failures: the default log collapses them and
-        # a flaky step is otherwise indistinguishable from a compile error.
+          CGO_ENABLED=1 go test -race -count=1 ./... 2>&1 | tee race.log
+      - name: Upload test logs
+        # Always upload: the failure log is what makes a flaky red actionable.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: |
+            race.log
+            vet.log
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Show failure tail
         if: failure()
         run: |
-          export CC="zig cc -target x86_64-linux-gnu"
-          CGO_ENABLED=1 go test -race -count=1 -v ./... 2>&1 | tail -n 200
+          echo "===== vet.log (tail) ====="; tail -n 80 vet.log || true
+          echo "===== race.log (tail) ====="; tail -n 120 race.log || true
       - name: UI render smoke
         # Catches "syntax valid but runtime undefined" defects in the embedded
         # panel — e.g. a declared-then-deleted global that only breaks at render.
