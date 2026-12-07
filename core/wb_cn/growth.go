@@ -33,8 +33,9 @@ func GrowthClientToken() string {
 		hex.EncodeToString(b[8:10]), hex.EncodeToString(b[10:16]))
 }
 
-// growth-center endpoint paths (do NOT "normalize" the /v2 prefix away —
-// tasks carry it, travel/streak do not).
+// legacy growth-center endpoint paths. The official 5.12.3 client no longer
+// calls these (activity.go holds the current surface); they are fallbacks only.
+// Do NOT "normalize" the /v2 prefix away — tasks carry it, travel/streak do not.
 const (
 	growthTasksListPath   = "/v2/activity/growth/tasks"
 	growthTasksAcceptPath = "/v2/activity/growth/tasks/accept"
@@ -64,7 +65,11 @@ const growthWebBaseCN = "https://www.workbuddy.cn"
 // growthBucketKey scopes per-account concurrency.
 func growthBucketKey(acc *core.Account) string { return "workbuddy-cn|" + acc.UID }
 
-// growthSpec builds a spec on the growth/billing domain with billing headers.
+// growthSpec builds a spec for the LEGACY growth-center surface. The official
+// 5.12.3 desktop client no longer calls most of these paths (activity.go holds
+// the ones it does), so they are a fallback only and must be requested WITHOUT
+// browser markers (Origin/Referer) so the gateway sees the same desktop identity
+// as every other call.
 func growthSpec(acc *core.Account, base, method, path string, body any) (*engine.RequestSpec, error) {
 	t, err := tokensOf(acc)
 	if err != nil {
@@ -75,9 +80,11 @@ func growthSpec(acc *core.Account, base, method, path string, body any) (*engine
 		payload, _ = json.Marshal(body)
 	}
 	h := billingHeaders(acc, t)
-	if base == billingBase {
-		h.Set("Origin", billingBase)
-		h.Set("Referer", billingBase+"/")
+	h.Set("X-IDE-Type", "WorkBuddy")
+	h.Set("X-IDE-Name", "WorkBuddy")
+	h.Set("X-IDE-Version", desktopVersionCN())
+	if dept := departmentInfo(acc); dept != "" {
+		h.Set("X-Department-Info", dept)
 	}
 	return &engine.RequestSpec{
 		Method: method, URL: base + path, Headers: h, Body: payload,
@@ -95,21 +102,21 @@ func (Core) GrowthAcceptTasksSpec(acc *core.Account, codes []string) (*engine.Re
 	return growthSpec(acc, realmBaseURL, "POST", growthTasksAcceptPath, map[string]any{"task_codes": codes})
 }
 
-// GrowthClaimSpec claims ONE task reward on the WEB domain (workbuddy.cn).
+// GrowthClaimSpec claims ONE task reward. The path lives on the web host but is
+// requested with the DESKTOP identity (no Origin/Referer/x-client-platform:web):
+// advertising as a web page made the gateway see a different client than the
+// rest of the plugin's traffic.
 func (Core) GrowthClaimSpec(acc *core.Account, taskCode string) (*engine.RequestSpec, error) {
 	t, err := tokensOf(acc)
 	if err != nil {
 		return nil, err
 	}
 	h := billingHeaders(acc, t)
-	h.Set("Origin", growthWebBaseCN)
-	h.Set("Referer", growthWebBaseCN+"/profile/growth-center")
-	h.Set("x-client-platform", "web")
-	if acc.UID != "" {
-		h.Set("X-User-Id", acc.UID)
-	}
-	if t.Domain != "" {
-		h.Set("X-Domain", t.Domain)
+	h.Set("X-IDE-Type", "WorkBuddy")
+	h.Set("X-IDE-Name", "WorkBuddy")
+	h.Set("X-IDE-Version", desktopVersionCN())
+	if dept := departmentInfo(acc); dept != "" {
+		h.Set("X-Department-Info", dept)
 	}
 	return &engine.RequestSpec{
 		Method: "POST", URL: growthWebBaseCN + "/activity/growth/tasks/" + pathEscape(taskCode) + "/claim",
@@ -148,6 +155,10 @@ func (Core) GrowthTravelClaimSpec(acc *core.Account, recordID int64) (*engine.Re
 }
 
 // GrowthBuddyQuotaSpec returns the buddy box quota (energy sink).
+//
+// LEGACY: the official client replaces this with GET /v2/activity/growth/buddy/info
+// (see GrowthBuddyInfoSpec in activity.go). Kept as a fallback for servers that
+// still serve the old path.
 func (Core) GrowthBuddyQuotaSpec(acc *core.Account) (*engine.RequestSpec, error) {
 	return growthSpec(acc, realmBaseURL, "GET", growthBuddyQuotaPath, nil)
 }
