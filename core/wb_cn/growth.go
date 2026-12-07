@@ -19,8 +19,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
 )
 
 // GrowthClientToken mints the client_token idempotency token the streak redeem /

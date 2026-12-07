@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/internal"
-	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 // RequestInterceptResponse mirrors pluginapi.RequestInterceptResponse.

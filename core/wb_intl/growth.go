@@ -11,8 +11,8 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
 )
 
 // billingReportPath is the chat-activity telemetry sink (shared path; the host

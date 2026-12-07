@@ -4,14 +4,14 @@ import (
 	"context"
 	"time"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
-	"github.com/lkxlzx/workbuddy-plugin/v3/infoengine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/infoengine"
 
 	// Register the three cores (their init() calls core.Register).
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/codearts"
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/wb_cn"
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/wb_intl"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/codearts"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_intl"
 )
 
 // Global singletons: Eng = the single network layer; Info = read-only data relay.

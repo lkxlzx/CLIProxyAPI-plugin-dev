@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 )
 
 // TestExpiresSoonCapability asserts the CN core actually satisfies

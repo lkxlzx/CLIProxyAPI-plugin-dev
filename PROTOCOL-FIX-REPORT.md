@@ -1,6 +1,6 @@
 # V3 插件协议兼容修复报告
 
-- **对象**：`workbuddy-plugin-dev/v3`（独立 module `github.com/lkxlzx/workbuddy-plugin/v3`，版本 3.0.0）
+- **对象**：`workbuddy-plugin-dev/v3`（独立 module `github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3`，版本 3.0.0）
 - **范围**：CodeArts（CA）账号在 CPA 宿主下的协议兼容、并发与页面加载问题；对照 V2（`workbuddy-plugin-dev/` 与 `internal/ca`、`codearts-plugin`）及 hub 参考实现（`/tmp/wb_hub`，`wb_codearts.py` / `wb_proxy.py`）
 - **产物**：Linux 发行版（amd64 / arm64），未启用本地测试环境
 

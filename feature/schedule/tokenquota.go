@@ -21,8 +21,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/hostauth"
-	"github.com/lkxlzx/workbuddy-plugin/v3/internal"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 )
 
 const tokenQuotaKey = "token_quota"

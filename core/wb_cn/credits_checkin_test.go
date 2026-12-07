@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
 )
 
 // stubDo records requested URLs and returns canned bodies per path suffix.

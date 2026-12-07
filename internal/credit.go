@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 )
 
 // PickCheapestModel returns the concrete model id with the smallest credit

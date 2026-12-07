@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
-	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 // ParseISO parses an ISO-8601 timestamp (with or without fractional seconds/Z).

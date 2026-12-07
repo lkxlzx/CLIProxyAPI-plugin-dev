@@ -1,6 +1,6 @@
 # WorkBuddy × CodeArts 插件 · V3
 
-独立 go module `github.com/lkxlzx/workbuddy-plugin/v3`。V2 的完整重写：三核心物理隔离、专用并发引擎、只读数据中转、UI 接口全对齐，已在真实 CPA 宿主端到端验证通过。
+独立 go module `github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3`。V2 的完整重写：三核心物理隔离、专用并发引擎、只读数据中转、UI 接口全对齐，已在真实 CPA 宿主端到端验证通过。
 
 ## 分层
 ```

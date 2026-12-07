@@ -8,8 +8,8 @@ import (
 	"encoding/json"
 	"strconv"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/feature/schedule"
-	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/schedule"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 func handleExecutorCountTokens(raw []byte) ([]byte, error) {

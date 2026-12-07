@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 // buildChatBody converts a chat-completions payload into CodeArts /api/v2/chat/

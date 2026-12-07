@@ -4,10 +4,10 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/codearts"
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/wb_cn"
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/wb_intl"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/codearts"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_intl"
 )
 
 func buildID(t *testing.T, p core.Provider, uid string) core.Identity {

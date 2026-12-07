@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	"github.com/lkxlzx/workbuddy-plugin/v3/hostauth"
-	"github.com/lkxlzx/workbuddy-plugin/v3/internal"
-	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 // HandleAccountsStatus implements GET /plugins/accounts/status: a cheap,

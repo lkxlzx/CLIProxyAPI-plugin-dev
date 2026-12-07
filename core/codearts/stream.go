@@ -15,8 +15,8 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
-	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 // caStreamDecoder adapts CodeArts SSE into engine.StreamDecoder. It keeps the

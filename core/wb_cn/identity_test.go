@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 )
 
 // TestChatHeaderFingerprint pins the CN desktop chat envelope to the header set

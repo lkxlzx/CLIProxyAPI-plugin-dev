@@ -1,7 +1,7 @@
 # 阶段-1 前置定稿（P0 四件套）· V3 重构
 
 > 动工前必须钉死的 4 件事。本文档定稿后即作为阶段0 的实现契约。
-> 仓库：lkxlzx/workbuddy-plugin 分支 V3（在 V2 基础上重构）。
+> 仓库：lkxlzx/CLIProxyAPI-plugin-dev 分支 V3（在 V2 基础上重构）。
 
 ---
 

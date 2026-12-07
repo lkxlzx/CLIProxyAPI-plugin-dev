@@ -3,7 +3,7 @@ package internal
 import (
 	"testing"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 )
 
 // MinExpiringDays must IGNORE already-expired packages (Days<0) when a valid one

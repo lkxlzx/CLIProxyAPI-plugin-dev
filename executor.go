@@ -13,12 +13,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
-	"github.com/lkxlzx/workbuddy-plugin/v3/feature/floor"
-	"github.com/lkxlzx/workbuddy-plugin/v3/feature/schedule"
-	"github.com/lkxlzx/workbuddy-plugin/v3/internal"
-	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/floor"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/schedule"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 type executorRequest struct {

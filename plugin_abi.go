@@ -48,8 +48,8 @@ import (
 	"fmt"
 	"unsafe"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/feature/activity"
-	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/activity"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 var hostAPI *C.cliproxy_host_api

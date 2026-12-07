@@ -7,9 +7,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	"github.com/lkxlzx/workbuddy-plugin/v3/hostauth"
-	"github.com/lkxlzx/workbuddy-plugin/v3/internal"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 )
 
 // handleImport imports a credential document from any of these shapes:

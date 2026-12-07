@@ -4,7 +4,7 @@ package core
 // wb_cn and wb_intl catalogue builders) into ModelPromotion entries and
 // resolve them onto each model by its modelIds list.
 
-import "github.com/lkxlzx/workbuddy-plugin/v3/shared"
+import "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 
 // PromotionsFor returns the enabled promotions from the raw modelPromotions
 // array that target the given model id, in priority order (higher first).

@@ -1,4 +1,4 @@
-module github.com/lkxlzx/workbuddy-plugin/v3
+module github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3
 
 go 1.26.0
 

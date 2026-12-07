@@ -6,11 +6,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	"github.com/lkxlzx/workbuddy-plugin/v3/core/wb_cn"
-	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
-	"github.com/lkxlzx/workbuddy-plugin/v3/hostauth"
-	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 // authRefreshLock per-auth mutex + last map (from executor).

@@ -1,10 +1,10 @@
 package main
 
 import (
-	"github.com/lkxlzx/workbuddy-plugin/v3/feature/model"
-	"github.com/lkxlzx/workbuddy-plugin/v3/feature/oauth"
-	"github.com/lkxlzx/workbuddy-plugin/v3/feature/schedule"
-	"github.com/lkxlzx/workbuddy-plugin/v3/shared"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/model"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/oauth"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/schedule"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 // handleMethod is the single RPC entry: route each plugin method.

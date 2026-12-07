@@ -3,7 +3,7 @@ package wb_cn
 import (
 	"testing"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 )
 
 // TestDeviceTokenIsolation verifies X-Device-Token is:

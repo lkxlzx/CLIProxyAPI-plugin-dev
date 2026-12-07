@@ -1,7 +1,7 @@
 package wb_cn
 
 import (
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"testing"
 )
 

@@ -3,7 +3,7 @@ package wb_cn
 import (
 	"testing"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 )
 
 // TestFullFingerprintIsolation audits every per-account fingerprint axis:

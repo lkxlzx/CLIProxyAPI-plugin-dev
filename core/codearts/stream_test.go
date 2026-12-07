@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
 )
 
 func decodeAll(t *testing.T, body string) ([]string, error) {

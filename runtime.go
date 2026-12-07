@@ -8,7 +8,7 @@ package main
 
 import (
 	// Register the three cores (their init() calls core.Register).
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/codearts"
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/wb_cn"
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/wb_intl"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/codearts"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_intl"
 )

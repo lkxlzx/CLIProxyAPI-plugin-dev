@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/hostauth"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
 )
 
 func persistQuota(name string, q *tokenQuotaConfig) {

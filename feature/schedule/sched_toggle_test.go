@@ -3,7 +3,7 @@ package schedule
 import (
 	"testing"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/internal"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 )
 
 // TestSchedToggleWired proves the UI toggle gates internal's auto-rebalance hook.

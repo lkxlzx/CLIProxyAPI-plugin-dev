@@ -5,11 +5,11 @@ import (
 	"os"
 	"testing"
 
-	"github.com/lkxlzx/workbuddy-plugin/v3/core"
-	"github.com/lkxlzx/workbuddy-plugin/v3/internal"
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/codearts"
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/wb_cn"
-	_ "github.com/lkxlzx/workbuddy-plugin/v3/core/wb_intl"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/codearts"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
+	_ "github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_intl"
 )
 
 // A hub "workbuddy-accounts" export entry must be converted to the CPA credential
