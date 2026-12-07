@@ -1,103 +1,142 @@
 package wb_cn
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/lkxlzx/workbuddy-plugin/v3/core"
 )
 
-// TestChatHeaderFingerprint asserts the CN chat envelope carries every header
-// the official workbuddy desktop client sends (V2 client_identity default case),
-// with the correct values that are load-bearing for the anti-abuse fingerprint.
+// TestChatHeaderFingerprint pins the CN desktop chat envelope to the header set
+// captured from WorkBuddy 5.12.3 on 2026-12-07 (exactly 28 headers on the wire,
+// plus Authorization). Any drift here is a client-fingerprint mismatch.
 func TestChatHeaderFingerprint(t *testing.T) {
-	acc := &core.Account{Provider: core.ProviderWBCN, UID: "u-1", Domain: "www.workbuddy.cn",
-		Opaque: map[string]any{"accessToken": "eyJ.test.tok", "enterpriseId": ""}}
+	acc := &core.Account{
+		Provider: core.ProviderWBCN,
+		UID:      "u-1",
+		Domain:   "www.workbuddy.cn",
+		Opaque:   map[string]any{"accessToken": "eyJ.test.tok", "enterpriseId": ""},
+	}
 	tk, _ := tokensOf(acc)
-	// inject token
-	acc.Opaque["accessToken"] = "eyJ.test.tok"
-	tk, _ = tokensOf(acc)
 	h := chatHeaders(acc, tk, core.Identity{}, "hy4std", "")
 
+	// Exact values observed on the wire.
 	want := map[string]string{
-		"Content-Type":            "application/json",
-		"X-Product":               "SaaS",
-		"X-Domain":                "www.workbuddy.cn",
-		"X-User-Id":               "u-1",
-		"Authorization":           "Bearer eyJ.test.tok",
-		"X-Agent-Intent":          "craft",
-		"X-Agent-Purpose":         "conversation",
-		"X-Agent-Type":            "main",
-		"X-Agent-Runtime":         "local-agent",
-		"X-Ide-Type":              "WorkBuddy",
-		"X-Ide-Name":              "WorkBuddy",
-		"X-Ide-Version":           "5.9.3",
-		"User-Agent":              "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0",
-		"Accept":                  "application/json",
-		"Accept-Encoding":         "gzip, compress, deflate, br",
-		"X-Requested-With":        "XMLHttpRequest",
-		"X-Codebuddy-Request":     "1",
-		"Acp-Connection-Id":       "",
-		"Caller_Method":           "",
-		"X-Private-Data":          "false",
-		"X-Stainless-Lang":        "js",
-		"X-Stainless-Runtime":     "node",
-		"X-Stainless-Retry-Count": "0",
+		"Content-Type":       "application/json",
+		"Accept":             "application/json",
+		"User-Agent":         "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+		"X-Client-Version":   "5.12.3",
+		"X-Client-Platform":  "windows",
+		"X-Client-Product":   "WorkBuddy",
+		"X-Product":          "SaaS",
+		"X-Domain":           "www.workbuddy.cn",
+		"X-User-Id":          "u-1",
+		"Authorization":      "Bearer eyJ.test.tok",
+		"X-Agent-Intent":     "craft",
+		"X-Agent-Purpose":    "conversation",
+		"X-Agent-Runtime":    "local-agent",
+		"X-Ide-Type":         "WorkBuddy",
+		"X-Ide-Name":         "WorkBuddy",
+		"X-Ide-Version":      "5.12.3",
+		"X-Private-Data":     "false",
 	}
 	for k, v := range want {
-		got := h.Get(k)
-		if k == "Acp-Connection-Id" || k == "Caller_Method" {
-			if !headerPresent(h, k) {
-				t.Errorf("missing header %q", k)
-			}
-			continue
-		}
-		if got != v {
+		if got := h.Get(k); got != v {
 			t.Errorf("header %q = %q, want %q", k, got, v)
 		}
 	}
-	// headers that must be PRESENT (non-empty or just present)
-	for _, k := range []string{"X-Conversation-ID", "X-Conversation-Request-ID", "X-Root-Request-ID",
-		"X-Conversation-Message-ID", "X-Request-ID", "Baggage", "X-Trace-Id", "X-B3-Traceid",
-		"X-B3-Spanid", "X-B3-Sampled", "Traceparent", "B3", "X-B3-Parentspanid", "X-Device-Token",
-		"X-Stainless-Os", "X-Stainless-Arch", "X-Stainless-Package-Version", "X-Stainless-Runtime-Version"} {
-		if !headerPresent(h, k) {
-			t.Errorf("missing required header %q", k)
+
+	// Headers the official client NEVER sends on model traffic.
+	forbidden := []string{
+		"X-Stainless-Lang", "X-Stainless-OS", "X-Stainless-Arch",
+		"X-Stainless-Runtime", "X-Stainless-Runtime-Version",
+		"X-Stainless-Package-Version", "X-Stainless-Retry-Count",
+		"X-Stainless-Timeout",
+		"Baggage", "Caller_Method", "Acp-Connection-Id",
+		"Content-Encoding", "Accept-Encoding",
+		"X-Root-Request-ID", "X-Agent-Type",
+		"Origin", "Referer",
+	}
+	for _, k := range forbidden {
+		if headerPresent(h, k) {
+			t.Errorf("header %q must NOT be sent (official client omits it)", k)
 		}
 	}
-	// X-Root-Request-ID must equal X-Conversation-Request-ID
-	if h.Get("X-Root-Request-ID") != h.Get("X-Conversation-Request-ID") {
-		t.Errorf("X-Root-Request-ID != X-Conversation-Request-ID")
+
+	// Trace family must be complete.
+	for _, k := range []string{
+		"X-Trace-ID", "X-B3-TraceId", "X-B3-SpanId", "X-B3-Sampled",
+		"X-B3-ParentSpanId", "traceparent", "b3",
+	} {
+		if h.Get(k) == "" {
+			t.Errorf("missing trace header %q", k)
+		}
 	}
-	// baggage must reference the session id
-	if !strings.Contains(h.Get("Baggage"), "codebuddy.session_id=") {
-		t.Errorf("baggage malformed: %q", h.Get("Baggage"))
+
+	// ID shapes.
+	hex32 := regexp.MustCompile(`^[0-9a-f]{32}$`)
+	if !hex32.MatchString(h.Get("X-Request-ID")) {
+		t.Errorf("X-Request-ID %q is not 32 lowercase hex", h.Get("X-Request-ID"))
 	}
-	// X-Device-Token must be the synthesized v3: shape
+	if h.Get("X-Request-ID") != h.Get("X-Conversation-Message-ID") {
+		t.Errorf("X-Request-ID must equal X-Conversation-Message-ID")
+	}
+	if !hex32.MatchString(h.Get("X-Conversation-Request-ID")) {
+		t.Errorf("X-Conversation-Request-ID %q is not 32 hex", h.Get("X-Conversation-Request-ID"))
+	}
+	// X-Conversation-ID is a dashed UUID.
+	dashed := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	if !dashed.MatchString(h.Get("X-Conversation-ID")) {
+		t.Errorf("X-Conversation-ID %q is not a dashed UUID", h.Get("X-Conversation-ID"))
+	}
+
+	// Device token must be v3 shape.
 	if !strings.HasPrefix(h.Get("X-Device-Token"), "v3:") {
-		t.Errorf("device token not v3 shape: %q", h.Get("X-Device-Token")[:10])
+		t.Errorf("device token not v3 shape")
 	}
 }
 
 func headerPresent(h interface{ Get(string) string }, k string) bool {
-	// headerPresent checks presence even for empty values.
-	return h.Get(k) != "" || h.Get(k) == "" && hasKey(h, k)
-}
-
-func hasKey(h interface{ Get(string) string }, k string) bool {
 	type hv interface{ Values(string) []string }
 	if v, ok := h.(hv); ok {
 		return len(v.Values(k)) > 0
 	}
-	return false
+	return h.Get(k) != ""
+}
+
+// TestChatHeaderCount asserts the envelope stays close to the observed 28-header
+// set — a large deviation signals accidental additions.
+func TestChatHeaderCount(t *testing.T) {
+	acc := &core.Account{
+		Provider: core.ProviderWBCN,
+		UID:      "u-1",
+		Domain:   "www.workbuddy.cn",
+		Opaque:   map[string]any{"accessToken": "eyJ.test.tok"},
+	}
+	tk, _ := tokensOf(acc)
+	h := chatHeaders(acc, tk, core.Identity{}, "m", "")
+	n := len(h)
+	// 25 exact + trace(7) ≈ 25..29 depending on optional device token.
+	if n < 24 || n > 30 {
+		names := make([]string, 0, n)
+		for k := range h {
+			names = append(names, k)
+		}
+		t.Errorf("header count = %d, want 24..30; got: %v", n, names)
+	}
 }
 
 // TestBillingHeaderFingerprint asserts the CN billing envelope matches V2
 // applyBillingShell+Identity+Finishing: NO Origin/Referer, Accept=application/json,
 // X-Product=SaaS, X-Request-ID present, device token present.
 func TestBillingHeaderFingerprint(t *testing.T) {
-	acc := &core.Account{Provider: core.ProviderWBCN, UID: "u-1", Domain: "www.codebuddy.cn",
-		Opaque: map[string]any{"accessToken": "eyJ.test.tok", "domain": "www.codebuddy.cn"}}
+	acc := &core.Account{
+		Provider: core.ProviderWBCN,
+		UID:      "u-1",
+		Domain:   "www.codebuddy.cn",
+		Opaque:   map[string]any{"accessToken": "eyJ.test.tok", "domain": "www.codebuddy.cn"},
+	}
 	tk, _ := tokensOf(acc)
 	h := billingHeaders(acc, tk)
 	if h.Get("Content-Type") != "application/json" {

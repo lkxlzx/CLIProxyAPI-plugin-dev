@@ -17,8 +17,8 @@ func TestProductFingerprints(t *testing.T) {
 		product, ua, ide string
 		wantEndpoint     string
 	}{
-		{"workbuddy", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", "WorkBuddy", "https://www.workbuddy.cn"},
-		{"cli", "CLI/2.182.0 CodeBuddy/2.182.0", "CLI", "https://www.workbuddy.cn"},
+		{"workbuddy", "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0", "WorkBuddy", "https://www.workbuddy.cn"},
+		{"cli", "CLI/2.181.0 CodeBuddy/2.181.0", "CLI", "https://www.workbuddy.cn"},
 		{"ide", "CodeBuddyIDE/4.12.4 CodeBuddy/4.12.4", "CodeBuddyIDE", "https://copilot.tencent.com"},
 		{"vscode", "VSCode/1.119.0 CodeBuddy/4.12.39997873", "VSCode", "https://www.workbuddy.cn"},
 	}

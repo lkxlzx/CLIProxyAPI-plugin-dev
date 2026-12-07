@@ -17,9 +17,9 @@ const (
 	prodCLI       = "cli"
 )
 
-// version constants (CN realm; live-captured).
+// version constants (CN realm; live-captured 2026-12-07).
 const (
-	dVerCN = "5.9.3" // workbuddy desktop CN
+	dVerCN = "5.12.3" // workbuddy desktop CN
 
 	vscodeProductName    = "CodeBuddy"
 	vscodePlatformName   = "VSCode"
@@ -30,7 +30,7 @@ const (
 	ideIDEType          = "CodeBuddyIDE"
 	ideProductVersionCN = "4.12.4"
 
-	cliVersionCN = "2.182.0"
+	cliVersionCN = "2.181.0"
 )
 
 // normalizeProduct maps credential spellings to a canonical product.

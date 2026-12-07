@@ -6,8 +6,10 @@ const (
 	chatXDomain    = "www.workbuddy.cn"            // chat X-Domain for CN workbuddy product
 	chatBaseURL    = "https://www.workbuddy.cn"    // chat POST base (CN workbuddy product)
 	billingBase    = "https://www.codebuddy.cn"    // billing/report base for CN
-	desktopUA      = "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0"
-	realmUA        = "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0"
+	// Live capture 2026-12-07 (WorkBuddy desktop 5.12.3): the UA repeats the
+	// product token twice by design — that duplication is itself a fingerprint.
+	desktopUA      = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
+	realmUA        = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
 	productName    = "workbuddy"
 	realmDomain    = "copilot.tencent.com"
 	acceptLanguage = "zh-CN"
@@ -17,7 +19,7 @@ const (
 	openAISDKPackageVersion = "6.25.0"
 	openAISDKRuntimeVersion = "v22.21.1"
 
-	desktopClientVersionCN = "5.9.3"
+	desktopClientVersionCN = "5.12.3"
 )
 
 func desktopVersionCN() string { return desktopClientVersionCN }

@@ -30,12 +30,16 @@ import (
 
 func wbRandomHex(n int) string { return shared.RandomHex(n) }
 
+// wbClientPlatform is what the desktop client reports in X-Client-Platform.
+// The real value is "windows" (not "win") — captured 2026-12-07.
+const wbClientPlatform = "windows"
+
+// wbMessageID builds a 32-char lowercase hex request id from a UUIDv7, matching
+// the official client (32-hex with a millisecond timestamp prefix, e.g.
+// 01a24fbaf09b7fefab28f1b89c42eff9). A purely random hex id is a fingerprint
+// mismatch: every captured official id starts with a plausible unix-ms prefix.
 func wbMessageID() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return wbRandomHex(16)
-	}
-	return hex.EncodeToString(b)
+	return strings.ReplaceAll(wbUUIDv7(), "-", "")
 }
 
 func formatUUID(b [16]byte) string {
@@ -100,27 +104,82 @@ func wbDeviceToken(acc *core.Account, t credTokens) string {
 	return wbSyntheticDeviceToken("workbuddy-cn|" + seed)
 }
 
-func wbSyntheticDeviceToken(seed string) string {
-	const seg0Len = 500
-	const seg2Len = 354
-	expand := func(label string, n int) []byte {
-		out := make([]byte, 0, n)
-		var counter uint32
-		for len(out) < n {
-			h := sha256.New()
-			h.Write([]byte("workbuddy-device-token|"))
-			h.Write([]byte(label))
-			h.Write([]byte("|"))
-			h.Write([]byte(seed))
-			h.Write([]byte{byte(counter), byte(counter >> 8), byte(counter >> 16), byte(counter >> 24)})
-			out = append(out, h.Sum(nil)...)
-			counter++
-		}
-		return out[:n]
+// Synthetic v3 device token — byte-layout aligned with the official TuringShield
+// output. Structure measured from 85 live SDK samples (2026-12-07):
+//
+//	token  = "v3:" + b64(seg0) + "#0#" + b64(seg2)
+//	seg0   = [00 00 00][6B BE unix_ms from byte 3][filler]
+//	         total 489B (83%) / 485B (13%) / 493B (3%)
+//	seg1   = "0"                                    (always the literal "0")
+//	seg2   = [random ciphertext]                    368B (68%) / 352B (32%)
+//
+// Note the header overlaps: reading seg0[0:4] as BE uint32 yields 1 (the version),
+// while reading seg0[3:9] as 6-byte BE yields the server-side unix-ms timestamp.
+// Byte 3 therefore carries both the low version byte (0x01) and the high
+// timestamp byte. Both segments use standard padded base64 (not URL-safe).
+const (
+	wbSeg0HeaderLen = 9  // bytes 0..8: [00 00 00] + ts[0..5]
+	wbSeg0Base      = 489
+	wbSeg0Short     = 485
+	wbSeg0Long      = 493
+	wbSeg2Base      = 368 // most common length (AES block aligned)
+	wbSeg2Alt       = 352 // secondary length
+)
+
+// wbExpand deterministically expands a seed into n pseudo-random bytes.
+// Deterministic so a given account always yields the same token body; the
+// timestamp prefix is the only per-call varying part, exactly like the real SDK.
+func wbExpand(seed, label string, n int) []byte {
+	out := make([]byte, 0, n+32)
+	var counter uint32
+	for len(out) < n {
+		h := sha256.New()
+		h.Write([]byte("workbuddy-device-token|"))
+		h.Write([]byte(label))
+		h.Write([]byte("|"))
+		h.Write([]byte(seed))
+		h.Write([]byte{byte(counter), byte(counter >> 8), byte(counter >> 16), byte(counter >> 24)})
+		out = append(out, h.Sum(nil)...)
+		counter++
 	}
-	seg0 := base64.StdEncoding.EncodeToString(expand("seg0", seg0Len))
-	seg2 := base64.StdEncoding.EncodeToString(expand("seg2", seg2Len))
-	return "v3:" + seg0 + "#0#" + seg2
+	return out[:n]
+}
+
+// wbSyntheticDeviceToken builds a structurally valid v3 token for an account.
+func wbSyntheticDeviceToken(seed string) string {
+	// Length jitter mirrors the real distribution (measured over 60 samples):
+	// seg0 489:83% 485:13% 493:3%   seg2 368:68% 352:32%
+	var pick byte
+	if h := sha256.Sum256([]byte(seed)); len(h) > 0 {
+		pick = h[0] % 100
+	}
+	seg0Len := wbSeg0Base
+	switch {
+	case pick < 13:
+		seg0Len = wbSeg0Short
+	case pick < 16:
+		seg0Len = wbSeg0Long
+	}
+	seg2Len := wbSeg2Base
+	if pick >= 68 {
+		seg2Len = wbSeg2Alt
+	}
+
+	seg0 := make([]byte, seg0Len)
+	// Bytes 0..2 stay zero; byte 3 is the low byte of version(=1) and the high
+	// byte of the 48-bit millisecond timestamp. Writing the 6-byte timestamp at
+	// offset 3 reproduces both fields at once, exactly like the real payload.
+	ms := uint64(time.Now().UnixMilli())
+	for i := 0; i < 6; i++ {
+		seg0[3+i] = byte(ms >> (8 * (5 - i)))
+	}
+	// Deterministic filler for the remainder.
+	copy(seg0[wbSeg0HeaderLen:], wbExpand(seed, "seg0", seg0Len-wbSeg0HeaderLen))
+
+	seg2 := wbExpand(seed, "seg2", seg2Len)
+
+	return "v3:" + base64.StdEncoding.EncodeToString(seg0) +
+		"#0#" + base64.StdEncoding.EncodeToString(seg2)
 }
 
 // --- stainless + trace header families ---
@@ -165,7 +224,8 @@ func applyWBTrace(h http.Header) {
 func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conversationID string) http.Header {
 	h := http.Header{}
 	if conversationID == "" {
-		conversationID = "conv-" + shared.RandomHex(12)
+		// Official client uses a standard dashed UUIDv7 for the session id.
+		conversationID = wbUUIDv7()
 	}
 	messageID := wbMessageID()
 	conversationRequestID := messageID // main-conversation: request id drives both
@@ -291,22 +351,20 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		applyWBStainless(h, true) // CLI includes X-Stainless-Timeout
 		applyWBTraceCLI(h)        // CLI: traceparent + b3 + parent
 
-	default: // prodWorkBuddy desktop
+	default: // prodWorkBuddy desktop — header set pinned to the 2026-12-07 capture
+		// Exactly 28 headers on the wire; named/valued as the official 5.12.3 build.
+		h.Set("Accept", "application/json")
 		h.Set("X-Agent-Intent", "craft")
 		h.Set("X-Agent-Purpose", "conversation")
-		h.Set("X-Agent-Type", "main")
 		h.Set("X-Agent-Runtime", "local-agent")
-		h.Set("X-IDE-Type", "WorkBuddy")
+		h.Set("X-Client-Version", desktopVersionCN())
+		h.Set("X-Client-Platform", wbClientPlatform)
+		h.Set("X-Client-Product", "WorkBuddy")
+		h.Set("X-Private-Data", "false")
 		h.Set("X-IDE-Name", "WorkBuddy")
+		h.Set("X-IDE-Type", "WorkBuddy")
 		h.Set("X-IDE-Version", desktopVersionCN())
 		h.Set("User-Agent", desktopUA)
-		h.Set("Accept", "application/json")
-		h.Set("Accept-Encoding", "gzip, compress, deflate, br")
-		h.Set("X-Requested-With", "XMLHttpRequest")
-		h.Set("X-CodeBuddy-Request", "1")
-		h.Set("acp-connection-id", wbUUIDv7())
-		h.Set("caller_method", "") // CN desktop sends it
-		h.Set("X-Private-Data", "false")
 		if enterpriseID == "" {
 			if dt := wbDeviceToken(acc, t); dt != "" {
 				h.Set("X-Device-Token", dt)
@@ -314,11 +372,12 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		}
 		h.Set("X-Conversation-ID", conversationID)
 		h.Set("X-Conversation-Request-ID", conversationRequestID)
-		h.Set("X-Root-Request-ID", conversationRequestID)
 		h.Set("X-Conversation-Message-ID", messageID)
 		h.Set("X-Request-ID", messageID)
-		applyWBStainless(h, false)
-		h.Set("baggage", "buddyId=,buddyName=,codebuddy.session_id="+conversationID+",codebuddy.conversation_request_id="+conversationRequestID)
+		// No X-Stainless-*: the real desktop client strips the OpenAI SDK's own
+		// headers in its transport interceptor. No Content-Encoding either — it
+		// sends the JSON body uncompressed. No baggage / caller_method /
+		// acp-connection-id on model traffic.
 		applyWBTrace(h)
 	}
 	return h

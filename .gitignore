@@ -28,3 +28,7 @@ Thumbs.db
 
 # Commit message scratch files
 .msg.txt
+
+# Reverse-engineering workspace (asar dumps, capture logs, probe scripts).
+# Large and machine-local; never committed.
+.wb-analysis/

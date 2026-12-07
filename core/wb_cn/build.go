@@ -64,7 +64,15 @@ func buildChatBodyProduct(payload []byte, model, product string) (map[string]any
 		delete(in, "previous_response_id")
 		in["cache_retention"] = "long"
 	}
-	convID := "conv-" + shared.RandomHex(12)
+	// Official client uses a dashed UUIDv7 for X-Conversation-ID; reuse the
+	// caller-provided conversation_id when present so a session stays stable.
+	convID := ""
+	if s, ok := in["conversation_id"].(string); ok {
+		convID = strings.TrimSpace(s)
+	}
+	if convID == "" {
+		convID = wbUUIDv7()
+	}
 	return in, convID, nil
 }
 
