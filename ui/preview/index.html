@@ -1379,6 +1379,12 @@ const modelCatalogDemo = { cn: { plan: "", paid: false, models: [] },
                            codearts: { plan: "", paid: false, models: [] } };
 let modelCatalogLoaded = false;
 
+// The account list. Declared const (replaced in place via splice, never rebound):
+// hydrateFromManagement writes into this array. It was accidentally dropped when
+// the hardcoded model seed was removed, which left `accounts` undeclared and broke
+// every renderer that reads it.
+const accounts = [];
+
 const state = { realm: "all", status: "all", plan: "all", quota: "all", search: "", sort: "recent", sortDir: "desc", tab: "accounts", accountView: "table", page: 1, pageSize: 10, activityPageSize: 10, schedPage: 1, schedPageSize: 10, schedSortKey: "priority", schedSortDir: "desc", growthAccountId: "", growthHydrated: {}, accountModalId: "", accountModalShowZeroPackages: false, creditExpanded: {} };
 const activityPages = { credits: 1, daily: 1, growth: 1, auto: 1, health: 1 };
 const money = (v) => Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });

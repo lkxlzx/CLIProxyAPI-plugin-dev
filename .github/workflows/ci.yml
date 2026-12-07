@@ -25,3 +25,7 @@ jobs:
         run: |
           export CC="zig cc -target x86_64-linux-gnu"
           CGO_ENABLED=1 go test -race ./...
+      - name: UI render smoke
+        # Catches "syntax valid but runtime undefined" defects in the embedded
+        # panel — e.g. a declared-then-deleted global that only breaks at render.
+        run: node ui_smoke.cjs ui/preview/index.html

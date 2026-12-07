@@ -34,6 +34,9 @@ jobs:
         run: |
           export CC="zig cc -target x86_64-linux-gnu"
           CGO_ENABLED=1 go test -race ./...
+      - name: UI render smoke
+        # A release must never ship a panel whose renderers throw at runtime.
+        run: node ui_smoke.cjs ui/preview/index.html
 
   build:
     needs: test

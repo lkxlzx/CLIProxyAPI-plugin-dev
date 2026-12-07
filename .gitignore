@@ -25,3 +25,6 @@ Thumbs.db
 .zcode/
 # Git commit message scratch
 .git-commit-msg.txt
+
+# Commit message scratch files
+.msg.txt
