@@ -1,0 +1,28 @@
+fix(ui): 删除前端硬编码模型目录，消除刷新时的假数据闪动
+
+前端 index.html 里有一份 24KB 的静态模型种子（38 个模型的完整详情、积分倍率、
+限时活动日期），以及静态 HTML 上的假计数 17/21/12 和假的 "体验版 · 免费" 徽标。
+
+问题不止于静态预览：
+- 原 hydrateModelCatalog 只在后端 realm 非空时覆盖，空则 `return` 保留旧值，
+  于是后端返回空（无账号/冷缓存/上游失败）时面板继续展示种子里的模型
+- 首帧渲染种子 → 网络返回后覆盖，用户看到明显的假数据闪动
+- 种子里的活动日期（validUntil 2026-11-16）与倍率早已过期
+
+修复：
+- 删除整份 modelCatalogDemo 种子，改为 cn/intl/codearts 三个空占位
+- 静态 HTML 的计数 17/21/12 → 0，徽标 "体验版 · 免费" → "—"，副标题 → "—"
+- hydrateModelCatalog 对每个 realm 无条件赋值（后端空则 models: []），
+  不再因空值而跳过，杜绝旧数据残留
+- 新增 modelCatalogLoaded 标志：未加载时副标题显示 "加载中…"、表格显示
+  "正在获取模型目录…"；已加载但为空时显示 "没有匹配的模型"
+- 移除 renderModels / openModelDrawer 里 "后端没给 plan 就编一个体验版/Free"
+  的兜底，plan 只反映后端上报值
+- 非 2xx 响应由 return 改为 throw，走兜底渲染而不是留白
+
+验证（从 HTML 抽取真实函数源码在 vm 中运行）：
+- A 未加载：0 个 / 徽标 — / 加载中 — PASS
+- B 真实数据：2 个 / Pro·付费 / 2 行 — PASS
+- C 离线：0 个 / 徽标 — / 空态 — PASS
+- D 有数据后刷新变空：before=1 after=0（旧值被清除）— PASS
+- 文件体积 358KB → 333KB；hy4std/glm-5.3/kimi-k3.1-pro 等模型 ID 残留数为 0
