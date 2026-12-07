@@ -556,12 +556,20 @@ func numericFromAny(v any) (int64, bool) {
 	return 0, false
 }
 
+// parseISOUnix parses an upstream timestamp to unix seconds. Zone-less layouts
+// are CST wall-clock time (the zone Huawei/WorkBuddy report in) — parsing them as
+// UTC shifted every displayed validity 8h late/early.
 func parseISOUnix(s string) (int64, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return 0, fmt.Errorf("empty")
 	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05.000Z", "2006-01-02T15:04:05Z", "2006-01-02 15:04:05"} {
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, s, shared.CSTLoc); err == nil {
+			return t.Unix(), nil
+		}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05.000Z", "2006-01-02T15:04:05Z"} {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t.Unix(), nil
 		}

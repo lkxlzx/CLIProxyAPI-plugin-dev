@@ -18,15 +18,30 @@ import (
 // It also accepts bare unix seconds/milliseconds and date-only values, because
 // hub-exported credentials carry every one of those shapes. Exported so the
 // auth layer can derive NextRefreshAfter from the same parser.
+//
+// TIMEZONE FIDELITY: layouts that carry no zone suffix (the "2006-01-02 15:04:05"
+// and date-only forms, which Huawei's gateway returns as CST wall-clock time)
+// MUST be parsed in CST, not UTC. time.Parse defaults to UTC, which made every
+// such expiration resolve 8h LATE — ExpiresSoon stayed false while the token was
+// already dead, so the automatic STS renewal never fired and only the manual
+// renew button (which skips the gate) worked.
 func ParseISO(s string) (time.Time, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return time.Time{}, fmt.Errorf("empty time")
 	}
+	// Zone-less layouts: interpret as CST (the zone the upstream reports in).
+	for _, layout := range []string{
+		"2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02",
+	} {
+		if t, err := time.ParseInLocation(layout, s, shared.CSTLoc); err == nil {
+			return t, nil
+		}
+	}
+	// Zone-bearing layouts: the suffix decides the instant.
 	for _, layout := range []string{
 		time.RFC3339Nano, time.RFC3339,
 		"2006-01-02T15:04:05.000Z", "2006-01-02T15:04:05Z",
-		"2006-01-02 15:04:05", "2006-01-02",
 	} {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t, nil
@@ -220,13 +235,30 @@ func stsJitter(uid string, max time.Duration) time.Duration {
 // ExpiresSoon reports whether the STS token is expired or within its lead
 // window. An unparseable/unknown expiration counts as "needs refresh": a silent
 // false is what left accounts riding an expired token until a manual renew.
+//
+// BELT AND BRACES: an STS token also counts as needing refresh once it is older
+// than its own lifetime plus a grace period, independent of what the `expiration`
+// string claims. This keeps renewal alive even when the field is missing, in a
+// shape ParseISO mis-reads, or drifts from reality.
 func (Core) ExpiresSoon(acc *core.Account) bool {
 	exp, ok := expiresAt(acc)
 	if !ok {
 		shared.Log("warn", "unparseable expiration; forcing refresh", map[string]any{"uid": acc.UID})
 		return true
 	}
-	return time.Until(exp) < LeadFor(acc)
+	if time.Until(exp) < LeadFor(acc) {
+		return true
+	}
+	// Age check: a token issued longer ago than its lifetime (+grace) is dead
+	// regardless of the advertised expiration.
+	if issued, has := issuedAt(acc); has {
+		if life := assumedLifetime; life > 0 {
+			if time.Since(issued) > life+stsLeadMax {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // NextRefreshAfter gives the host a scheduling hint (exp - lead).
