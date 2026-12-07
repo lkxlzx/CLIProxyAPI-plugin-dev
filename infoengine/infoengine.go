@@ -585,6 +585,22 @@ func (ie *InfoEngine) doFetch(ctx context.Context, k string, acc *core.Account, 
 // --- fetchers: load spec (core) → engine → parse (core) ---
 
 func (ie *InfoEngine) fetchCredits(ctx context.Context, c core.Core, acc *core.Account) (any, error) {
+	// Providers with a multi-source credit model (e.g. WorkBuddy CN: summary +
+	// paid/free packages, or an enterprise usage endpoint) assemble it
+	// themselves via the engine callback; others use the single spec/parse pair.
+	if mcf, ok := c.(core.MultiCreditsFetcher); ok {
+		do := func(spec *engine.RequestSpec) ([]byte, error) {
+			body, status, err := ie.eng.Do(ctx, *spec)
+			if err != nil {
+				return nil, err
+			}
+			if status >= 400 {
+				return nil, &upstreamStatusError{"credits", status}
+			}
+			return body, nil
+		}
+		return mcf.FetchCredits(acc, do)
+	}
 	spec, err := c.SpecCredits(acc)
 	if err != nil {
 		return nil, err

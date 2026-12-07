@@ -1,11 +1,18 @@
 package wb_cn
 
-// checkin.go: WB CN daily check-in (billing domain). Ported from V2 checkin.go.
-//   POST /v2/billing/meter/daily-checkin            action
-//   POST /v2/billing/meter/checkin-activity-status  status probe
+// checkin.go: WB CN daily check-in (billing domain). Mirrors the official
+// 5.12.3 desktop client (main/account.js CloudAccountRepo):
+//
+//	POST /v2/billing/meter/checkin-activity-status   state probe (empty body)
+//	POST /v2/billing/meter/daily-checkin             claim      (empty body)
+//	POST /v2/billing/meter/checkin-status            legacy probe, kept as fallback
+//
+// Response fields below are the full set the client maps (activity/theme/season
+// fields included); anything absent simply decodes to the zero value.
 
 import (
 	"encoding/json"
+	"strconv"
 
 	"github.com/lkxlzx/workbuddy-plugin/v3/core"
 	"github.com/lkxlzx/workbuddy-plugin/v3/engine"
@@ -14,50 +21,101 @@ import (
 const (
 	checkinActionPath = "/v2/billing/meter/daily-checkin"
 	checkinStatusPath = "/v2/billing/meter/checkin-activity-status"
+	checkinLegacyPath = "/v2/billing/meter/checkin-status"
 )
 
-// CheckinStatus is the check-in state payload.
+// CheckinStatus is the check-in state payload. JSON tags mirror the upstream
+// snake_case names; the panel reads the Go fields.
 type CheckinStatus struct {
-	TodayCheckedIn bool `json:"today_checked_in"`
-	StreakDays     int  `json:"streak_days"`
-	DailyCredit    int  `json:"daily_credit"`
-	TodayCredit    int  `json:"today_credit"`
-	Active         bool `json:"active"`
-	WeekDays       int  `json:"week_checkin_days,omitempty"`
-	// WeekProgress is the current week's 7-day check-in marks (today is last).
-	WeekProgress []bool   `json:"week_progress,omitempty"`
-	CheckinDates []string `json:"checkin_dates,omitempty"`
-	TotalCredits int      `json:"total_credits,omitempty"`
-	IsStreakDay  bool     `json:"is_streak_day,omitempty"`
+	Active            bool     `json:"active"`
+	TodayCheckedIn    bool     `json:"today_checked_in"`
+	StreakDays        int      `json:"streak_days"`
+	DailyCredit       int      `json:"daily_credit"`
+	TodayCredit       int      `json:"today_credit"`
+	IsStreakDay       bool     `json:"is_streak_day"`
+	NextStreakDay     int      `json:"next_streak_day"`
+	StreakBonusDays   int      `json:"streak_bonus_days"`
+	StreakBonusCredit int      `json:"streak_bonus_credit"`
+	CheckinDates      []string `json:"checkin_dates"`
+	TotalCredits      int      `json:"total_credits"`
+
+	// Activity presentation. The official client renders these directly; carried
+	// here so the panel can show the same copy and theme without extra calls.
+	StartTime       string `json:"start_time"`
+	EndTime         string `json:"end_time"`
+	ThemeName       string `json:"theme_name"`
+	Season          string `json:"season"`
+	ActivityName    string `json:"activity_name"`
+	ClaimButtonText string `json:"claim_button_text"`
+	ActionButton    string `json:"action_button"`
+}
+
+// CheckinResult is the outcome of a claim attempt.
+type CheckinResult struct {
+	// Status is one of the Checkin* constants below.
+	Status            string `json:"status"`
+	Credit            int    `json:"credit,omitempty"`
+	StreakDays        int    `json:"streak_days,omitempty"`
+	IsStreakDay       bool   `json:"is_streak_day,omitempty"`
+	NextStreakDay     int    `json:"next_streak_day,omitempty"`
+	StreakBonusDays   int    `json:"streak_bonus_days,omitempty"`
+	StreakBonusCredit int    `json:"streak_bonus_credit,omitempty"`
+	Message           string `json:"message,omitempty"`
+}
+
+// Check-in status values, matching the client enum (account.js mapCheckinStatus).
+const (
+	CheckinClaimed        = "claimed"
+	CheckinAlreadyClaimed = "already_claimed"
+	CheckinNotEligible    = "not_eligible"
+	CheckinEventEnded     = "event_ended"
+	CheckinUnknown        = "unknown"
+)
+
+// mapCheckinCode translates an upstream business code into a status, matching
+// the official client exactly: 1001 already claimed, 1002 not eligible,
+// 1003 event ended, anything else unknown.
+func mapCheckinCode(code int) string {
+	switch code {
+	case 1001:
+		return CheckinAlreadyClaimed
+	case 1002:
+		return CheckinNotEligible
+	case 1003:
+		return CheckinEventEnded
+	default:
+		return CheckinUnknown
+	}
 }
 
 // CheckinStatusSpec probes today's check-in state.
 func (Core) CheckinStatusSpec(acc *core.Account) (*engine.RequestSpec, error) {
-	t, err := tokensOf(acc)
-	if err != nil {
-		return nil, err
-	}
-	h := billingHeaders(acc, t)
-	return &engine.RequestSpec{
-		Method: "POST", URL: billingBase + checkinStatusPath, Headers: h, Body: []byte("{}"),
-		ProxyURL: acc.ProxyURL, BucketKey: growthBucketKey(acc),
-	}, nil
+	return checkinSpec(acc, checkinStatusPath)
 }
 
 // CheckinActionSpec performs the daily check-in.
 func (Core) CheckinActionSpec(acc *core.Account) (*engine.RequestSpec, error) {
+	return checkinSpec(acc, checkinActionPath)
+}
+
+// CheckinLegacyStatusSpec probes the older /billing/meter/checkin-status path,
+// used only when checkin-activity-status is unavailable.
+func (Core) CheckinLegacyStatusSpec(acc *core.Account) (*engine.RequestSpec, error) {
+	return checkinSpec(acc, checkinLegacyPath)
+}
+
+func checkinSpec(acc *core.Account, path string) (*engine.RequestSpec, error) {
 	t, err := tokensOf(acc)
 	if err != nil {
 		return nil, err
 	}
-	h := billingHeaders(acc, t)
 	return &engine.RequestSpec{
-		Method: "POST", URL: billingBase + checkinActionPath, Headers: h, Body: []byte("{}"),
-		ProxyURL: acc.ProxyURL, BucketKey: growthBucketKey(acc),
+		Method: "POST", URL: billingBase + path, Headers: billingHeaders(acc, t),
+		Body: []byte("{}"), ProxyURL: acc.ProxyURL, BucketKey: growthBucketKey(acc),
 	}, nil
 }
 
-// ParseCheckinStatus decodes the check-in status data block.
+// ParseCheckinStatus decodes the status data block.
 func ParseCheckinStatus(data json.RawMessage) (*CheckinStatus, error) {
 	out := &CheckinStatus{}
 	if len(data) > 0 {
@@ -67,3 +125,96 @@ func ParseCheckinStatus(data json.RawMessage) (*CheckinStatus, error) {
 	}
 	return out, nil
 }
+
+// ParseCheckinEnvelope decodes a full {code,msg,data} status envelope and
+// returns the status only when code == 0.
+func ParseCheckinEnvelope(raw []byte) (*CheckinStatus, error) {
+	var root struct {
+		Code int             `json:"code"`
+		Msg  string          `json:"msg"`
+		Data json.RawMessage `json:"data"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &root); err != nil {
+			return nil, err
+		}
+	}
+	if root.Code != 0 {
+		return nil, &CheckinError{Code: root.Code, Msg: root.Msg}
+	}
+	return ParseCheckinStatus(root.Data)
+}
+
+// ParseCheckinResult decodes a claim response into a structured result. The
+// claim payload is flat in the client (e?.credit / e?.streak_days), but some
+// builds nest it under data, so both layouts are accepted.
+func ParseCheckinResult(raw []byte) (*CheckinResult, error) {
+	type claimFields struct {
+		Credit            int  `json:"credit"`
+		StreakDays        int  `json:"streak_days"`
+		IsStreakDay       bool `json:"is_streak_day"`
+		NextStreakDay     int  `json:"next_streak_day"`
+		StreakBonusDays   int  `json:"streak_bonus_days"`
+		StreakBonusCredit int  `json:"streak_bonus_credit"`
+	}
+	var root struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		claimFields
+		Data *claimFields `json:"data"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &root); err != nil {
+			return nil, err
+		}
+	}
+	if root.Code != 0 {
+		return &CheckinResult{Status: mapCheckinCode(root.Code), Message: root.Msg}, nil
+	}
+	f := root.claimFields
+	if d := root.Data; d != nil {
+		// Nested payload wins only where it carries a value.
+		if d.Credit != 0 {
+			f.Credit = d.Credit
+		}
+		if d.StreakDays != 0 {
+			f.StreakDays = d.StreakDays
+		}
+		f.IsStreakDay = f.IsStreakDay || d.IsStreakDay
+		if d.NextStreakDay != 0 {
+			f.NextStreakDay = d.NextStreakDay
+		}
+		if d.StreakBonusDays != 0 {
+			f.StreakBonusDays = d.StreakBonusDays
+		}
+		if d.StreakBonusCredit != 0 {
+			f.StreakBonusCredit = d.StreakBonusCredit
+		}
+	}
+	return &CheckinResult{
+		Status:            CheckinClaimed,
+		Credit:            f.Credit,
+		StreakDays:        f.StreakDays,
+		IsStreakDay:       f.IsStreakDay,
+		NextStreakDay:     f.NextStreakDay,
+		StreakBonusDays:   f.StreakBonusDays,
+		StreakBonusCredit: f.StreakBonusCredit,
+		Message:           root.Msg,
+	}, nil
+}
+
+// CheckinError carries a non-zero upstream business code.
+type CheckinError struct {
+	Code int
+	Msg  string
+}
+
+func (e *CheckinError) Error() string {
+	if e.Msg != "" {
+		return "checkin code=" + strconv.Itoa(e.Code) + " msg=" + e.Msg
+	}
+	return "checkin code=" + strconv.Itoa(e.Code)
+}
+
+// CheckinStatusOf maps a Code to its CheckinResult.Status.
+func (e *CheckinError) CheckinStatusOf() string { return mapCheckinCode(e.Code) }

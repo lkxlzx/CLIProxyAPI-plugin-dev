@@ -276,3 +276,17 @@ type ModelDo func(spec *engine.RequestSpec) ([]byte, error)
 type MultiModelFetcher interface {
 	FetchModels(acc *Account, do ModelDo) ([]ModelInfo, error)
 }
+
+// MultiCreditsFetcher is an OPTIONAL capability for providers whose credit
+// snapshot is assembled from MULTIPLE upstream endpoints. WorkBuddy CN is the
+// motivating case: the official desktop client queries a summary endpoint for
+// cycle totals plus separate paid/free package endpoints for per-package detail
+// (and a distinct enterprise endpoint keyed by X-Enterprise-Id). When a core
+// implements this, InfoEngine uses it instead of SpecCredits/ParseCredits.
+//
+// Sources are best-effort: a failed call must not discard the others, so an
+// implementation returns whatever it could read with a nil error. Only a total
+// failure (every source errored) surfaces an error.
+type MultiCreditsFetcher interface {
+	FetchCredits(acc *Account, do ModelDo) (*CreditSnapshot, error)
+}

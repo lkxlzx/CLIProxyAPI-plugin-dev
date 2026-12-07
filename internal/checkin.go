@@ -150,10 +150,16 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 	var recent []any
 	streakOut := st.StreakDays
 	serverWeekEmpty := true
-	for _, ok := range st.WeekProgress {
-		if ok {
-			serverWeekEmpty = false
-			break
+	// The official client does not send a week-progress array; it sends the
+	// concrete list of checked-in dates (checkin_dates). Fold those into the same
+	// date set so the weekly dots come from the server whenever it has data,
+	// without inventing a field the upstream never emits.
+	for _, d := range st.CheckinDates {
+		if d = strings.TrimSpace(d); len(d) >= 10 {
+			if _, err := time.Parse("2006-01-02", d[:10]); err == nil {
+				histSet[d[:10]] = true
+				serverWeekEmpty = false
+			}
 		}
 	}
 	switch {
@@ -162,11 +168,8 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 		recent = checkinRecent(histSet, today, 7)
 		streakOut = checkinStreak(histSet, today)
 	case !serverWeekEmpty:
-		// Server actually sent a week — trust it.
-		recent = make([]any, 0, len(st.WeekProgress))
-		for _, ok := range st.WeekProgress {
-			recent = append(recent, ok)
-		}
+		// Server sent concrete checked-in dates — render those directly.
+		recent = checkinRecent(histSet, today, 7)
 	default:
 		// Bootstrap (no recorded history yet): derive from the daily-checkin
 		// streak_days, matching hub/V2 (checkin streak_days is the check-in
