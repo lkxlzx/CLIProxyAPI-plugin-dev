@@ -1,0 +1,121 @@
+{
+  "total_count": 1,
+  "jobs": [
+    {
+      "id": 146592559070,
+      "run_id": 47808509851,
+      "workflow_name": "ci",
+      "head_branch": "main",
+      "run_url": "https://api.github.com/repos/lkxlzx/CLIProxyAPI-plugin-dev/actions/runs/47808509851",
+      "run_attempt": 1,
+      "node_id": "CR_kwDOWJsmm88AAAAiIZjv3g",
+      "head_sha": "0ac9ee8aaf562de53f57500ec4002d66866e087d",
+      "url": "https://api.github.com/repos/lkxlzx/CLIProxyAPI-plugin-dev/actions/jobs/146592559070",
+      "html_url": "https://github.com/lkxlzx/CLIProxyAPI-plugin-dev/actions/runs/47808509851/job/146592559070",
+      "status": "completed",
+      "conclusion": "failure",
+      "created_at": "2026-12-07T11:16:56Z",
+      "started_at": "2026-12-07T11:16:58Z",
+      "completed_at": "2026-12-07T11:17:31Z",
+      "name": "check",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1,
+          "started_at": "2026-12-07T11:16:59Z",
+          "completed_at": "2026-12-07T11:17:02Z"
+        },
+        {
+          "name": "Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 2,
+          "started_at": "2026-12-07T11:17:02Z",
+          "completed_at": "2026-12-07T11:17:03Z"
+        },
+        {
+          "name": "Run actions/setup-go@v5",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 3,
+          "started_at": "2026-12-07T11:17:03Z",
+          "completed_at": "2026-12-07T11:17:06Z"
+        },
+        {
+          "name": "Install zig",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 4,
+          "started_at": "2026-12-07T11:17:06Z",
+          "completed_at": "2026-12-07T11:17:12Z"
+        },
+        {
+          "name": "Vet",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 5,
+          "started_at": "2026-12-07T11:17:12Z",
+          "completed_at": "2026-12-07T11:17:18Z"
+        },
+        {
+          "name": "Test (race)",
+          "status": "completed",
+          "conclusion": "failure",
+          "number": 6,
+          "started_at": "2026-12-07T11:17:18Z",
+          "completed_at": "2026-12-07T11:17:26Z"
+        },
+        {
+          "name": "UI render smoke",
+          "status": "completed",
+          "conclusion": "skipped",
+          "number": 7,
+          "started_at": "2026-12-07T11:17:26Z",
+          "completed_at": "2026-12-07T11:17:26Z"
+        },
+        {
+          "name": "Post Install zig",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 12,
+          "started_at": "2026-12-07T11:17:26Z",
+          "completed_at": "2026-12-07T11:17:28Z"
+        },
+        {
+          "name": "Post Run actions/setup-go@v5",
+          "status": "completed",
+          "conclusion": "skipped",
+          "number": 13,
+          "started_at": "2026-12-07T11:17:28Z",
+          "completed_at": "2026-12-07T11:17:28Z"
+        },
+        {
+          "name": "Post Run actions/checkout@v4",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 14,
+          "started_at": "2026-12-07T11:17:28Z",
+          "completed_at": "2026-12-07T11:17:28Z"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 15,
+          "started_at": "2026-12-07T11:17:28Z",
+          "completed_at": "2026-12-07T11:17:28Z"
+        }
+      ],
+      "check_run_url": "https://api.github.com/repos/lkxlzx/CLIProxyAPI-plugin-dev/check-runs/146592559070",
+      "labels": [
+        "ubuntu-latest"
+      ],
+      "runner_id": 1000003150,
+      "runner_name": "GitHub Actions 1000003150",
+      "runner_group_id": 0,
+      "runner_group_name": "GitHub Actions"
+    }
+  ]
+}

@@ -5,6 +5,7 @@ package wb_cn
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -31,7 +32,7 @@ func TestDumpChatHeaders(t *testing.T) {
 	for _, k := range keys {
 		v := h.Get(k)
 		if k == "X-Device-Token" && len(v) > 40 {
-			v = v[:32] + "…(" + itoa(len(v)) + ")"
+			v = v[:32] + "…(" + strconv.Itoa(len(v)) + ")"
 		}
 		t.Logf("  %-28s %s", strings.ToLower(k), v)
 	}
@@ -77,16 +78,3 @@ func TestDumpChatHeaders(t *testing.T) {
 	t.Logf("参考集 %d 个，实发 %d 个", len(reference), len(keys))
 }
 
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
-}

@@ -25,6 +25,13 @@ jobs:
         run: |
           export CC="zig cc -target x86_64-linux-gnu"
           CGO_ENABLED=1 go test -race ./...
+      - name: Test diagnostics (on failure)
+        # Surface per-package -race failures: the default log collapses them and
+        # a flaky step is otherwise indistinguishable from a compile error.
+        if: failure()
+        run: |
+          export CC="zig cc -target x86_64-linux-gnu"
+          CGO_ENABLED=1 go test -race -count=1 -v ./... 2>&1 | tail -n 200
       - name: UI render smoke
         # Catches "syntax valid but runtime undefined" defects in the embedded
         # panel — e.g. a declared-then-deleted global that only breaks at render.

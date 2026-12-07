@@ -11,8 +11,10 @@ import (
 	"time"
 )
 
-// splitV3Raw splits a v3 token into raw bytes without needing *testing.T.
-func splitV3Raw(_ interface{}, tok string) (seg0 []byte, seg1 string, seg2 []byte) {
+// splitV3Raw splits a v3 token into raw bytes. It returns nil segments when the
+// token is not a well-formed v3 string, so callers can compare without a
+// *testing.T.
+func splitV3Raw(tok string) (seg0 []byte, seg1 string, seg2 []byte) {
 	if !strings.HasPrefix(tok, "v3:") {
 		return nil, "", nil
 	}

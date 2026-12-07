@@ -53,8 +53,8 @@ func TestFullFingerprintIsolation(t *testing.T) {
 // sameDeviceTokenBody compares two v3 tokens ignoring the timestamp header
 // (bytes 3..8), because the real SDK stamps a fresh time on every fetch.
 func sameDeviceTokenBody(a, b string) bool {
-	sa, _, za := splitV3Raw(nil, a)
-	sb, _, zb := splitV3Raw(nil, b)
+	sa, _, za := splitV3Raw(a)
+	sb, _, zb := splitV3Raw(b)
 	if sa == nil || sb == nil || len(sa) != len(sb) || len(sa) < 9 {
 		return false
 	}
