@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/lkxlzx/workbuddy-plugin/v3/core"
@@ -271,6 +272,27 @@ func mapQuotaStatus(status int, body []byte) (int, int, string) {
 		msg := shared.Truncate(shared.RedactSecrets(s), 300)
 		return 400, 0, msg
 	}
+	// Upstream capacity errors. WorkBuddy's gateway emits these when the model
+	// service is saturated:
+	//   {"code":10000,"msg":"invoke model error",
+	//    "retry_policy":{"retry":true,"retry_after":10},
+	//    "extError":{"code":"502001",
+	//                "message":"Upstream service temporarily unavailable",
+	//                "type":"overloaded_error"}}
+	// The official client classifies 502/503/504 plus overload/capacity wording
+	// as "server_overloaded" and treats it as TRANSIENT. Reclassify to 429 so
+	// CPA's failover engages, and carry the server's own retry_after: passing 0
+	// would let the host retry immediately and burn through every credential
+	// while the backend is still saturated.
+	if status == 502 || status == 503 || status == 504 ||
+		strings.Contains(low, "overloaded_error") ||
+		strings.Contains(low, "upstream service temporarily unavailable") ||
+		strings.Contains(low, "502001") {
+		if ra, ok := parseRetryAfterBody(body); ok {
+			return 429, ra, "upstream overloaded — backing off"
+		}
+		return 429, upstreamOverloadDefaultRetryAfter, "upstream overloaded — backing off"
+	}
 	switch status {
 	case 429:
 		return 429, 1, shared.Truncate(shared.RedactSecrets(s), 300)
@@ -286,6 +308,81 @@ func mapQuotaStatus(status int, body []byte) (int, int, string) {
 		status = 502
 	}
 	return status, 0, shared.Truncate(shared.RedactSecrets(s), 300)
+}
+
+// upstreamOverloadDefaultRetryAfter is the fallback cooldown when the upstream
+// signals overload but omits a concrete hint. 10s matches the value the
+// WorkBuddy gateway ships in retry_policy.retry_after for 502001.
+const upstreamOverloadDefaultRetryAfter = 10
+
+// parseRetryAfterBody extracts a retry hint from an error body. It looks, in
+// order, at:
+//
+//	{"retry_policy":{"retry_after":N}}        WorkBuddy gateway envelope
+//	{"retry_after":N} / {"retryAfter":N}      flat variants
+//	{"data":{...same keys...}}                nested data envelope
+//	{"error":{...same keys...}}               OpenAI-style error object
+//	Retry-After: N                            plain-text header echo in body
+//
+// Only integer seconds are accepted; fractional or absurd values are rejected so
+// a malformed body can never park an account for an unbounded time.
+func parseRetryAfterBody(body []byte) (int, bool) {
+	const (
+		minSeconds = 1
+		maxSeconds = 600 // 10 min ceiling: longer parks the credential outright
+	)
+	accept := func(v float64) (int, bool) {
+		n := int(v)
+		if n < minSeconds || n > maxSeconds || float64(n) != v {
+			return 0, false
+		}
+		return n, true
+	}
+
+	var root map[string]any
+	if json.Unmarshal(body, &root) == nil {
+		// Containers tried in priority order; first hit wins.
+		containers := []map[string]any{root}
+		for _, k := range []string{"retry_policy", "data", "error", "extError"} {
+			if m, ok := root[k].(map[string]any); ok {
+				containers = append(containers, m)
+				if inner, ok := m["data"].(map[string]any); ok {
+					containers = append(containers, inner)
+				}
+			}
+		}
+		keys := []string{"retry_after", "retryAfter", "retry-after", "Retry-After"}
+		for _, c := range containers {
+			for _, k := range keys {
+				switch v := c[k].(type) {
+				case float64:
+					if n, ok := accept(v); ok {
+						return n, true
+					}
+				case string:
+					if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+						if n, ok := accept(f); ok {
+							return n, true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Plain-text fallback: "Retry-After: 10".
+	if i := strings.Index(strings.ToLower(string(body)), "retry-after:"); i >= 0 {
+		rest := strings.TrimSpace(string(body)[i+len("retry-after:"):])
+		if j := strings.IndexAny(rest, "\r\n,}"); j >= 0 {
+			rest = rest[:j]
+		}
+		if f, err := strconv.ParseFloat(strings.TrimSpace(rest), 64); err == nil {
+			if n, ok := accept(f); ok {
+				return n, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // containsAny reports whether s contains any of the lowercase substrings.
