@@ -23,3 +23,5 @@ Thumbs.db
 
 # Agent/session tooling state (plans, transcripts) — not project source
 .zcode/
+# Git commit message scratch
+.git-commit-msg.txt
