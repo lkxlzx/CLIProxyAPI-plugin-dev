@@ -1,0 +1,171 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create (e.g. v3.0.5)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+      - name: Install zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Vet
+        run: |
+          export CC="zig cc -target x86_64-linux-gnu"
+          CGO_ENABLED=1 go vet ./...
+      - name: Test (race)
+        run: |
+          export CC="zig cc -target x86_64-linux-gnu"
+          CGO_ENABLED=1 go test -race ./...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+            cctarget: x86_64-windows-gnu
+            ext: dll
+          - goos: linux
+            goarch: amd64
+            cctarget: x86_64-linux-gnu
+            ext: so
+          - goos: linux
+            goarch: arm64
+            cctarget: aarch64-linux-gnu
+            ext: so
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+      - name: Install zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          # strip the leading v: v3.0.5 -> 3.0.5
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          CGO_ENABLED=1 \
+          CC="zig cc -target ${{ matrix.cctarget }}" \
+          go build -buildmode=c-shared \
+            -ldflags "-s -w -X main.pluginVersion=${VERSION}" \
+            -o "out/workbuddy-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.ext }}" \
+            .
+          rm -f out/*.h  # headers are generated next to the artifact; not shipped
+      - name: Verify exported ABI symbols
+        run: |
+          ART="out/workbuddy-${{ steps.ver.outputs.version }}-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.ext }}"
+          ls -l "$ART"
+          if [ "${{ matrix.goos }}" = "linux" ]; then
+            nm -D --defined-only "$ART" | grep -q cliproxy_plugin_init
+            nm -D --defined-only "$ART" | grep -q cliproxyPluginCall
+          else
+            # llvm-nm ships with zig's bundled LLVM on ubuntu runners via apt fallback
+            llvm-nm --defined-only "$ART" 2>/dev/null | grep -q cliproxy_plugin_init || \
+              strings -a "$ART" | grep -q cliproxy_plugin_init
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workbuddy-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 5
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: List release assets
+        run: ls -l artifacts
+      - name: Create / update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -e
+          # Notes: commit subjects since the previous tag, capped.
+          PREV=$(git tag --sort=-v:refname | grep -v "^${TAG}$" | head -1 || true)
+          if [ -n "$PREV" ]; then
+            RANGE="${PREV}..HEAD"
+          else
+            RANGE="HEAD~20..HEAD"
+          fi
+          {
+            echo "WorkBuddy × CodeArts 插件 ${VERSION}"
+            echo
+            echo "三平台 c-shared 产物："
+            echo
+            echo '| 平台 | 文件 |'
+            echo '|---|---|'
+            echo "| Windows amd64 | workbuddy-${VERSION}-windows-amd64.dll |"
+            echo "| Linux amd64 | workbuddy-${VERSION}-linux-amd64.so |"
+            echo "| Linux arm64 | workbuddy-${VERSION}-linux-arm64.so |"
+            echo
+            echo "部署：放入 CPA 的 \`plugins/<os>/<arch>/\`，在 config 里启用 \`plugins.configs.workbuddy.enabled: true\`。"
+            echo
+            echo "### 变更"
+            echo
+            git log --pretty='- %s' "$RANGE" 2>/dev/null | head -40 || true
+          } > notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file notes.md --title "$TAG"
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "$TAG" \
+              --notes-file notes.md \
+              --target "${GITHUB_SHA}" \
+              --latest
+          fi

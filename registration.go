@@ -7,11 +7,16 @@ import (
 )
 
 const (
-	pluginVersion = "3.0.4"
-	pluginName    = "WorkBuddy × CodeArts"
-	pluginAuthor  = "lkxlzx"
-	pluginRepo    = "https://github.com/lkxlzx/workbuddy-plugin"
+	pluginName   = "WorkBuddy × CodeArts"
+	pluginAuthor = "lkxlzx"
+	pluginRepo   = "https://github.com/lkxlzx/CLIProxyAPI-plugin-dev"
 )
+
+// pluginVersion is stamped at build time by the release workflow via
+// -ldflags "-X main.pluginVersion=x.y.z". The default is the local dev marker so
+// a plain `go build` still reports something sane; tagged releases always carry
+// the real version.
+var pluginVersion = "3.0.4-dev"
 
 type configField struct {
 	Name        string `json:"Name"`
