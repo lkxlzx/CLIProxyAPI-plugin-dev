@@ -1,0 +1,188 @@
+package wb_cn
+
+// cloudagent_test.go: pins the Cloud Agent read paths to the official client
+// (main/server.js CloudAgentService / CloudAssistantService).
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
+)
+
+func caAcc() *core.Account {
+	return &core.Account{
+		Provider: core.ProviderWBCN, UID: "u-ca", Domain: "www.workbuddy.cn",
+		Opaque: map[string]any{"accessToken": "tok"},
+	}
+}
+
+func TestCloudAgentSpecs(t *testing.T) {
+	acc := caAcc()
+	cases := []struct {
+		name   string
+		suffix string
+		get    func() (*engine.RequestSpec, error)
+	}{
+		{"quota", "/v2/user/cloudagent/quota",
+			func() (*engine.RequestSpec, error) { return (Core{}).CloudAgentQuotaSpec(acc) }},
+		{"entitlement", "/v2/user/cloudagent/entitlement",
+			func() (*engine.RequestSpec, error) { return (Core{}).CloudAgentEntitlementSpec(acc) }},
+		{"agents", "/v2/user/cloudagent/agents",
+			func() (*engine.RequestSpec, error) { return (Core{}).CloudAgentAgentsSpec(acc) }},
+		{"granted", "/v2/user/cloudagent/agents/granted",
+			func() (*engine.RequestSpec, error) { return (Core{}).CloudAgentGrantedSpec(acc) }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, err := c.get()
+			if err != nil {
+				t.Fatalf("spec: %v", err)
+			}
+			if s.Method != "GET" {
+				t.Errorf("method = %s, want GET", s.Method)
+			}
+			if !strings.HasSuffix(s.URL, c.suffix) {
+				t.Errorf("url = %s, want suffix %s", s.URL, c.suffix)
+			}
+			if s.Headers.Get("Authorization") == "" {
+				t.Error("missing Authorization")
+			}
+			if got := s.Headers.Get("X-IDE-Type"); got != "WorkBuddy" {
+				t.Errorf("X-IDE-Type = %q", got)
+			}
+		})
+	}
+}
+
+func TestParseCloudAgentEntitlement(t *testing.T) {
+	// orchestratorEnabled implies enabled; assistantsEnabled defaults to enabled&&installed.
+	raw := `{"code":0,"data":{"orchestratorEnabled":true,"installed":true,"teamsEnabled":false,"exclusiveEnabled":true}}`
+	e, err := ParseCloudAgentEntitlement([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !e.Enabled || !e.OrchestratorOn || !e.Installed || !e.ExclusiveEnabled {
+		t.Errorf("entitlement = %+v", e)
+	}
+	if !e.AssistantsEnabled {
+		t.Error("assistantsEnabled should default to enabled && installed")
+	}
+
+	// Explicit assistantsEnabled wins.
+	raw2 := `{"code":0,"data":{"enabled":true,"installed":false,"assistantsEnabled":true}}`
+	e2, err := ParseCloudAgentEntitlement([]byte(raw2))
+	if err != nil {
+		t.Fatalf("parse2: %v", err)
+	}
+	if !e2.AssistantsEnabled {
+		t.Error("explicit assistantsEnabled must be honoured")
+	}
+
+	// Non-zero code errors.
+	if _, err := ParseCloudAgentEntitlement([]byte(`{"code":14231,"msg":"not initialized"}`)); err == nil {
+		t.Error("non-zero code must error")
+	}
+}
+
+func TestParseCloudAgentQuotaAndAgents(t *testing.T) {
+	m, err := ParseCloudAgentQuota([]byte(`{"code":0,"data":{"limit":100,"used":5}}`))
+	if err != nil {
+		t.Fatalf("quota: %v", err)
+	}
+	if m["limit"] != float64(100) {
+		t.Errorf("quota = %+v", m)
+	}
+
+	a, err := ParseCloudAgentAgents([]byte(`{"code":0,"data":{"agents":[{"id":"a1"}]}}`))
+	if err != nil {
+		t.Fatalf("agents: %v", err)
+	}
+	if _, ok := a["agents"]; !ok {
+		t.Errorf("agents payload = %+v", a)
+	}
+}
+
+// TestCreditsPackageCodes pins the twelve package codes the client always sends.
+// The server rejects an empty PackageCodes with code 10001.
+func TestCreditsPackageCodes(t *testing.T) {
+	if got := len(creditPackageCodes); got != 12 {
+		t.Errorf("creditPackageCodes = %d entries, want 12", got)
+	}
+	for _, c := range creditPackageCodes {
+		if !strings.HasPrefix(c, "TCACA_code_") {
+			t.Errorf("unexpected package code %q", c)
+		}
+	}
+
+	acc := caAcc()
+	tk, _ := tokensOf(acc)
+	for _, path := range []string{creditsPaidPath, creditsFreePath} {
+		spec := creditsSpec(acc, tk, path, nil, nil)
+		body := string(spec.Body)
+		if !strings.Contains(body, `"PackageCodes":[`) {
+			t.Errorf("%s body lacks PackageCodes: %s", path, body)
+		}
+		if !strings.Contains(body, "TCACA_code_002_AkiJS3ZHF5") {
+			t.Errorf("%s body lacks the first package code", path)
+		}
+	}
+	// Summary must stay empty — the server rejects extra fields there.
+	sum := creditsSpec(acc, tk, creditsSummaryPath, nil, nil)
+	if string(sum.Body) != "{}" {
+		t.Errorf("summary body = %s, want {}", sum.Body)
+	}
+}
+
+// TestParseResourcePackagesDropsSlices verifies CapacityType==4 (slice
+// resources) are filtered out, matching the client's `CapacityType !== Ce` pass.
+func TestParseResourcePackagesDropsSlices(t *testing.T) {
+	raw := `{"code":0,"data":{"TotalCount":2,"Accounts":[
+		{"PackageCode":"real","PackageName":"真积分","CapacityType":1,
+		 "CycleCapacitySize":100,"CycleCapacityRemain":60,"CycleCapacityUsed":40},
+		{"PackageCode":"slice","PackageName":"切片","CapacityType":4,
+		 "CycleCapacitySize":999,"CycleCapacityRemain":999,"CycleCapacityUsed":0}]}}`
+	pkgs, err := parseResourcePackages([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(pkgs) != 1 {
+		t.Fatalf("packages = %d, want 1 (slice dropped)", len(pkgs))
+	}
+	if pkgs[0].Name != "真积分" || pkgs[0].Size != 100 {
+		t.Errorf("kept package = %+v", pkgs[0])
+	}
+}
+
+// TestParseResourceSummaryLiveShape pins the field names actually returned by
+// get-user-resource-summary (captured 2026-12-07): capitalised "Packages" and
+// "CycleTotalCapacity"/"CycleRemainCapacity" as STRINGS.
+func TestParseResourceSummaryLiveShape(t *testing.T) {
+	raw := `{"code":0,"msg":"OK","data":{"Packages":[
+		{"PackageCode":"TCACA_code_007_nzdH5h4Nl0","CycleTotalCapacity":"1683",
+		 "CycleRemainCapacity":"1678.79","CycleUsedCapacity":"4.21",
+		 "CycleFrozenCapacity":"0","CapacityUnit":"credits","TotalCount":29},
+		{"PackageCode":"TCACA_code_008_cfWoLwvjU4","CycleTotalCapacity":"500",
+		 "CycleRemainCapacity":"500","CycleUsedCapacity":"0","CapacityUnit":"credits"}]}}`
+	s, err := parseResourceSummary([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(s.Packages) != 2 {
+		t.Fatalf("packages = %d, want 2", len(s.Packages))
+	}
+	if s.Packages[0].CycleTotal != 1683 {
+		t.Errorf("CycleTotal = %v, want 1683 (string-encoded)", s.Packages[0].CycleTotal)
+	}
+	if s.Packages[0].CycleRemain < 1678.7 || s.Packages[0].CycleRemain > 1678.8 {
+		t.Errorf("CycleRemain = %v, want ~1678.79", s.Packages[0].CycleRemain)
+	}
+
+	// Folded into a snapshot the totals must add up.
+	snap := &core.CreditSnapshot{Unit: "credit"}
+	applySummary(snap, s)
+	if snap.Size < 2182 || snap.Size > 2184 {
+		t.Errorf("snapshot size = %v, want ~2183 (1683+500)", snap.Size)
+	}
+}

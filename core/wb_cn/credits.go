@@ -28,6 +28,11 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
+// creditCapacitySlice marks a "slice" resource the client deliberately drops:
+// account.js filters CapacityType !== 4 before showing packages, because slices
+// are internal bookkeeping rather than spendable credits.
+const creditCapacitySlice = 4
+
 const (
 	creditsSummaryPath      = "/v2/billing/meter/get-user-resource-summary"
 	creditsPaidPath         = "/v2/billing/meter/get-user-resource-paid-packages"
@@ -119,6 +124,25 @@ func (Core) FetchCredits(acc *core.Account, do core.ModelDo) (*core.CreditSnapsh
 	return snap, nil
 }
 
+// creditPackageCodes are the twelve package codes the official desktop client
+// always requests from the paid/free package endpoints (account.js: `ve`). The
+// server rejects an empty/missing PackageCodes with code 10001
+// ("PackageCodes required"), so these must be sent on every package query.
+var creditPackageCodes = []string{
+	"TCACA_code_002_AkiJS3ZHF5",
+	"TCACA_code_005_maRGyrHhw1",
+	"TCACA_code_003_FAnt7lcmRT",
+	"TCACA_code_023_4xbGhMrE6q",
+	"TCACA_code_026_BaESVICNoi",
+	"TCACA_code_027_0FCGVA6vSa",
+	"TCACA_code_043_6oIkxT7Z0S",
+	"TCACA_code_008_cfWoLwvjU4",
+	"TCACA_code_006_DbXS0lrypC",
+	"TCACA_code_035_ArVxJcGDsm",
+	"TCACA_code_039_KRcQj7wUat",
+	"TCACA_code_040_mi9rCYg46x",
+}
+
 // creditsSpec builds one billing request. statuses overrides the default
 // [0,3]; extra fields are merged into the paging envelope.
 func creditsSpec(acc *core.Account, t credTokens, path string, statuses []int, extra map[string]any) *engine.RequestSpec {
@@ -134,6 +158,11 @@ func creditsSpec(acc *core.Account, t credTokens, path string, statuses []int, e
 		}
 	} else {
 		payload["Status"] = statuses
+	}
+	// Package endpoints require an explicit PackageCodes array (code 10001
+	// otherwise); the client always sends its fixed twelve-code list.
+	if path == creditsPaidPath || path == creditsFreePath {
+		payload["PackageCodes"] = creditPackageCodes
 	}
 	for k, v := range extra {
 		payload[k] = v
@@ -232,11 +261,20 @@ func parseResourceSummary(body []byte) (*resourceSummary, error) {
 		if m == nil {
 			continue
 		}
+		// Live shape (2026-12-07):
+		//   {"Packages":[{"PackageCode":"TCACA_code_007_...",
+		//                 "CycleTotalCapacity":"1683","CycleRemainCapacity":"1678.79",
+		//                 "CycleUsedCapacity":"4.21","CapacityUnit":"credits",...}]}
+		// Values arrive as strings, so shared.ToFloat handles both forms.
 		out.Packages = append(out.Packages, summaryPackage{
 			PackageCode: firstNonEmpty(shared.Str(m["packageCode"]), shared.Str(m["PackageCode"]),
 				shared.Str(m["commodityCode"]), shared.Str(m["CommodityCode"])),
-			CycleTotal:  firstFloat(m, "cycleTotal", "CycleTotal", "total", "Total"),
-			CycleRemain: firstFloat(m, "cycleRemain", "CycleRemain", "remaining", "Remaining"),
+			CycleTotal: firstFloat(m,
+				"CycleTotalCapacity", "cycleTotalCapacity",
+				"cycleTotal", "CycleTotal", "total", "Total"),
+			CycleRemain: firstFloat(m,
+				"CycleRemainCapacity", "cycleRemainCapacity",
+				"cycleRemain", "CycleRemain", "remaining", "Remaining"),
 		})
 	}
 	return out, nil
@@ -271,6 +309,11 @@ func parseResourcePackages(body []byte) ([]core.CreditPackage, error) {
 	}
 	out := make([]core.CreditPackage, 0, len(root.Data.Accounts))
 	for _, a := range root.Data.Accounts {
+		// The client drops CapacityType==4 ("slice") resources: they are internal
+		// bookkeeping, not spendable credits, and including them inflates totals.
+		if shared.ToInt(a["CapacityType"]) == creditCapacitySlice {
+			continue
+		}
 		remain, used, size := packageCreditValues(a)
 		name := firstNonEmpty(grantReason(a), shared.Str(a["PackageName"]),
 			shared.Str(a["PackageCode"]), "积分包")

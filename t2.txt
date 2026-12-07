@@ -1,0 +1,4 @@
+=== RUN   TestParseResourcePackagesDropsSlices
+--- PASS: TestParseResourcePackagesDropsSlices (0.00s)
+PASS
+ok  	github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn	0.048s
