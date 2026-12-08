@@ -385,8 +385,8 @@ func ParseGrowthBuddyInfo(raw []byte) (map[string]any, error) {
 	return root.Data, nil
 }
 
-// ParseTravelClaim reports whether the travel reward claim succeeded.
-func ParseTravelClaim(raw []byte) (bool, error) {
+// ParseTravelClaimOK reports whether the desktop travel-claim call succeeded.
+func ParseTravelClaimOK(raw []byte) (bool, error) {
 	var root struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`

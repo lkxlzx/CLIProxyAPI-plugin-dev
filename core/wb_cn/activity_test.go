@@ -221,14 +221,14 @@ func TestParseGrowthBuddyInfo(t *testing.T) {
 	}
 }
 
-func TestParseTravelClaim(t *testing.T) {
-	if ok, err := ParseTravelClaim([]byte(`{"code":0}`)); !ok || err != nil {
+func TestParseTravelClaimOK(t *testing.T) {
+	if ok, err := ParseTravelClaimOK([]byte(`{"code":0}`)); !ok || err != nil {
 		t.Errorf("code 0: ok=%v err=%v", ok, err)
 	}
-	if ok, err := ParseTravelClaim([]byte(``)); !ok || err != nil {
+	if ok, err := ParseTravelClaimOK([]byte(``)); !ok || err != nil {
 		t.Errorf("empty body: ok=%v err=%v", ok, err)
 	}
-	if ok, _ := ParseTravelClaim([]byte(`{"code":1004,"msg":"not arrived"}`)); ok {
+	if ok, _ := ParseTravelClaimOK([]byte(`{"code":1004,"msg":"not arrived"}`)); ok {
 		t.Error("non-zero code must be false")
 	}
 }
