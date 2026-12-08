@@ -229,6 +229,9 @@ type resourceSummary struct {
 	Groups   []summaryGroup
 	PlanName string
 	PlanPaid bool
+	// TotalCredits is the server's own total (data.TotalCredits). Verified equal
+	// to the sum of Packages[].CycleRemainCapacity and CreditGroups[].remain.
+	TotalCredits float64
 }
 
 // summaryGroup is one CreditGroups bucket.
@@ -244,6 +247,7 @@ type summaryPackage struct {
 	PackageCode string
 	CycleTotal  float64
 	CycleRemain float64
+	CycleFrozen float64
 }
 
 // parseResourceSummary decodes get-user-resource-summary. The payload shape is
@@ -273,8 +277,9 @@ func parseResourceSummary(body []byte) (*resourceSummary, error) {
 		list = asSlice(data["Resources"])
 	}
 	out := &resourceSummary{
-		PlanName: shared.Str(data["SubscriptionPackageName"]),
-		PlanPaid: toBoolLoose(data["IsPaidUser"]),
+		PlanName:     shared.Str(data["SubscriptionPackageName"]),
+		PlanPaid:     toBoolLoose(data["IsPaidUser"]),
+		TotalCredits: shared.ToFloat(data["TotalCredits"]),
 	}
 	// CreditGroups: the official panel's grouped breakdown.
 	for _, it := range asSlice(data["CreditGroups"]) {
@@ -312,6 +317,8 @@ func parseResourceSummary(body []byte) (*resourceSummary, error) {
 			CycleRemain: firstFloat(m,
 				"CycleRemainCapacity", "cycleRemainCapacity",
 				"cycleRemain", "CycleRemain", "remaining", "Remaining"),
+			CycleFrozen: firstFloat(m,
+				"CycleFrozenCapacity", "cycleFrozenCapacity"),
 		})
 	}
 	return out, nil
@@ -324,9 +331,15 @@ func applySummary(snap *core.CreditSnapshot, s *resourceSummary) {
 	for _, p := range s.Packages {
 		snap.Size += p.CycleTotal
 		snap.Remain += p.CycleRemain
+		snap.Frozen += p.CycleFrozen
 		if p.CycleTotal > p.CycleRemain {
 			snap.Used += p.CycleTotal - p.CycleRemain
 		}
+	}
+	// The server's TotalCredits is authoritative; keep it so a local sum that
+	// missed a package is visible as Remain != ServerTotal.
+	if s.TotalCredits > 0 {
+		snap.ServerTotal = s.TotalCredits
 	}
 	for _, g := range s.Groups {
 		snap.Groups = append(snap.Groups, core.CreditGroup{
@@ -411,4 +424,25 @@ func toBoolLoose(v any) bool {
 		return t != 0
 	}
 	return false
+}
+
+// ReconcileUsage compares locally accumulated usage.credit against the delta the
+// server reports. Measured behaviour (2026-12-08, 0.14-credit turn):
+//
+//	usage.credit == 0.14
+//	used before   = 19.58
+//	used after    = 19.72   (Δ +0.14, visible ~60-75s after the response)
+//
+// So the two accounting paths agree exactly; only the propagation lag differs.
+// This helper exists to make that check explicit in tests and diagnostics.
+func ReconcileUsage(creditedSum float64, usedBefore, usedAfter float64, tolerance float64) bool {
+	if tolerance <= 0 {
+		tolerance = 0.005
+	}
+	delta := usedAfter - usedBefore
+	diff := creditedSum - delta
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= tolerance
 }

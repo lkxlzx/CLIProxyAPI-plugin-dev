@@ -280,3 +280,68 @@ func TestParseResourceSummaryLiveCreditGroups(t *testing.T) {
 		t.Errorf("size = %v, want ~2283 (1783+500)", snap.Size)
 	}
 }
+
+// TestSummaryServerTotalMatchesPackages pins the three-way agreement measured on
+// the live summary: data.TotalCredits == sum(Packages.remain) ==
+// sum(CreditGroups.remain). If any differs the panel's "总积分" is wrong.
+func TestSummaryServerTotalMatchesPackages(t *testing.T) {
+	raw := `{"code":0,"msg":"OK","data":{
+		"TotalCredits":"2570.42",
+		"SubscriptionPackageName":"体验版",
+		"IsPaidUser":false,
+		"Packages":[
+			{"PackageCode":"TCACA_code_007_nzdH5h4Nl0","CycleTotalCapacity":"1783",
+			 "CycleRemainCapacity":"1770.42","CycleUsedCapacity":"12.58","CycleFrozenCapacity":"0"},
+			{"PackageCode":"TCACA_code_008_cfWoLwvjU4","CycleTotalCapacity":"500",
+			 "CycleRemainCapacity":"500","CycleUsedCapacity":"0","CycleFrozenCapacity":"0"},
+			{"PackageCode":"TCACA_code_030_BjSt89qTvr","CycleTotalCapacity":"300",
+			 "CycleRemainCapacity":"300","CycleUsedCapacity":"0","CycleFrozenCapacity":"0"}],
+		"CreditGroups":[
+			{"Kind":"plan_base","Name":"套餐基础积分","CycleTotalCapacity":"500","CycleRemainCapacity":"500","CycleUsedCapacity":"0"},
+			{"Kind":"benefit","Name":"平台奖励积分","CycleTotalCapacity":"2083","CycleRemainCapacity":"2070.42","CycleUsedCapacity":"12.58"}]}}`
+	s, err := parseResourceSummary([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if s.TotalCredits != 2570.42 {
+		t.Errorf("TotalCredits = %v, want 2570.42", s.TotalCredits)
+	}
+	var pkgRemain float64
+	for _, p := range s.Packages {
+		pkgRemain += p.CycleRemain
+	}
+	if diff := pkgRemain - s.TotalCredits; diff > 0.01 || diff < -0.01 {
+		t.Errorf("sum(Packages.remain)=%v != TotalCredits=%v", pkgRemain, s.TotalCredits)
+	}
+	var grpRemain float64
+	for _, g := range s.Groups {
+		grpRemain += g.Remain
+	}
+	if diff := grpRemain - s.TotalCredits; diff > 0.01 || diff < -0.01 {
+		t.Errorf("sum(CreditGroups.remain)=%v != TotalCredits=%v", grpRemain, s.TotalCredits)
+	}
+
+	snap := &core.CreditSnapshot{Unit: "credit"}
+	applySummary(snap, s)
+	if snap.ServerTotal != 2570.42 {
+		t.Errorf("snapshot.ServerTotal = %v", snap.ServerTotal)
+	}
+	if diff := snap.Remain - snap.ServerTotal; diff > 0.01 || diff < -0.01 {
+		t.Errorf("snapshot.Remain=%v != ServerTotal=%v", snap.Remain, snap.ServerTotal)
+	}
+}
+
+// TestReconcileUsage pins the live measurement: a 0.14-credit turn moved the
+// server's used counter by exactly 0.14 (observed after ~60-75s).
+func TestReconcileUsage(t *testing.T) {
+	if !ReconcileUsage(0.14, 19.58, 19.72, 0.005) {
+		t.Error("0.14 credit vs +0.14 used delta should reconcile")
+	}
+	if ReconcileUsage(0.27, 19.58, 19.72, 0.005) {
+		t.Error("a 0.27 credit sum must NOT reconcile against a +0.14 delta")
+	}
+	// Propagating lag: server has not caught up yet.
+	if ReconcileUsage(0.14, 19.58, 19.58, 0.005) {
+		t.Error("un-propagated server counter must not reconcile")
+	}
+}

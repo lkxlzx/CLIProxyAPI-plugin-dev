@@ -94,6 +94,11 @@ type CreditSnapshot struct {
 	// (SubscriptionPackageName / IsPaidUser).
 	PlanName string `json:"planName,omitempty"`
 	PlanPaid bool   `json:"planPaid,omitempty"`
+	// ServerTotal is data.TotalCredits exactly as the server reported it. It
+	// should equal Remain; when it does not, the local sum is missing a package.
+	ServerTotal float64 `json:"serverTotal,omitempty"`
+	// Frozen is credits held by in-flight requests (not spendable, not used).
+	Frozen float64 `json:"frozen,omitempty"`
 }
 
 // CreditGroup is one bucket of credits ("套餐基础积分", "平台奖励积分", ...).
