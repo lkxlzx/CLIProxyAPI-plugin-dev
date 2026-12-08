@@ -206,3 +206,56 @@ WBSEQ="management.handle@{\"method\":\"GET\",\"path\":\"/plugins/accounts/detail
 | 3 | 只有 1 个国区账号 | 多账号场景（尤其是「部分账号有任务、部分没有」）未覆盖 |
 | 4 | 写接口未验证 | 签到 / 领取 / 出发 / 抽奖全程未调用，避免影响真实账号 |
 | 5 | 宿主未入库 | `/tmp/wbhost` 是临时工具，若需长期回归可考虑收入 `tools/` |
+
+---
+
+## 8. 追加：积分包明细为空（2026-12-08 二次排查）
+
+**反馈**：个别账户积分包明细没有数据。
+
+**排查**：真实账号 summary 报 3 个包，明细接口只返回 1 个。
+
+### 8.1 原因一：`CapacityType==4` 被错误丢弃
+
+插件把 `CapacityType==4`（slice）当"内部记账"直接 `continue` 跳过。实际查官方源码：
+
+```js
+// renderer/assets/common-BLmDe5ma.js
+function resolveResourceCapacity(e){
+  if(isSliceCapacityResource(e)){          // CapacityType === 4
+    let t = e?.SlicePeriodUsageDetails?.[0];
+    if(t){ ... return {total, left, used} }
+  }
+  let t = toCount(e?.CycleCapacitySizePrecise), n = toCount(e?.CycleCapacityRemainPrecise);
+  return { total: t, left: n, used: Math.max(0, t-n) };
+}
+```
+
+**官方不丢弃 slice**：有 `SlicePeriodUsageDetails` 就取明细，没有就退回 `Cycle*` 系列。而真实账号的 slice 包恰好没有明细、但有 `CycleCapacitySize=500 / Remain=500`——被插件整个跳过。
+
+**修复**：`packageCreditValues` 增加 slice 分支（明细优先，缺失则回退），两处 `continue` 删除。
+
+### 8.2 原因二：PackageCodes 写死，查不到账号实际持有的包
+
+明细接口按 `PackageCodes` 过滤。插件用的是客户端固定的 12 个 code 白名单，而真实账号持有：
+
+```
+TCACA_code_007_nzdH5h4Nl0   1790
+TCACA_code_008_cfWoLwvjU4    500
+TCACA_code_030_BjSt89qTvr    300
+```
+
+`_007` 和 `_030` **不在白名单里** → 查不到。实测把这三个 code 传进去，`free` 接口立刻返回 35 个包（原先 1 个）。
+
+**修复**：先用 summary 拿到账号实际持有的 code 列表，再拿它去查明细（`creditsSpecWithCodes`）；summary 失败时才回退到内置白名单。
+
+### 8.3 修复效果（真实账号）
+
+```
+修复前: packages=0    size=2590(来自summary)
+修复后: packages=35   合计size=2590.0  ==  credits.size 2590
+```
+
+包 `size` 合计与 summary 总额完全对齐。
+
+**回归测试**：`TestParseResourcePackagesKeepsSlices` / `TestParseResourcePackagesSliceWithoutDetail` / `TestSummaryPackageCodes` / `TestPackageSpecUsesGivenCodes`。

@@ -165,6 +165,26 @@ func pkgTotalDays(a map[string]any, cycleEnd string) int {
 }
 
 func packageCreditValues(a map[string]any) (remain, used, size float64) {
+	// CapacityType==4 ("slice") resources carry their numbers in a different
+	// place. The official client (resolveResourceCapacity) reads
+	// SlicePeriodUsageDetails[0] first, then falls back to the same Cycle* /
+	// Capacity* series as everything else. Slice packages are REAL spendable
+	// credits — dropping them made accounts whose only package is a slice show
+	// an empty detail list.
+	if shared.ToInt(a["CapacityType"]) == creditCapacitySlice {
+		if det := firstSliceDetail(a); det != nil {
+			size = preciseOr(det, "SlicePeriodCapacitySizePrecise", "SlicePeriodCapacitySize")
+			remain = preciseOr(det, "SlicePeriodCapacityRemainPrecise", "SlicePeriodCapacityRemain")
+			if size > remain {
+				used = size - remain
+			}
+			if size > 0 || remain > 0 {
+				return remain, used, size
+			}
+		}
+		// No slice detail: fall through to the generic series below.
+	}
+
 	// Prefer Cycle* series if any nonzero.
 	cr := shared.ToFloat(a["CycleCapacityRemain"])
 	cu := shared.ToFloat(a["CycleCapacityUsed"])
@@ -199,6 +219,24 @@ func packageCreditValues(a map[string]any) (remain, used, size float64) {
 		cu = cs - cr
 	}
 	return cr, cu, cs
+}
+
+// firstSliceDetail returns SlicePeriodUsageDetails[0] when present.
+func firstSliceDetail(a map[string]any) map[string]any {
+	raw, ok := a["SlicePeriodUsageDetails"].([]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	m, _ := raw[0].(map[string]any)
+	return m
+}
+
+// preciseOr reads a *Precise string field, falling back to the numeric one.
+func preciseOr(m map[string]any, preciseKey, plainKey string) float64 {
+	if p := shared.Str(m[preciseKey]); p != "" {
+		return shared.ToFloat(p)
+	}
+	return shared.ToFloat(m[plainKey])
 }
 
 func parseCreditExpiry(s string) (time.Time, bool) {

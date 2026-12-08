@@ -135,23 +135,57 @@ func TestCreditsPackageCodes(t *testing.T) {
 	}
 }
 
-// TestParseResourcePackagesDropsSlices verifies CapacityType==4 (slice
-// resources) are filtered out, matching the client's `CapacityType !== Ce` pass.
-func TestParseResourcePackagesDropsSlices(t *testing.T) {
+// TestParseResourcePackagesKeepsSlices verifies CapacityType==4 (slice) packages
+// are KEPT and valued from SlicePeriodUsageDetails when present, matching the
+// official resolveResourceCapacity. An earlier version dropped them, which left
+// accounts whose only package is a slice with an empty detail list even though
+// the summary total still counted those credits.
+func TestParseResourcePackagesKeepsSlices(t *testing.T) {
 	raw := `{"code":0,"data":{"TotalCount":2,"Accounts":[
 		{"PackageCode":"real","PackageName":"真积分","CapacityType":1,
 		 "CycleCapacitySize":100,"CycleCapacityRemain":60,"CycleCapacityUsed":40},
 		{"PackageCode":"slice","PackageName":"切片","CapacityType":4,
-		 "CycleCapacitySize":999,"CycleCapacityRemain":999,"CycleCapacityUsed":0}]}}`
+		 "CycleCapacitySize":999,"CycleCapacityRemain":999,"CycleCapacityUsed":0,
+		 "SlicePeriodUsageDetails":[{"SlicePeriodCapacitySizePrecise":"500",
+		   "SlicePeriodCapacityRemainPrecise":"300"}]}]}}`
+	pkgs, err := parseResourcePackages([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(pkgs) != 2 {
+		t.Fatalf("packages = %d, want 2 (slice kept)", len(pkgs))
+	}
+	if pkgs[0].Name != "真积分" || pkgs[0].Size != 100 {
+		t.Errorf("real package = %+v", pkgs[0])
+	}
+	// The slice must take its numbers from SlicePeriodUsageDetails, not Cycle*.
+	if pkgs[1].Size != 500 || pkgs[1].Remain != 300 || pkgs[1].Used != 200 {
+		t.Errorf("slice package = %+v, want size=500 remain=300 used=200", pkgs[1])
+	}
+}
+
+// TestParseResourcePackagesSliceWithoutDetail covers the real payload observed
+// on 2026-12-08: CapacityType==4 with NO SlicePeriodUsageDetails but valid
+// Cycle* values. It must fall back to the generic series, not vanish.
+func TestParseResourcePackagesSliceWithoutDetail(t *testing.T) {
+	raw := `{"code":0,"data":{"TotalCount":1,"Accounts":[
+		{"PackageCode":"TCACA_code_008_cfWoLwvjU4","PackageName":"CodeBuddy个人体验版",
+		 "CapacityType":4,"CycleCapacitySize":500,"CycleCapacityRemain":500,
+		 "CycleCapacitySizePrecise":"500","CycleCapacityRemainPrecise":"500",
+		 "CycleEndTime":"2026-12-31 23:59:59","CycleStartTime":"2026-12-01 00:00:00"}]}}`
 	pkgs, err := parseResourcePackages([]byte(raw))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
 	if len(pkgs) != 1 {
-		t.Fatalf("packages = %d, want 1 (slice dropped)", len(pkgs))
+		t.Fatalf("packages = %d, want 1", len(pkgs))
 	}
-	if pkgs[0].Name != "真积分" || pkgs[0].Size != 100 {
-		t.Errorf("kept package = %+v", pkgs[0])
+	p := pkgs[0]
+	if p.Size != 500 || p.Remain != 500 {
+		t.Errorf("package = %+v, want size=500 remain=500", p)
+	}
+	if p.CycleEnd != "2026-12-31 23:59:59" {
+		t.Errorf("cycleEnd = %q", p.CycleEnd)
 	}
 }
 

@@ -28,9 +28,10 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
-// creditCapacitySlice marks a "slice" resource the client deliberately drops:
-// account.js filters CapacityType !== 4 before showing packages, because slices
-// are internal bookkeeping rather than spendable credits.
+// creditCapacitySlice marks a "slice" resource (CapacityType==4). These are NOT
+// dropped: the official client's resolveResourceCapacity reads
+// SlicePeriodUsageDetails[0] for them and otherwise uses the normal Cycle*/
+// Capacity* series. They are real spendable credits.
 const creditCapacitySlice = 4
 
 const (
@@ -67,11 +68,23 @@ func (Core) FetchCredits(acc *core.Account, do core.ModelDo) (*core.CreditSnapsh
 		summaryOK, paidOK, freeOK bool
 		lastErr                   error
 	)
+	// Package codes to query the detail endpoints with. Defaults to the client's
+	// fixed list, then narrows to what THIS account actually holds once the
+	// summary comes back.
+	packageCodes := creditPackageCodes
 
 	if body, e := do(creditsSpec(acc, t, creditsSummaryPath, nil, nil)); e == nil {
 		if n, err := parseResourceSummary(body); err == nil {
 			summaryOK = true
 			applySummary(snap, n)
+			// The detail endpoints only return packages whose PackageCode we ask
+			// for. The fixed twelve-code list misses account-specific codes
+			// (TCACA_code_007_* / _030_* on a live account), which made the
+			// package list look empty while the summary total was correct.
+			// Feed it the codes this account actually holds.
+			if codes := n.packageCodes(); len(codes) > 0 {
+				packageCodes = codes
+			}
 		} else {
 			lastErr = err
 		}
@@ -87,7 +100,7 @@ func (Core) FetchCredits(acc *core.Account, do core.ModelDo) (*core.CreditSnapsh
 		{creditsPaidPath, map[string]any{"NeedRenewInfo": true}, &paidOK},
 		{creditsFreePath, nil, &freeOK},
 	} {
-		body, e := do(creditsSpec(acc, t, src.path, nil, src.extra))
+		body, e := do(creditsSpecWithCodes(acc, t, src.path, src.extra, packageCodes))
 		if e != nil {
 			lastErr = e
 			continue
@@ -141,6 +154,28 @@ var creditPackageCodes = []string{
 	"TCACA_code_035_ArVxJcGDsm",
 	"TCACA_code_039_KRcQj7wUat",
 	"TCACA_code_040_mi9rCYg46x",
+}
+
+// creditsSpecWithCodes is creditsSpec for the package endpoints, taking the
+// caller's PackageCodes instead of the built-in list.
+func creditsSpecWithCodes(acc *core.Account, t credTokens, path string, extra map[string]any, codes []string) *engine.RequestSpec {
+	if len(codes) == 0 {
+		codes = creditPackageCodes
+	}
+	payload := map[string]any{
+		"PageNumber":         1,
+		"PageSize":           creditsPageSize,
+		"IsDisplayTotalInfo": true,
+		"PackageCodes":       codes,
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	body, _ := json.Marshal(payload)
+	return &engine.RequestSpec{
+		Method: "POST", URL: billingBase + path, Headers: billingHeaders(acc, t),
+		Body: body, ProxyURL: acc.ProxyURL, BucketKey: "workbuddy-cn|" + acc.UID,
+	}
 }
 
 // creditsSpec builds one billing request. statuses overrides the default
@@ -232,6 +267,22 @@ type resourceSummary struct {
 	// TotalCredits is the server's own total (data.TotalCredits). Verified equal
 	// to the sum of Packages[].CycleRemainCapacity and CreditGroups[].remain.
 	TotalCredits float64
+}
+
+// packageCodes returns the distinct PackageCodes this account actually holds.
+// The detail endpoints filter by PackageCodes, so this list is what decides
+// whether the package rows show up at all.
+func (s *resourceSummary) packageCodes() []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(s.Packages))
+	for _, p := range s.Packages {
+		if p.PackageCode == "" || seen[p.PackageCode] {
+			continue
+		}
+		seen[p.PackageCode] = true
+		out = append(out, p.PackageCode)
+	}
+	return out
 }
 
 // summaryGroup is one CreditGroups bucket.
@@ -392,11 +443,11 @@ func parseResourcePackages(body []byte) ([]core.CreditPackage, error) {
 	}
 	out := make([]core.CreditPackage, 0, len(root.Data.Accounts))
 	for _, a := range root.Data.Accounts {
-		// The client drops CapacityType==4 ("slice") resources: they are internal
-		// bookkeeping, not spendable credits, and including them inflates totals.
-		if shared.ToInt(a["CapacityType"]) == creditCapacitySlice {
-			continue
-		}
+		// CapacityType==4 ("slice") packages are REAL spendable credits and must
+		// be listed. The official client does not skip them — it reads
+		// SlicePeriodUsageDetails when present, else the Cycle*/Capacity* series.
+		// Skipping them left accounts whose only package is a slice with an empty
+		// detail list while the summary total still counted them.
 		remain, used, size := packageCreditValues(a)
 		name := firstNonEmpty(grantReason(a), shared.Str(a["PackageName"]),
 			shared.Str(a["PackageCode"]), "积分包")
