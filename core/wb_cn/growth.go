@@ -79,10 +79,9 @@ func growthSpec(acc *core.Account, base, method, path string, body any) (*engine
 	if body != nil {
 		payload, _ = json.Marshal(body)
 	}
-	h := billingHeaders(acc, t)
-	h.Set("X-IDE-Type", "WorkBuddy")
-	h.Set("X-IDE-Name", "WorkBuddy")
-	h.Set("X-IDE-Version", desktopVersionCN())
+	// Growth paths are driven by the web growth center, so they use the browser
+	// identity the page sends (see activity.go browserHeaders).
+	h := browserHeaders(acc, t)
 	if dept := departmentInfo(acc); dept != "" {
 		h.Set("X-Department-Info", dept)
 	}
@@ -111,10 +110,7 @@ func (Core) GrowthClaimSpec(acc *core.Account, taskCode string) (*engine.Request
 	if err != nil {
 		return nil, err
 	}
-	h := billingHeaders(acc, t)
-	h.Set("X-IDE-Type", "WorkBuddy")
-	h.Set("X-IDE-Name", "WorkBuddy")
-	h.Set("X-IDE-Version", desktopVersionCN())
+	h := browserHeaders(acc, t)
 	if dept := departmentInfo(acc); dept != "" {
 		h.Set("X-Department-Info", dept)
 	}

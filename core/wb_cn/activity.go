@@ -22,6 +22,7 @@ package wb_cn
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
@@ -39,15 +40,48 @@ const (
 	growthTravelClaimPathDN = "/activity/growth/buddy/travel/claim"
 )
 
+// Browser identity used by the web growth center (/profile/growth-center).
+// Measured 2026-12-08: the growth endpoints are called from the renderer page,
+// not the desktop main process, so they carry a Chrome UA, x-client-platform
+// "workbuddy", a growth-center Referer and NO x-device-token.
+const (
+	growthBrowserUA       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	growthBrowserPlatform = "workbuddy"
+	growthCenterReferer   = "/profile/growth-center"
+)
+
+// browserHeaders builds the web-growth-center identity. Auth still uses Bearer:
+// the server accepts it for these routes (verified), even though the page uses
+// cookies.
+func browserHeaders(acc *core.Account, t credTokens) http.Header {
+	h := http.Header{}
+	h.Set("Accept", "application/json, text/plain, */*")
+	h.Set("User-Agent", growthBrowserUA)
+	h.Set("X-Client-Platform", growthBrowserPlatform)
+	h.Set("Referer", chatBaseURL+growthCenterReferer)
+	tok := strings.TrimSpace(t.AccessToken)
+	if tok != "" {
+		h.Set("Authorization", "Bearer "+tok)
+	}
+	if uid := strings.TrimSpace(acc.UID); uid != "" {
+		h.Set("X-User-Id", uid)
+	}
+	domain := hostFromURL(acc.Domain)
+	if domain == "" {
+		domain = realmDomain
+	}
+	h.Set("X-Domain", domain)
+	return h
+}
+
 // activitySpec builds a GET/POST spec on the product endpoint with billing
 // identity headers and, when supplied, the extra activity X-* headers the
 // official desktop client adds for banner-style calls.
 func activitySpec(acc *core.Account, t credTokens, method, path string, extra map[string]string, body []byte) *engine.RequestSpec {
-	h := billingHeaders(acc, t)
-	// The desktop client pins IDE identity on activity calls.
-	h.Set("X-IDE-Type", "WorkBuddy")
-	h.Set("X-IDE-Name", "WorkBuddy")
-	h.Set("X-IDE-Version", desktopVersionCN())
+	// Activity calls run in the web growth center, so they use the browser
+	// identity (Chrome UA + x-client-platform "workbuddy" + Referer) rather than
+	// the desktop X-IDE-* triplet.
+	h := browserHeaders(acc, t)
 	for k, v := range extra {
 		if strings.TrimSpace(v) != "" {
 			h.Set(k, v)

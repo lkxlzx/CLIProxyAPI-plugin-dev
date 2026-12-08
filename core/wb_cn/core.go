@@ -1,6 +1,8 @@
 package wb_cn
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -147,20 +149,39 @@ func (Core) SpecChat(acc *core.Account, body []byte, model string, stream bool) 
 		return nil, err
 	}
 	raw, _ := json.Marshal(chatBody)
-	// The official desktop client POSTs the JSON body UNCOMPRESSED — no
-	// Content-Encoding header on /v2/chat/completions (captured 2026-12-07).
+	// The official desktop client gzips the chat body and sends
+	// Content-Encoding: gzip (verified on 24 live /v2/chat/completions calls,
+	// 2026-12-08). An uncompressed body is itself a fingerprint difference.
+	gz, gerr := gzipBytes(raw)
+	if gerr != nil {
+		return nil, gerr
+	}
 	h := chatHeaders(acc, t, id, model, convID)
+	h.Set("Content-Encoding", "gzip")
 	baseURL, _ := chatEndpoint(product)
 	return &engine.RequestSpec{
 		Method:    "POST",
 		URL:       baseURL + pathChat,
 		Headers:   h,
-		Body:      raw,
+		Body:      gz,
 		ProxyURL:  acc.ProxyURL,
 		Stream:    stream,
 		BucketKey: "workbuddy-cn|" + acc.UID,
 		Decoder:   shared.SSEDecoder,
 	}, nil
+}
+
+// gzipBytes compresses a chat body. The official client gzips every chat POST.
+func gzipBytes(data []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	if _, err := w.Write(data); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func (Core) SpecCredits(acc *core.Account) (*engine.RequestSpec, error) {

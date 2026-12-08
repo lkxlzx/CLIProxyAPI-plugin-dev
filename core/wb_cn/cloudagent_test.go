@@ -186,3 +186,22 @@ func TestParseResourceSummaryLiveShape(t *testing.T) {
 		t.Errorf("snapshot size = %v, want ~2183 (1683+500)", snap.Size)
 	}
 }
+
+// TestChatSpecGzipsBody pins the chat body compression. The official desktop
+// client sends Content-Encoding: gzip on /v2/chat/completions (24 live calls,
+// 2026-12-08); an uncompressed body is a fingerprint difference.
+func TestChatSpecGzipsBody(t *testing.T) {
+	acc := caAcc()
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	spec, err := (Core{}).SpecChat(acc, body, "m", true)
+	if err != nil {
+		t.Fatalf("SpecChat: %v", err)
+	}
+	if got := spec.Headers.Get("Content-Encoding"); got != "gzip" {
+		t.Errorf("Content-Encoding = %q, want gzip", got)
+	}
+	// Body must actually be gzip (magic 0x1f 0x8b).
+	if len(spec.Body) < 2 || spec.Body[0] != 0x1f || spec.Body[1] != 0x8b {
+		t.Errorf("body is not gzip-compressed (len=%d)", len(spec.Body))
+	}
+}

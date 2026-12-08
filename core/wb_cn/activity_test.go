@@ -59,51 +59,53 @@ func TestActivitySpecsUseOfficialPaths(t *testing.T) {
 	}
 }
 
-func TestActivitySpecsNoBrowserMarkers(t *testing.T) {
+func TestActivitySpecsUseBrowserIdentity(t *testing.T) {
 	acc := actAcc()
 	spec, err := (Core{}).ActivityBannerSpec(acc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, banned := range []string{"Origin", "Referer"} {
-		if v := spec.Headers.Get(banned); v != "" {
-			t.Errorf("desktop client must not send %s (got %q)", banned, v)
+	// Growth endpoints are called by the web growth center, so they MUST carry
+	// the browser identity measured on 2026-12-08.
+	if ua := spec.Headers.Get("User-Agent"); !strings.HasPrefix(ua, "Mozilla/5.0") {
+		t.Errorf("activity UA = %q, want a Mozilla browser UA", ua)
+	}
+	if got := spec.Headers.Get("X-Client-Platform"); got != "workbuddy" {
+		t.Errorf("X-Client-Platform = %q, want workbuddy", got)
+	}
+	if ref := spec.Headers.Get("Referer"); !strings.Contains(ref, "/profile/growth-center") {
+		t.Errorf("Referer = %q, want growth-center", ref)
+	}
+	// Desktop IDE triple must NOT appear on web-identity calls.
+	for _, k := range []string{"X-IDE-Type", "X-IDE-Name", "X-IDE-Version"} {
+		if v := spec.Headers.Get(k); v != "" {
+			t.Errorf("%s = %q on a browser-identity call", k, v)
 		}
 	}
-	// IDE identity IS sent on activity calls.
-	for k, want := range map[string]string{
-		"X-IDE-Type":    "WorkBuddy",
-		"X-IDE-Name":    "WorkBuddy",
-		"X-IDE-Version": "5.12.3",
-	} {
-		if got := spec.Headers.Get(k); got != want {
-			t.Errorf("%s = %q, want %q", k, got, want)
-		}
-	}
-	// Department header flows from the credential.
+	// Department header still flows from the credential.
 	if got := spec.Headers.Get("X-Department-Info"); got != "研发部" {
 		t.Errorf("X-Department-Info = %q, want 研发部", got)
 	}
 }
 
-func TestGrowthLegacySpecsNoBrowserMarkers(t *testing.T) {
+func TestGrowthLegacySpecsUseBrowserIdentity(t *testing.T) {
 	acc := actAcc()
 	spec, err := (Core{}).GrowthLotteryDrawSpec(acc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec.Headers.Get("Origin") != "" || spec.Headers.Get("Referer") != "" {
-		t.Error("legacy growth path must not carry browser markers")
+	if ua := spec.Headers.Get("User-Agent"); !strings.HasPrefix(ua, "Mozilla/5.0") {
+		t.Errorf("legacy growth UA = %q, want Mozilla", ua)
+	}
+	if spec.Headers.Get("X-Client-Platform") != "workbuddy" {
+		t.Errorf("legacy growth platform = %q", spec.Headers.Get("X-Client-Platform"))
 	}
 	claim, err := (Core{}).GrowthClaimSpec(acc, "task-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claim.Headers.Get("Origin") != "" || claim.Headers.Get("Referer") != "" {
-		t.Error("task claim must not carry browser markers")
-	}
-	if claim.Headers.Get("X-Client-Platform") == "web" {
-		t.Error("task claim must not advertise itself as a web client")
+	if !strings.HasPrefix(claim.Headers.Get("User-Agent"), "Mozilla/5.0") {
+		t.Error("task claim must use the browser UA")
 	}
 	if !strings.Contains(claim.URL, "/activity/growth/tasks/task-1/claim") {
 		t.Errorf("claim url = %s", claim.URL)
