@@ -375,9 +375,10 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		h.Set("X-Conversation-Message-ID", messageID)
 		h.Set("X-Request-ID", messageID)
 		// No X-Stainless-*: the real desktop client strips the OpenAI SDK's own
-		// headers in its transport interceptor. No Content-Encoding either — it
-		// sends the JSON body uncompressed. No baggage / caller_method /
-		// acp-connection-id on model traffic.
+		// headers in its transport interceptor. No baggage / caller_method /
+		// acp-connection-id on model traffic. Content-Encoding: gzip IS sent, but
+		// SpecChat sets it (it owns the body); chat is the only endpoint the
+		// client compresses — growth/billing/cloudagent bodies stay plaintext.
 		applyWBTrace(h)
 	}
 	return h

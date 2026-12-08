@@ -205,3 +205,28 @@ func TestChatSpecGzipsBody(t *testing.T) {
 		t.Errorf("body is not gzip-compressed (len=%d)", len(spec.Body))
 	}
 }
+
+// TestOnlyChatIsCompressed pins the compression policy measured on 2026-12-08:
+// chat is gzip 24/24; every other endpoint (growth, billing, cloudagent,
+// recommend) sends a plaintext body. Regressing this would make the plugin
+// advertise a body encoding the official client never uses on those routes.
+func TestOnlyChatIsCompressed(t *testing.T) {
+	acc := caAcc()
+
+	specs := map[string]func() (*engine.RequestSpec, error){
+		"activity-banner":  func() (*engine.RequestSpec, error) { return (Core{}).ActivityBannerSpec(acc) },
+		"growth-lottery":   func() (*engine.RequestSpec, error) { return (Core{}).GrowthLotteryDrawSpec(acc) },
+		"cloudagent-quota": func() (*engine.RequestSpec, error) { return (Core{}).CloudAgentQuotaSpec(acc) },
+		"recommend-scenes": func() (*engine.RequestSpec, error) { return (Core{}).RecommendScenesSpec(acc) },
+		"checkin-status":   func() (*engine.RequestSpec, error) { return (Core{}).CheckinStatusSpec(acc) },
+	}
+	for name, mk := range specs {
+		s, err := mk()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if enc := s.Headers.Get("Content-Encoding"); enc != "" {
+			t.Errorf("%s must not set Content-Encoding (got %q)", name, enc)
+		}
+	}
+}
