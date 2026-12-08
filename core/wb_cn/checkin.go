@@ -46,10 +46,15 @@ type CheckinStatus struct {
 
 	// Activity presentation. The official client renders these directly; carried
 	// here so the panel can show the same copy and theme without extra calls.
+	//
+	// Season is an INT upstream (verified live 2026-12-08: `"season":10`). Typing
+	// it as string made json.Unmarshal fail on the whole payload — which returned
+	// nil from CheckinView and silently rendered every account as "not checked
+	// in". Kept as int; use intSeason() when a string form is needed.
 	StartTime       string `json:"start_time"`
 	EndTime         string `json:"end_time"`
 	ThemeName       string `json:"theme_name"`
-	Season          string `json:"season"`
+	Season          int    `json:"season"`
 	ActivityName    string `json:"activity_name"`
 	ClaimButtonText string `json:"claim_button_text"`
 	// ActionButton is an OBJECT upstream: {show,text,action}. Kept raw so the

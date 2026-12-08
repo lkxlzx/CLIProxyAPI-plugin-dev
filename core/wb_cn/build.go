@@ -128,10 +128,40 @@ func parseBillingCredits(raw []byte) (*core.CreditSnapshot, error) {
 		}
 		snap.Packages = append(snap.Packages, core.CreditPackage{
 			Name: name, Remain: remain, Used: used, Size: size, Days: days, CycleEnd: cycleEnd, Expired: expired,
+			CycleStart: pkgCycleStart(a, cycleEnd), TotalDays: pkgTotalDays(a, cycleEnd),
+			GrantSource: grantSourceOf(a),
 		})
 	}
 	snap.Finalize()
 	return snap, nil
+}
+
+// pkgCycleStart returns the package's period start, normalized for display.
+// Empty when upstream did not send CycleStartTime.
+func pkgCycleStart(a map[string]any, _ string) string {
+	start := shared.Str(a["CycleStartTime"])
+	if exp, ok := parseCreditExpiry(start); ok {
+		return shared.FormatCST(exp, "2006-01-02 15:04:05")
+	}
+	return ""
+}
+
+// pkgTotalDays is the full period length (start→end). 0 when either bound is
+// missing, so the panel can fall back to showing only the expiry date.
+func pkgTotalDays(a map[string]any, cycleEnd string) int {
+	startExp, ok := parseCreditExpiry(shared.Str(a["CycleStartTime"]))
+	if !ok {
+		return 0
+	}
+	endExp, ok := parseCreditExpiry(cycleEnd)
+	if !ok {
+		return 0
+	}
+	n := int(endExp.Sub(startExp).Hours()/24 + 0.5)
+	if n <= 0 {
+		return 0
+	}
+	return n
 }
 
 func packageCreditValues(a map[string]any) (remain, used, size float64) {
@@ -380,16 +410,50 @@ func syntheticDeviceToken(seed string) string {
 // grantReason reads the official display reason from AccountAttributes
 // (WB labels credit packages by grantReason, e.g. "成长计划奖励").
 func grantReason(a map[string]any) string {
-	if attrs, ok := a["AccountAttributes"].([]any); ok {
-		for _, it := range attrs {
-			m, ok := it.(map[string]any)
-			if !ok {
-				continue
-			}
-			if strings.EqualFold(shared.Str(m["Key"]), "grantReason") {
-				return shared.Str(m["Value"])
-			}
+	return accountAttr(a, "grantReason")
+}
+
+// grantSourceOf returns the structured grant origin (AccountAttributes key
+// "grantSource"). Observed values: daily_checkin, growth_travel,
+// growth_task_Sequential_Tasks_2, lottery_draw.
+func grantSourceOf(a map[string]any) string {
+	return accountAttr(a, "grantSource")
+}
+
+// accountAttr reads one AccountAttributes entry by key (case-insensitive).
+func accountAttr(a map[string]any, key string) string {
+	attrs, ok := a["AccountAttributes"].([]any)
+	if !ok {
+		return ""
+	}
+	for _, it := range attrs {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(shared.Str(m["Key"]), key) {
+			return shared.Str(m["Value"])
 		}
 	}
 	return ""
+}
+
+// IsWelfareGrantSource reports whether a grantSource denotes a welfare reward
+// (check-in / growth task / travel / lottery) rather than a purchased or
+// plan-included package. Used to total "已获取福利积分" from the package list —
+// the authoritative breakdown — instead of the plugin's local accumulator,
+// which resets on a new machine.
+func IsWelfareGrantSource(src string) bool {
+	s := strings.ToLower(strings.TrimSpace(src))
+	if s == "" {
+		return false
+	}
+	switch {
+	case s == "daily_checkin",
+		s == "growth_travel",
+		s == "lottery_draw",
+		strings.HasPrefix(s, "growth_task"):
+		return true
+	}
+	return false
 }

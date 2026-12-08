@@ -126,11 +126,20 @@ func HandleAccountsList() internal.ManagementResponse {
 				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
 				view["credits"] = map[string]any{
 					"remain": cr.Remain, "used": cr.Used, "size": cr.Size, "percent": cr.Percent,
-					"remain_percent": cr.Percent, "expiring": cr.Expiring, "unit": cr.Unit,
+					"remain_percent": cr.Percent, "usedPercent": cr.UsedPercent,
+					"expiring": cr.Expiring, "unit": cr.Unit,
 					"updated": cr.Updated, "updated_at": cr.Updated, "packages": cr.Packages,
+					// Grouped breakdown + plan identity. Parsed by FetchCredits from
+					// get-user-resource-summary; the list used to drop them, so the
+					// expanded package view could not show plan_base/benefit splits.
+					"groups":      cr.Groups,
+					"planName":    cr.PlanName,
+					"planPaid":    cr.PlanPaid,
+					"serverTotal": cr.ServerTotal,
+					"frozen":      cr.Frozen,
 				}
 				view["credit_history"] = internal.CreditHistoryFor(acc)
-				view["today_consumed"] = internal.TodayConsumedFromLedger(acc)
+				view["today_consumed"] = todayConsumedFor(acc)
 				internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
 				totalRemain += cr.Remain
 				totalUsed += cr.Used
@@ -350,6 +359,19 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 	}
 	if cr, cerr := internal.Info.GetCredits(ctx, acc); cerr == nil && cr != nil {
 		view["credits"] = cr
+		// Same enrichment the list view does. Without this the detail modal had
+		// no 今日消耗 / 余额流水 / 签到, so opening an account showed less than the
+		// row it was opened from.
+		view["credit_history"] = internal.CreditHistoryFor(acc)
+		view["today_consumed"] = todayConsumedFor(acc)
+	}
+	// Check-in state is cached for a few seconds, so this costs no extra upstream
+	// call when the list poll just fetched it.
+	if ckv := internal.CheckinView(acc, e.AuthIndex); ckv != nil {
+		view["checkin"] = ckv
+	}
+	if dv := internal.ActivityView(acc, e.AuthIndex); dv != nil {
+		view["daily"] = dv
 	}
 	if ai, aerr := internal.Info.GetAccountInfo(ctx, acc); aerr == nil && ai != nil {
 		if _, ok := view["package"]; !ok {
@@ -472,7 +494,7 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				it["packages"] = cr.Packages
 				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
 				it["credit_history"] = internal.CreditHistoryFor(acc)
-				it["today_consumed"] = internal.TodayConsumedFromLedger(acc)
+				it["today_consumed"] = todayConsumedFor(acc)
 			}
 			// Piggyback check-in / daily-activity state so the same poll refreshes the
 			// "每日任务" board (CheckinView is 8s-cached, no extra upstream load).
@@ -497,6 +519,18 @@ func HandleAccountsCredits() internal.ManagementResponse {
 		"items":       items,
 		"server_date": shared.TodayCST(),
 	})
+}
+
+// todayConsumedFor prefers the official billing ledger (authoritative: survives
+// retries, cross-client spend, offline periods and carries the server's own
+// rounding) and falls back to this plugin's local balance diff when the ledger
+// is unavailable — intl/CodeArts have no ledger, and a transient billing error
+// must not blank the card.
+func todayConsumedFor(acc *core.Account) float64 {
+	if v, ok := internal.TodayConsumedFromAPILedger(acc); ok {
+		return v
+	}
+	return internal.TodayConsumedFromLedger(acc)
 }
 
 func packageMaps(pkgs []core.CreditPackage) []map[string]any {

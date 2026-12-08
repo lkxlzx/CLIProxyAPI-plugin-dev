@@ -34,11 +34,11 @@ import (
 const creditCapacitySlice = 4
 
 const (
-	creditsSummaryPath      = "/v2/billing/meter/get-user-resource-summary"
-	creditsPaidPath         = "/v2/billing/meter/get-user-resource-paid-packages"
-	creditsFreePath         = "/v2/billing/meter/get-user-resource-free-packages"
-	creditsEnterprisePath   = "/v2/billing/meter/get-enterprise-user-usage"
-	creditsLegacyPath       = "/v2/billing/meter/get-user-resource"
+	creditsSummaryPath      = "/billing/meter/get-user-resource-summary"
+	creditsPaidPath         = "/billing/meter/get-user-resource-paid-packages"
+	creditsFreePath         = "/billing/meter/get-user-resource-free-packages"
+	creditsEnterprisePath   = "/billing/meter/get-enterprise-user-usage"
+	creditsLegacyPath       = "/billing/meter/get-user-resource"
 	creditsPageSize         = 200     // official cap (account.js: Se = 200)
 	creditsResourceStatuses = "[0,3]" // valid + used-up
 )
@@ -247,6 +247,11 @@ type summaryPackage struct {
 	PackageCode string
 	CycleTotal  float64
 	CycleRemain float64
+	// CycleUsed is the server's own used figure. Kept for reconciliation only:
+	// the official renderer does NOT read it (see applySummary). Captured
+	// samples satisfy Total == Remain + Used + Frozen exactly, so it always
+	// agrees with the derived value today.
+	CycleUsed   float64
 	CycleFrozen float64
 }
 
@@ -317,6 +322,9 @@ func parseResourceSummary(body []byte) (*resourceSummary, error) {
 			CycleRemain: firstFloat(m,
 				"CycleRemainCapacity", "cycleRemainCapacity",
 				"cycleRemain", "CycleRemain", "remaining", "Remaining"),
+			CycleUsed: firstFloat(m,
+				"CycleUsedCapacity", "cycleUsedCapacity",
+				"cycleUsed", "CycleUsed", "used", "Used"),
 			CycleFrozen: firstFloat(m,
 				"CycleFrozenCapacity", "cycleFrozenCapacity"),
 		})
@@ -332,8 +340,19 @@ func applySummary(snap *core.CreditSnapshot, s *resourceSummary) {
 		snap.Size += p.CycleTotal
 		snap.Remain += p.CycleRemain
 		snap.Frozen += p.CycleFrozen
-		if p.CycleTotal > p.CycleRemain {
-			snap.Used += p.CycleTotal - p.CycleRemain
+		// Derive Used as Total-Remain, matching the official client.
+		//
+		// resolveResourceCapacity() in the shipped renderer
+		// (renderer/assets/common-BLmDe5ma.js) computes
+		//     used = Math.max(0, total - left)
+		// and NEVER reads CycleUsedCapacity — parseResourceSummary extracts it
+		// but no render path consumes it. Mirroring the official formula is the
+		// only way the panel and the desktop client can't disagree.
+		// (Total == Remain + Used + Frozen holds in every captured sample, so
+		// Frozen is effectively always 0 and the two formulas agree today; where
+		// they could diverge, the official formula wins.)
+		if derived := p.CycleTotal - p.CycleRemain; derived > 0 {
+			snap.Used += derived
 		}
 	}
 	// The server's TotalCredits is authoritative; keep it so a local sum that
@@ -390,9 +409,26 @@ func parseResourcePackages(body []byte) ([]core.CreditPackage, error) {
 			days = shared.CalendarDaysUntil(exp)
 			cycleEnd = shared.FormatCST(exp, "2006-01-02 15:04:05")
 		}
+		// Period start + total length. Upstream sends CycleStartTime next to
+		// CycleEndTime; without it the panel can only say "4 天后到期" and cannot
+		// show how far into the package's own window we are.
+		cycleStart := shared.Str(a["CycleStartTime"])
+		totalDays := 0
+		if startExp, sok := parseCreditExpiry(cycleStart); sok {
+			cycleStart = shared.FormatCST(startExp, "2006-01-02 15:04:05")
+			if endExp, eok := parseCreditExpiry(cycleEnd); eok {
+				if n := int(endExp.Sub(startExp).Hours()/24 + 0.5); n > 0 {
+					totalDays = n
+				}
+			}
+		} else {
+			cycleStart = ""
+		}
 		out = append(out, core.CreditPackage{
 			Name: name, Remain: remain, Used: used, Size: size,
 			Days: days, CycleEnd: cycleEnd, Expired: expired,
+			CycleStart: cycleStart, TotalDays: totalDays,
+			GrantSource: grantSourceOf(a),
 		})
 	}
 	return out, nil

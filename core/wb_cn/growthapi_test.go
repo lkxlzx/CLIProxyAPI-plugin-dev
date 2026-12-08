@@ -38,6 +38,8 @@ func TestGrowthAPISpecs(t *testing.T) {
 			func() (*engine.RequestSpec, error) { return (Core{}).GrowthLotteryDrawsSpec(acc) }},
 		{"faq", "/activity/growth/faq",
 			func() (*engine.RequestSpec, error) { return (Core{}).GrowthFAQSpec(acc) }},
+		{"heatmap", "/activity/growth/heatmap",
+			func() (*engine.RequestSpec, error) { return (Core{}).GrowthHeatmapSpec(acc) }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -146,5 +148,35 @@ func TestParseGrowthDataBizError(t *testing.T) {
 	}
 	if be.Code != 14231 {
 		t.Errorf("code = %d", be.Code)
+	}
+}
+
+// TestParseGrowthHeatmap covers both wire shapes. The heatmap was the one
+// growth endpoint with a path constant but no spec/parser, so it could not be
+// called at all.
+func TestParseGrowthHeatmap(t *testing.T) {
+	const envelope = `{"code":0,"msg":"OK","data":{"cells":[
+		{"date":"2026-12-06","score":0,"has_new_buddy":false},
+		{"date":"2026-12-07","score":3,"has_new_buddy":false},
+		{"date":"2026-12-08","score":5,"has_new_buddy":true}]}}`
+	const unwrapped = `{"cells":[
+		{"date":"2026-12-06","score":0,"has_new_buddy":false},
+		{"date":"2026-12-07","score":3,"has_new_buddy":false},
+		{"date":"2026-12-08","score":5,"has_new_buddy":true}]}`
+
+	for name, raw := range map[string]string{"envelope": envelope, "unwrapped": unwrapped} {
+		h, err := ParseGrowthHeatmap([]byte(raw))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(h.Cells) != 3 {
+			t.Fatalf("%s: cells = %d, want 3", name, len(h.Cells))
+		}
+		if h.Cells[2].Score != 5 || !h.Cells[2].HasNewBuddy {
+			t.Errorf("%s: last cell = %+v", name, h.Cells[2])
+		}
+		if got := h.ActiveDays(); got != 2 {
+			t.Errorf("%s: ActiveDays = %d, want 2", name, got)
+		}
 	}
 }

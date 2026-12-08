@@ -1,0 +1,67 @@
+package activity
+
+import (
+	"testing"
+	"time"
+
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
+)
+
+// TestTravelStateCacheRoundTrip covers the backend-owned countdown state.
+//
+// The panel used to be the only thing keeping travel state fresh, so a closed
+// browser meant a frozen countdown and a cat that never "arrived". The 15s
+// backend ticker now refreshes this cache unconditionally (independent of the
+// auto-travel switch and of UI focus), and the summary reads it.
+func TestTravelStateCacheRoundTrip(t *testing.T) {
+	const idx = "test-auth-cache-1"
+	v := wb_cn.TravelView{
+		State:            wb_cn.TravelStateTraveling,
+		RemainingSeconds: 10778,
+		ReadyAt:          "2026-12-08 12:00:00",
+		LocationName:     "咖啡馆",
+		RewardCredit:     8,
+	}
+	storeTravelState(idx, v, 97543085)
+
+	got, recordID, ok := loadTravelState(idx)
+	if !ok {
+		t.Fatal("freshly stored state must be readable")
+	}
+	if got.RemainingSeconds != 10778 || got.LocationName != "咖啡馆" {
+		t.Errorf("view = %+v", got)
+	}
+	if recordID != 97543085 {
+		t.Errorf("recordID = %d, want 97543085", recordID)
+	}
+
+	sum := travelViewToSummary(got)
+	if sum["location_name"] != "咖啡馆" || sum["remaining_seconds"] != int64(10778) {
+		t.Errorf("summary = %+v", sum)
+	}
+}
+
+// TestTravelStateCacheExpires proves a stale entry is rejected rather than
+// served forever — the summary then falls back to a live fetch.
+func TestTravelStateCacheExpires(t *testing.T) {
+	const idx = "test-auth-cache-stale"
+	travelStateMu.Lock()
+	travelStateCache[idx] = travelCacheEntry{
+		view: wb_cn.TravelView{State: wb_cn.TravelStateTraveling, RemainingSeconds: 100},
+		at:   time.Now().Add(-2 * travelCacheStaleAfter),
+	}
+	travelStateMu.Unlock()
+
+	if _, _, ok := loadTravelState(idx); ok {
+		t.Error("entry older than travelCacheStaleAfter must not be served")
+	}
+}
+
+// TestTravelStateCacheEmptyKeyIsNoop guards against storing under "" (accounts
+// whose auth_index failed to resolve would otherwise share one bucket).
+func TestTravelStateCacheEmptyKeyIsNoop(t *testing.T) {
+	storeTravelState("", wb_cn.TravelView{State: wb_cn.TravelStateIdle}, 0)
+	if _, _, ok := loadTravelState(""); ok {
+		t.Error("empty auth_index must not be cached")
+	}
+}

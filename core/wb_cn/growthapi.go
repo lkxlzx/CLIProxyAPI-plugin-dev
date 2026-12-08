@@ -110,7 +110,26 @@ func (Core) GrowthFAQSpec(acc *core.Account) (*engine.RequestSpec, error) {
 	return growthGet(acc, growthFAQPath)
 }
 
+// GrowthHeatmapSpec fetches the yearly activity heatmap (one cell per day).
+func (Core) GrowthHeatmapSpec(acc *core.Account) (*engine.RequestSpec, error) {
+	return growthGet(acc, growthHeatmapPath)
+}
+
 // --- domain types ---
+
+// GrowthHeatmapCell is one day in the heatmap. `score` is the activity level
+// the official growth-center grid colours by; `has_new_buddy` marks a day a
+// buddy was first obtained.
+type GrowthHeatmapCell struct {
+	Date        string `json:"date"`
+	Score       int    `json:"score"`
+	HasNewBuddy bool   `json:"has_new_buddy"`
+}
+
+// GrowthHeatmap is the full grid plus a few derived stats.
+type GrowthHeatmap struct {
+	Cells []GrowthHeatmapCell `json:"cells"`
+}
 
 // GrowthProfile mirrors /v2/activity/growth/profile.
 type GrowthProfile struct {
@@ -237,4 +256,39 @@ func ParseGrowthList(raw []byte) (map[string]any, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// ParseGrowthHeatmap decodes the activity heatmap.
+//
+// Accepts both the envelope and the already-unwrapped data object, same as
+// ParseTravelStatus (GrowthDo unwraps before handing the payload over).
+func ParseGrowthHeatmap(raw []byte) (*GrowthHeatmap, error) {
+	out := &GrowthHeatmap{}
+	var probe struct {
+		Cells json.RawMessage `json:"cells"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return nil, fmt.Errorf("heatmap not JSON: %w", err)
+	}
+	if len(probe.Cells) == 0 {
+		if err := growthData(raw, out, "heatmap"); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return nil, fmt.Errorf("heatmap not JSON: %w", err)
+	}
+	return out, nil
+}
+
+// ActiveDays counts cells with any activity.
+func (h GrowthHeatmap) ActiveDays() int {
+	n := 0
+	for _, c := range h.Cells {
+		if c.Score > 0 {
+			n++
+		}
+	}
+	return n
 }

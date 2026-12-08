@@ -574,6 +574,14 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
 .growth-stat .s { color: var(--app-text-muted); font-size: 10.5px; margin-top: 2px; }
 .growth-stat .v.accent { color: var(--primary-color); }
 .growth-stat .v.ok { color: var(--success-color); }
+/* Buddy 来信：游记正文保留上游换行（pre-wrap），落款单独弱化。 */
+.travel-letter { margin-bottom: 14px; padding: 14px 16px; border: 1px solid var(--app-border); border-left: 3px solid var(--primary-color); border-radius: 12px; background: var(--bg-primary, var(--app-surface)); box-shadow: var(--shadow-card); }
+.travel-letter-head { font-size: 11.5px; font-weight: 700; color: var(--primary-color); margin-bottom: 8px; }
+.travel-letter-body { font-size: 12.5px; line-height: 1.75; color: var(--app-text); white-space: pre-wrap; word-break: break-word; }
+.travel-letter-guide { margin-top: 10px; font-size: 11px; color: var(--app-text-muted); }
+/* 签到卡上的服务端次级 CTA（action_button），跟正文同色弱化。 */
+.checkin-cta { color: var(--primary-color); font-weight: 650; text-decoration: none; cursor: pointer; }
+.checkin-cta:hover { text-decoration: underline; }
 .task-status { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; white-space: nowrap; }
 .task-status.claimed { color: var(--app-text-muted); background: var(--app-surface-muted); }
 .task-status.completed { color: var(--success-color); background: rgba(103, 194, 58, .11); }
@@ -1141,7 +1149,7 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
         <button class="btn small" id="growthTravelBtn">猫猫旅行</button>
         <button class="btn small" id="growthStreakBtn">连登管家与抽奖</button>
         <button class="btn small" id="growthOpenBtn">开 Buddy 盲盒</button>
-        <button class="btn small" id="growthNightBtn">夜猫子任务</button>
+        <button class="btn small" id="growthNightBtn" title="接取全部未接任务，并领取所有已完成任务的奖励">接取并领取任务</button>
         <label class="auto-travel-toggle" title="猫猫旅行回来待领奖时自动领奖" style="margin-left:auto; display:inline-flex; align-items:center; gap:8px; font-size:13px; color:var(--app-text-regular); cursor:pointer">
           <span>猫猫自动旅行</span>
           <span class="switch"><input type="checkbox" id="autoTravelToggle"><span class="slider"></span></span>
@@ -1149,6 +1157,7 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
       </div>
     </div>
     <div class="growth-stats" id="growthStats"></div>
+    <div id="growthTravelLetter"></div>
     <div class="section-card growth-task-card" style="margin-bottom:14px">
       <div class="section-head">
         <div><h2 class="section-title">成长任务</h2><div class="section-sub" id="growthTaskSub">—</div></div>
@@ -1687,7 +1696,7 @@ function renderAccountTable() {
     return;
   }
   const rows = list.map((a) => {
-    const p = Math.max(0, Math.min(100, a.credits.percent || 0));
+    const p = Math.max(0, Math.min(100, a.credits.usedPercent || 0));
     const product = a.product || "workbuddy";
     // 出口类型：CodeArts 只有一个出口，名字就叫 CodeArts，不给切换按钮。
     const productButtons = (a.region === "codearts")
@@ -1739,6 +1748,46 @@ function pkgIsExpired(p) {
   const d = schedPkgDays(p);
   return Number.isFinite(d) && d < 0;
 }
+// pkgExpiryBadge mirrors the official client's expiry labelling
+// (SubscriptionUsagePanel: resolveExpiryLevel).
+//
+// The desktop client does NOT print "还剩 N 天". It prints the expiry timestamp
+// and adds a tag only when the deadline is close:
+//   <= 1 day  -> "24小时内到期" (critical)
+//   <= 3 days -> "3天内到期"    (warning)
+//   otherwise -> no tag
+// Already-expired packages are labelled explicitly instead.
+function pkgExpiryBadge(p) {
+  if (!p) return { cls: "muted", text: "—" };
+  if (pkgIsExpired(p)) return { cls: "badge-error", text: "已过期" };
+  // Prefer a real deadline; fall back to the day count when it is absent.
+  const end = p.cycleEnd ? Date.parse(String(p.cycleEnd).replace(" ", "T")) : NaN;
+  const msLeft = Number.isFinite(end) ? end - Date.now() : null;
+  if (msLeft !== null) {
+    if (msLeft <= 86400000) return { cls: "badge-error", text: "24小时内到期" };
+    if (msLeft <= 3 * 86400000) return { cls: "tag-expiring", text: "3天内到期" };
+    return { cls: "muted", text: "" };
+  }
+  const d = schedPkgDays(p);
+  if (!Number.isFinite(d)) return { cls: "muted", text: "" };
+  if (d <= 1) return { cls: "badge-error", text: "24小时内到期" };
+  if (d <= 3) return { cls: "tag-expiring", text: "3天内到期" };
+  return { cls: "muted", text: "" };
+}
+
+// pkgCycleText renders the package period. Upstream sends CycleStartTime next
+// to CycleEndTime, so the panel can show "12-02 → 12-09（7 天）" instead of a
+// bare end timestamp — matching how the official detail row presents a package.
+function pkgCycleText(p) {
+  if (!p) return "—";
+  const end = p.cycleEnd || "";
+  const start = p.cycleStart || "";
+  const total = Number(p.totalDays) || 0;
+  if (!start) return end || "—";
+  const short = (s) => String(s).slice(5, 16); // MM-DD HH:mm
+  return total > 0 ? `${short(start)} → ${short(end)}（${total} 天）` : `${short(start)} → ${short(end)}`;
+}
+
 function accountHasExpiredPackage(a) {
   const pkgs = (a.credits && Array.isArray(a.credits.packages)) ? a.credits.packages : [];
   return pkgs.some((p) => (Number(p && (p.remain != null ? p.remain : p.Remain)) || 0) > 0 && pkgIsExpired(p));
@@ -2106,8 +2155,8 @@ function renderCredits() {
         <td class="num right">${money(p.remain)}</td>
         <td class="num right">${money(p.used)}</td>
         <td class="num right">${money(p.size)}</td>
-        <td><span class="${pkgIsExpired(p) ? "badge-error" : (Number(p.days) <= 7 ? "tag-expiring" : "muted")}">${pkgIsExpired(p) ? "已过期" : (Number(p.days) === 0 ? "今日到期" : (Number(p.days) <= 7 ? "临期 " : "") + p.days + " 天后到期")}</span></td>
-        <td class="muted">${p.cycleEnd}</td>
+        <td><span class="${pkgExpiryBadge(p).cls}">${pkgExpiryBadge(p).text}</span></td>
+        <td class="muted">${pkgCycleText(p)}</td>
       </tr>`).join("") : "";
     return `
     <tr class="credit-account-row ${expanded ? "expanded" : ""}" data-credit-account="${a.id}">
@@ -2116,7 +2165,7 @@ function renderCredits() {
       <td class="num right">${money(a.credits.remain)}</td>
       <td class="num right">${money(a.credits.used)}</td>
       <td class="num right">${money(a.credits.size)}</td>
-      <td><div>${a.credits.percent.toFixed(1)}%</div><div class="mini-bar ${progressClass(a.credits.percent)}"><i style="width:${Math.min(100, Math.max(0, a.credits.percent))}%"></i></div></td>
+      <td><div>剩余 ${a.credits.percent.toFixed(0)}%</div><div class="mini-bar ${progressClass(a.credits.usedPercent)}"><i style="width:${Math.min(100, Math.max(0, a.credits.usedPercent))}%"></i></div></td>
       <td>${normalizeTimeShort(a.credits.updated)}</td>
     </tr>
     ${packageRows}`;
@@ -2189,32 +2238,149 @@ function growthStatus(task) {
   return { cls: "not_accepted", text: "未接取" };
 }
 
-// syncGrowthBatchButtons toggles action buttons that are only valid for a
-// single concrete account when the "all CN accounts" aggregate is selected.
+// syncGrowthBatchButtons drives the action-button row. Every button here maps
+// to a REAL upstream resource that may not exist on a given account, so each
+// one is enabled only when the account actually has something to do:
+//
+//   Buddy 加油站签到      -> always available for CN
+//   猫猫旅行              -> visible while idle or arrived (never mid-trip)
+//   连登管家与抽奖        -> only with an unlocked tier or lottery chances left
+//   开 Buddy 盲盒          -> only when energy covers cost_per_open
+//   接取并领取任务        -> only when task_avail.actionable > 0
+//
+// A mature account has every growth task claimed and nothing accepted; the old
+// row stayed fully lit and the "run tasks" button fired a no-op that reported
+// success. Disabling also makes "this account has no such task" visible instead
+// of implying the feature exists and silently doing nothing.
 function syncGrowthBatchButtons(aggregate) {
-  const singleOnly = ["growthCheckinBtn", "growthOpenBtn"];
-  singleOnly.forEach((id) => {
-    const btn = document.getElementById(id);
+  const byId = (id) => document.getElementById(id);
+  const setState = (btn, enabled, title) => {
     if (!btn) return;
-    btn.disabled = !!aggregate;
-    btn.title = aggregate ? "请在下拉中选择具体账号后执行" : "";
-    btn.style.opacity = aggregate ? "0.5" : "";
-  });
+    btn.disabled = !enabled;
+    btn.title = title || "";
+    btn.style.opacity = enabled ? "" : "0.45";
+  };
+
+  // Buttons that act on a single account only.
+  for (const id of ["growthCheckinBtn", "growthOpenBtn"]) {
+    setState(byId(id), !aggregate, aggregate ? "请在下拉中选择具体账号后执行" : "");
+  }
+  // Batch-capable buttons stay clickable in aggregate mode.
+  if (aggregate) {
+    setState(byId("growthTravelBtn"), true, "对全部启用国内账号批量执行");
+    setState(byId("growthStreakBtn"), true, "对全部启用国内账号批量执行");
+    setState(byId("growthNightBtn"), true, "对全部启用国内账号批量执行");
+    return;
+  }
+
+  const a = currentGrowthAccount();
+  const g = a && a.growth;
+  if (!g) {
+    // Growth data still loading — gate what we can, leave the rest alone.
+    setState(byId("growthCheckinBtn"), !!(a && a.checkin && a.checkin.supported), "");
+    return;
+  }
+
+  const t = g.travel || {};
+  const travelOk = t.state === "idle" || t.state === "arrived";
+  setState(byId("growthTravelBtn"), travelOk,
+    t.state === "traveling" ? `正在旅行，${travelSubText(t)}`
+      : (t.state === "idle" && t.dailyLimit ? "今日旅行次数已用完"
+        : (t.state === "arrived" ? `待领奖 +${t.reward || 0} 积分` : "可以出发")));
+
+  const hasRedeemableTier = (g.tiers || []).some((x) =>
+    x.status && x.status !== "locked" && x.status !== "claimed" && x.status !== "redeemed");
+  const lotteryOk = hasRedeemableTier || Number(g.lotteryChances) > 0;
+  setState(byId("growthStreakBtn"), lotteryOk,
+    lotteryOk ? `可兑换档位 ${hasRedeemableTier ? "有" : "无"} · 抽奖 ${g.lotteryChances || 0} 次`
+      : "暂无可兑换档位，也没有抽奖次数");
+
+  const quota = g.buddyQuota || {};
+  const canOpen = Number(quota.affordable) > 0;
+  setState(byId("growthOpenBtn"), canOpen,
+    canOpen ? `能量可开 ${quota.affordable} 次` : `成长能量不足（每次 ${quota.cost || 10}）`);
+
+  const avail = g.taskAvail || {};
+  const actionable = Number(avail.actionable) || 0;
+  setState(byId("growthNightBtn"), actionable > 0,
+    actionable > 0
+      ? `可接取 ${avail.accept || 0} 项 · 可领取 ${avail.claim || 0} 项`
+      : "当前账号没有可接取或可领取的任务（已全部完成或未下发）");
 }
 
 // 已获取福利积分：从积分包明细按“积分包名称”筛选福利类来源（签到/成长/活动/裂变/
 // 拉新等），累加其发放总额(size)。排除体验版/订阅/套餐等付费来源。历史全量。
+// welfareCreditFromPackages totals welfare grants by the server's own
+// `grantSource` enum (daily_checkin / growth_travel / growth_task_* /
+// lottery_draw). This replaces the old keyword match on the Chinese package
+// name, which silently missed any newly named reward. Packages without a
+// grantSource (paid / plan-included) are skipped.
+const WELFARE_GRANT_SOURCES = ["daily_checkin", "growth_travel", "lottery_draw"];
+function isWelfareGrant(p) {
+  const src = String((p && (p.grantSource || p.grant_source)) || "").toLowerCase();
+  if (!src) return false;
+  return WELFARE_GRANT_SOURCES.includes(src) || src.startsWith("growth_task");
+}
 function welfareCreditFromPackages(a) {
   const pkgs = (a && a.credits && Array.isArray(a.credits.packages)) ? a.credits.packages : [];
-  const WELFARE = ["签到", "成长", "活动", "裂变", "拉新", "权益", "奖励", "赠送", "注册", "新人", "补偿", "抽奖", "盲盒", "猫猫", "旅行", "福利"];
-  const PAID = ["体验版", "订阅", "套餐", "专业版", "付费", "购买"];
   let sum = 0;
   for (const p of pkgs) {
-    const name = String(p.name || "");
-    if (PAID.some((k) => name.includes(k))) continue;
-    if (WELFARE.some((k) => name.includes(k))) sum += Number(p.size) || 0;
+    if (isWelfareGrant(p)) sum += Number(p.size) || 0;
   }
   return Math.round(sum * 100) / 100;
+}
+
+// travelSubText renders the second line of the 猫猫旅行 card.
+// The deadline itself comes from the server (ready_at); we only walk the
+// remaining seconds down locally so the text stays live between polls.
+// `remaining` is rebased on elapsed wall time since the last hydrate, so a
+// slow poll interval cannot make the clock run behind.
+function travelRemainingSeconds(travel) {
+  if (!travel || travel.state !== "traveling") return 0;
+  const elapsed = travel.syncedAt ? Math.floor((Date.now() - travel.syncedAt) / 1000) : 0;
+  return Math.max(0, (Number(travel.remaining) || 0) - elapsed);
+}
+
+function formatCountdown(totalSeconds) {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
+}
+
+function travelSubText(travel) {
+  if (!travel) return "随时可出发";
+  switch (travel.state) {
+    case "traveling": {
+      const left = travelRemainingSeconds(travel);
+      const at = travel.readyAt ? ` · ${String(travel.readyAt).slice(11, 19)} 返回` : "";
+      return left > 0 ? `倒计时 ${formatCountdown(left)}${at}` : "即将返回，刷新中…";
+    }
+    case "arrived":
+      return `奖励 +${travel.reward || 0} 积分`;
+    case "idle":
+      return travel.dailyLimit ? "今日旅行次数已用完" : (travel.canDepart ? "随时可出发" : "暂不可出发");
+    default:
+      return "随时可出发";
+  }
+}
+
+// checkinCta renders the server-supplied secondary action for the check-in
+// card. Upstream sends action_button = {show, text, action}; `action` is either
+// a workbuddy:// deeplink or an https URL. The official client opens deeplinks
+// in-app and URLs in the browser; the panel can only do the latter, so a
+// deeplink is shown as a copyable hint rather than a dead button.
+function checkinCta(a) {
+  const b = a && a.checkin && a.checkin.actionButton;
+  if (!b || !b.text) return "";
+  const isWeb = /^https?:\/\//i.test(b.action);
+  const label = amEscape(b.text);
+  if (isWeb) {
+    return ` · <a class="checkin-cta" href="${amEscape(b.action)}" target="_blank" rel="noopener">${label}</a>`;
+  }
+  return ` · <span class="checkin-cta" title="${amEscape(b.action)}">${label}</span>`;
 }
 
 function renderGrowth() {
@@ -2251,11 +2417,11 @@ function renderGrowth() {
     const energyAll = activeCn.reduce((sum, x) => sum + (x.growth ? Number(x.growth.energy) || 0 : 0), 0);
     stats.innerHTML = `
       <div class="growth-stat"><div class="k">国内账号总数</div><div class="v accent">${allCnAccounts.length}</div><div class="s">可批量执行 ${activeCn.length} 个</div></div>
-      <div class="growth-stat"><div class="k">可批量任务</div><div class="v">猫猫旅行 · 连登管家 · 夜猫子</div><div class="s">作用于全部启用国内账号</div></div>
+      <div class="growth-stat"><div class="k">可批量任务</div><div class="v">猫猫旅行 · 连登管家 · 接取并领取</div><div class="s">作用于全部启用国内账号</div></div>
       <div class="growth-stat"><div class="k">所有账号待领奖</div><div class="v ${pendingAll ? "accent" : ""}">${pendingAll} 项</div><div class="s">可逐账号领取</div></div>
       <div class="growth-stat"><div class="k">成长能量合计</div><div class="v">${energyAll}</div><div class="s">盲盒需选具体账号</div></div>`;
     document.getElementById("growthTaskSub").textContent = `全部国内账号 · 总计 ${allCnAccounts.length} 个，批量按钮一次作用于全部启用账号`;
-    body.innerHTML = `<tr><td colspan="7"><div class="empty-state"><strong>已选择「全部国内账号」</strong>点击上方「猫猫旅行 / 连登管家与抽奖 / 夜猫子任务」将对全部启用国内账号批量执行；「Buddy 盲盒」「签到」需在下拉中选具体账号后单独执行。</div></td></tr>`;
+    body.innerHTML = `<tr><td colspan="7"><div class="empty-state"><strong>已选择「全部国内账号」</strong>点击上方「猫猫旅行 / 连登管家与抽奖 / 接取并领取任务」将对全部启用国内账号批量执行；「Buddy 盲盒」「签到」需在下拉中选具体账号后单独执行。</div></td></tr>`;
     renderActivityPager("growth", { page: 1, pages: 1, start: 0, end: 0, total: 0 });
     syncGrowthBatchButtons(true);
     return;
@@ -2274,21 +2440,54 @@ function renderGrowth() {
   }
   const g = a.growth;
   const pending = g.tasks.filter((t) => !t.manual && !t.desktop && t.status !== "claimed" && Number(t.current) >= Number(t.target)).length;
-  const travelLabel = g.travel.state === "traveling" ? "旅行中" : (g.travel.state === "arrived" ? "待领奖" : (g.travel.dailyLimit ? "今日已完成" : "在家待命"));
-  const travelSub = g.travel.state === "traveling" ? "预计稍后归来" : (g.travel.state === "arrived" ? `奖励 +${g.travel.reward || 0} 积分` : "随时可出发");
-  const tierText = g.tiers.map((t) => `${t.name} ${t.status === "claimed" ? "已领" : (t.status === "available" ? "可兑换" : "未解锁")}`).join(" · ");
+  const travelLabel = g.travel.state === "traveling"
+    ? (g.travel.locationName ? `前往${g.travel.locationName}` : "旅行中")
+    : (g.travel.state === "arrived" ? "待领奖" : (g.travel.dailyLimit ? "今日已完成" : "在家待命"));
+  const travelSub = travelSubText(g.travel);
+  // Postcard: only rendered when the buddy is back and upstream sent prose.
+  const letterBlock = (g.travel.letter && g.travel.letter.text)
+    ? `<div class="travel-letter"><div class="travel-letter-head">Buddy 来信${g.travel.locationName ? ` · ${amEscape(g.travel.locationName)}` : ""}</div>
+         <div class="travel-letter-body">${amEscape(g.travel.letter.text)}</div>
+         ${g.travel.letter.guide_text ? `<div class="travel-letter-guide">${amEscape(g.travel.letter.guide_text)}</div>` : ""}</div>`
+    : "";
+  const tierText = g.tiers.map((t) => {
+    // Show what each tier actually pays out (server-provided), not just its state.
+    const pay = [];
+    if (t.credit) pay.push(`${t.credit} 积分`);
+    if (t.energy) pay.push(`${t.energy} 能量`);
+    const reward = pay.length ? `（${pay.join(" + ")}）` : "";
+    return `${t.name} ${t.status === "claimed" ? "已领" : (t.status === "available" ? "可兑换" : "未解锁")}${reward}`;
+  }).join(" · ");
   stats.innerHTML = `
-    <div class="growth-stat"><div class="k">Buddy 加油站</div><div class="v ${a.checkin.done ? "ok" : ""}">${a.checkin.done ? "今日已签到" : "今日未签到"}</div><div class="s">连签 ${a.checkin.streak} 天 · 每日 ${a.checkin.daily} 积分</div></div>
+    <div class="growth-stat"><div class="k">${a.checkin.themeName || "每日签到"}</div><div class="v ${a.checkin.done ? "ok" : ""}">${a.checkin.done ? "今日已签到" : "今日未签到"}</div><div class="s">连签 ${a.checkin.streak} 天 · 每日 ${a.checkin.daily} 积分${checkinCta(a)}</div></div>
     <div class="growth-stat"><div class="k">当前连续登录</div><div class="v accent">${g.streakDays} 天</div><div class="s">${tierText}</div></div>
     <div class="growth-stat"><div class="k">补签卡余额</div><div class="v">${g.makeupCards} 张</div><div class="s">可补昨日漏签</div></div>
     <div class="growth-stat"><div class="k">成长抽奖次数</div><div class="v ${g.lotteryChances ? "accent" : ""}">${g.lotteryChances} 次</div><div class="s">连登管家自动抽奖</div></div>
-    <div class="growth-stat"><div class="k">猫猫旅行状态</div><div class="v ${g.travel.state === "arrived" ? "ok" : ""}">${travelLabel}</div><div class="s">${travelSub}</div></div>
+    <div class="growth-stat"><div class="k">猫猫旅行状态</div><div class="v ${g.travel.state === "arrived" ? "ok" : ""}">${travelLabel}</div><div class="s" id="growthTravelSub">${travelSub}</div></div>
     <div class="growth-stat"><div class="k">成长能量余额</div><div class="v">${g.energy}</div><div class="s">可开盲盒 ${g.buddyQuota.affordable} 次</div></div>
     <div class="growth-stat"><div class="k">待领取任务</div><div class="v ${pending ? "accent" : ""}">${pending} 项</div><div class="s">共 ${g.tasks.length} 项任务</div></div>
     <div class="growth-stat"><div class="k">已获取福利积分</div><div class="v ok">+${money(typeof g.totalGranted === "number" && g.totalGranted > 0 ? g.totalGranted : welfareCreditFromPackages(a))}</div><div class="s">签到 / 成长 / 活动 / 裂变</div></div>`;
   document.getElementById("growthTaskSub").textContent = `${a.nickname} · 共 ${g.tasks.length} 项 · 待领奖 ${pending} 项`;
+  // Data is now in hand — re-gate the action row against the real availability.
+  syncGrowthBatchButtons(false);
+  // Mount the postcard right under the stat grid (reuses the existing host so
+  // repeated renders don't stack copies).
+  const letterHost = document.getElementById("growthTravelLetter");
+  if (letterHost) letterHost.innerHTML = letterBlock;
   const growthPage = pagedActivityList(g.tasks, "growth");
   renderActivityPager("growth", growthPage);
+  // Empty state: a mature account can legitimately have no tasks at all (every
+  // campaign finished and expired). Say so explicitly instead of rendering an
+  // empty table, which reads like a loading failure.
+  if (!g.tasks.length) {
+    const avail = g.taskAvail || {};
+    body.innerHTML = `<tr><td colspan="7"><div class="empty-state">
+      <strong>该账号当前没有成长任务</strong>
+      服务端未下发任何任务（${avail.claimed ? `已完成 ${avail.claimed} 项，` : ""}限定任务可能已过期）。
+      新账号或新活动上线后会自动出现，无需操作。
+    </div></td></tr>`;
+    return;
+  }
   body.innerHTML = growthPage.list.map((t) => {
     const st = growthStatus(t);
     const typeLabel = t.type === "mp" ? "小程序" : (t.type === "auto" ? "自动" : "接取任务");
@@ -4331,31 +4530,42 @@ async function pollGrowthRunStatus(id) {
       const data = await response.json();
       if (log && Array.isArray(data.logs) && data.logs.length) log.textContent = data.logs.join("\n");
       if (!data.running) {
-        if (data.error) toast("夜猫子任务失败", data.error);
-        else toast("夜猫子任务完成", `+${data.earned || 0} 积分`);
+        if (data.error) toast("接取并领取任务失败", data.error);
+        else toast("接取并领取任务", data.earned ? `+${data.earned} 积分` : "当前无可用任务");
         await Promise.all([refreshAccountDetail(id), hydrateGrowthFor(id)]);
         return;
       }
     } catch (_) { /* transient polling error */ }
   }
-  toast("夜猫子任务仍在后台执行", "可稍后刷新页面查看结果");
+  toast("接取并领取任务仍在后台执行", "可稍后刷新页面查看结果");
 }
 
 document.getElementById("growthNightBtn").addEventListener("click", async (e) => {
+  // Guard against a stale render: the button may still be lit while the account
+  // has nothing to accept or claim. Firing anyway produced a no-op that the
+  // backend used to report as success.
+  if (state.growthAccountId !== "all") {
+    const cur = currentGrowthAccount();
+    const avail = cur && cur.growth && cur.growth.taskAvail;
+    if (avail && Number(avail.actionable) === 0) {
+      toast("接取并领取任务", "当前账号没有可接取或可领取的任务");
+      return;
+    }
+  }
   if (state.growthAccountId === "all") {
     const btn = e.currentTarget;
     const log = document.getElementById("growthLog");
     if (btn) busy(btn, true);
-    if (log) log.textContent = "夜猫子任务（全部国内账号）执行中，请稍候...";
+    if (log) log.textContent = "接取并领取任务（全部国内账号）执行中，请稍候...";
     try {
       const data = await postManagementJSON("/v0/management/plugins/workbuddy/growth/tasks/run", { auth_index: "all" });
       const results = data.results || [];
       const okN = results.filter((r) => r.ok).length;
       if (log) log.textContent = results.map((r) => `${r.ok ? "✓" : "✗"} ${r.nickname || r.auth_index}：${(r.logs || []).slice(-1)[0] || ""}`).join("\n") || log.textContent;
-      toast("夜猫子任务", `批量完成：成功 ${okN}/${results.length}，共 +${data.credit_added || 0} 积分`);
+      toast("接取并领取任务", `批量完成：成功 ${okN}/${results.length}，共 +${data.credit_added || 0} 积分`);
       await refreshActivityData("all");
     } catch (err) {
-      toast("夜猫子任务失败", err.message || String(err));
+      toast("接取并领取任务失败", err.message || String(err));
     } finally {
       if (btn) busy(btn, false);
     }
@@ -4369,10 +4579,10 @@ document.getElementById("growthNightBtn").addEventListener("click", async (e) =>
   if (log) log.textContent = "任务已触发，后台执行中...";
   try {
     await postManagementJSON("/v0/management/plugins/workbuddy/growth/tasks/run", { auth_index: a.id, async: true });
-    toast("夜猫子任务已触发", "后台执行中，完成后自动刷新");
+    toast("接取并领取任务已触发", "后台执行中，完成后自动刷新");
     pollGrowthRunStatus(a.id);
   } catch (err) {
-    toast("夜猫子任务失败", err.message || String(err));
+    toast("接取并领取任务失败", err.message || String(err));
   } finally {
     if (btn) busy(btn, false);
   }
@@ -5021,6 +5231,10 @@ function mapAccountItem(item, prev) {
       used: Number(credits.used) || 0,
       size: Number(credits.size) || 0,
       percent: Number(credits.remain_percent) || 0,
+      // Official client draws the bar from round(used/size*100), NOT the
+      // "剩余N%" label value. Without this the bar filled with "remaining",
+      // so a nearly-empty account looked nearly-full.
+      usedPercent: Number(credits.usedPercent) || 0,
       // updated_at may be a float unix-seconds value (e.g. 1794018999.29) OR an
       // ISO string; normalize both to HH:mm:ss. Never string-slice a number.
       updated: credits.updated_at ? normalizeTimeShort(credits.updated_at) : "—",
@@ -5032,7 +5246,29 @@ function mapAccountItem(item, prev) {
       streak: Number(checkin.streak_days) || 0,
       daily: Number(checkin.daily_credit) || 0,
       today: Number(checkin.today_credit) || 0,
-      recent: checkin.recent_days || []
+      recent: checkin.recent_days || [],
+      // Activity presentation straight from checkin-activity-status. Empty
+      // strings (not hardcoded copy) when the server has not sent them, so the
+      // renderer can fall back to a generic label instead of inventing a name.
+      themeName: checkin.theme_name || "",
+      season: Number(checkin.season) || 0,
+      activityName: checkin.activity_name || "",
+      claimButtonText: checkin.claim_button_text || "",
+      startTime: checkin.start_time || "",
+      endTime: checkin.end_time || "",
+      isStreakDay: !!checkin.is_streak_day,
+      nextStreakDay: Number(checkin.next_streak_day) || 0,
+      streakBonusDays: Number(checkin.streak_bonus_days) || 0,
+      streakBonusCredit: Number(checkin.streak_bonus_credit) || 0,
+      // action_button is an OBJECT upstream: {show, text, action}. The official
+      // client renders it as the secondary CTA next to the check-in button
+      // (e.g. "体验Buddy应用" -> workbuddy://home?openBuddySwitcher=true).
+      actionButton: (checkin.action_button && checkin.action_button.show !== false)
+        ? {
+            text: String(checkin.action_button.text || ""),
+            action: String(checkin.action_button.action || "")
+          }
+        : null
     },
     daily: daily ? {
       supported: true,
@@ -5387,7 +5623,22 @@ async function syncAccountCredits() {
           streak: Number(item.checkin.streak_days) || 0,
           daily: Number(item.checkin.daily_credit) || 0,
           today: Number(item.checkin.today_credit) || 0,
-          recent: Array.isArray(item.checkin.recent_days) ? item.checkin.recent_days.map(Boolean) : account.checkin.recent
+          recent: Array.isArray(item.checkin.recent_days) ? item.checkin.recent_days.map(Boolean) : account.checkin.recent,
+          // Presentation fields: keep the previous value when this poll omits
+          // them (older backend / partial payload) rather than blanking the UI.
+          themeName: item.checkin.theme_name || account.checkin.themeName || "",
+          season: Number(item.checkin.season) || account.checkin.season || 0,
+          activityName: item.checkin.activity_name || account.checkin.activityName || "",
+          claimButtonText: item.checkin.claim_button_text || account.checkin.claimButtonText || "",
+          startTime: item.checkin.start_time || account.checkin.startTime || "",
+          endTime: item.checkin.end_time || account.checkin.endTime || "",
+          isStreakDay: !!item.checkin.is_streak_day,
+          nextStreakDay: Number(item.checkin.next_streak_day) || 0,
+          streakBonusDays: Number(item.checkin.streak_bonus_days) || 0,
+          streakBonusCredit: Number(item.checkin.streak_bonus_credit) || 0,
+          actionButton: (item.checkin.action_button && item.checkin.action_button.show !== false)
+            ? { text: String(item.checkin.action_button.text || ""), action: String(item.checkin.action_button.action || "") }
+            : (account.checkin.actionButton || null)
         };
         if (JSON.stringify(nextCheckin) !== JSON.stringify(account.checkin)) {
           account.checkin = nextCheckin;
@@ -5515,14 +5766,45 @@ async function hydrateGrowthFor(authIndex) {
       makeupCards: Number(summary.makeup_cards) || 0,
       lotteryChances: Number(summary.lottery_chances) || 0,
       energy: Number(summary.energy) || 0,
-      buddyQuota: { affordable: Number(quota.affordable) || 0, maxOpen: Number(quota.max_open_count) || 1 },
+      buddyQuota: {
+        affordable: Number(quota.affordable) || 0,
+        maxOpen: Number(quota.max_open_count) || 1,
+        cost: Number(quota.cost_per_open) || 0
+      },
+      // Server-computed task availability, drives the button row (§ syncGrowthBatchButtons).
+      taskAvail: {
+        total: Number((summary.task_avail || {}).total) || 0,
+        accept: Number((summary.task_avail || {}).accept) || 0,
+        claim: Number((summary.task_avail || {}).claim) || 0,
+        claimed: Number((summary.task_avail || {}).claimed) || 0,
+        actionable: Number((summary.task_avail || {}).actionable) || 0
+      },
       totalGranted: Number(summary.total_granted) || 0,
       travel: {
         state: summary.travel ? summary.travel.state : "unknown",
         dailyLimit: !!(summary.travel && summary.travel.daily_limit_reached),
-        reward: summary.travel ? Number(summary.travel.reward_credit) || 0 : 0
+        reward: summary.travel ? Number(summary.travel.reward_credit) || 0 : 0,
+        // Countdown is computed server-side (arrive_at - server_now) so a skewed
+        // local clock cannot shift it. The panel only decrements `remaining`
+        // once per second; it never re-derives the deadline itself.
+        locationName: (summary.travel && summary.travel.location_name) || "",
+        remaining: summary.travel ? Number(summary.travel.remaining_seconds) || 0 : 0,
+        readyAt: (summary.travel && summary.travel.ready_at) || "",
+        canDepart: !!(summary.travel && summary.travel.can_depart),
+        canClaim: !!(summary.travel && summary.travel.can_claim),
+        // Postcard prose from travel/status. Upstream sends full text with
+        // newlines and a destination sign-off; kept verbatim.
+        letter: (summary.travel && summary.travel.letter) || null,
+        // Anchor for the local tick: epoch ms when `remaining` was received.
+        syncedAt: Date.now()
       },
-      tiers: Array.isArray(summary.tiers) ? summary.tiers.map((tier) => ({ name: tier.tier, status: tier.status })) : [],
+      tiers: Array.isArray(summary.tiers) ? summary.tiers.map((tier) => ({
+        name: tier.tier,
+        status: tier.status,
+        credit: Number(tier.credit) || 0,
+        energy: Number(tier.energy) || 0,
+        days: Number(tier.days) || 0
+      })) : [],
       tasks: (data.tasks || []).map((task) => ({
         code: task.task_code,
         name: task.name || task.task_code,
@@ -5590,6 +5872,30 @@ upgradeNativeSelects();
 setInterval(() => { syncAccountStatuses(); }, 2500);
 setInterval(() => { syncTokenQuota(); }, 2500);
 setInterval(() => { syncAccountCredits(); }, 2500);
+// 1s tick for the 猫猫旅行 countdown. PURE DISPLAY: the backend ticker
+// (feature/activity/autoclaim.go, 15s) owns the real state and keeps it warm
+// whether or not a browser is open, so this only walks the remaining seconds
+// down between panel polls. It writes ONLY the sub-line text node — re-running
+// renderGrowth() here would rebuild the whole task table every second.
+//
+// When the local count hits 0 we re-hydrate once to pick up the authoritative
+// traveling→arrived transition (30s throttle, in case the backend ticker is
+// mid-flight). `state !== "traveling"` drops out on the next tick.
+let travelExpiryReload = 0;
+setInterval(() => {
+  const el = document.getElementById("growthTravelSub");
+  if (!el) return;
+  const a = currentGrowthAccount();
+  if (!a || !a.growth || !a.growth.travel || a.growth.travel.state !== "traveling") return;
+  const t = a.growth.travel;
+  if (travelRemainingSeconds(t) <= 0 && Date.now() - travelExpiryReload > 30000) {
+    travelExpiryReload = Date.now();
+    hydrateGrowthFor(a.id).catch(() => {});
+    return;
+  }
+  const next = travelSubText(t);
+  if (el.textContent !== next) el.textContent = next;
+}, 1000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) {
     syncAccountStatuses();

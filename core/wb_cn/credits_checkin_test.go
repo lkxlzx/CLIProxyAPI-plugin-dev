@@ -209,7 +209,7 @@ func TestCheckinStatusParsesFullFieldSet(t *testing.T) {
 		"streak_bonus_days":7,"streak_bonus_credit":50,
 		"checkin_dates":["2026-12-03","2026-12-04","2026-12-05","2026-12-06","2026-12-07"],
 		"total_credits":120,"start_time":"2026-11-01","end_time":"2026-12-31",
-		"theme_name":"winter","season":"S3","activity_name":"冬日签到",
+		"theme_name":"winter","season":3,"activity_name":"冬日签到",
 		"claim_button_text":"签到领取","action_button":{"show":true,"text":"领取","action":"claim"}}}`
 	st, err := ParseCheckinEnvelope([]byte(raw))
 	if err != nil {
@@ -218,7 +218,7 @@ func TestCheckinStatusParsesFullFieldSet(t *testing.T) {
 	if st.NextStreakDay != 7 || st.StreakBonusDays != 7 || st.StreakBonusCredit != 50 {
 		t.Errorf("streak fields not parsed: %+v", st)
 	}
-	if st.Season != "S3" || st.ThemeName != "winter" || st.ActivityName != "冬日签到" {
+	if st.Season != 3 || st.ThemeName != "winter" || st.ActivityName != "冬日签到" {
 		t.Errorf("activity fields not parsed: %+v", st)
 	}
 	if st.ClaimButtonText != "签到领取" {
@@ -230,6 +230,44 @@ func TestCheckinStatusParsesFullFieldSet(t *testing.T) {
 	}
 	if len(st.CheckinDates) != 5 {
 		t.Errorf("checkin_dates = %d, want 5", len(st.CheckinDates))
+	}
+}
+
+// TestCheckinStatusLivePayload pins the exact wire shape captured 2026-12-08.
+// Regression guard: `season` is an INT upstream. When it was typed as string
+// the entire unmarshal failed, CheckinView returned nil, and every account
+// silently rendered as "not checked in".
+func TestCheckinStatusLivePayload(t *testing.T) {
+	const live = `{"code":0,"msg":"OK","data":{"active":true,"today_checked_in":true,
+		"streak_days":0,"daily_credit":100,"today_credit":100,"is_streak_day":false,
+		"next_streak_day":0,"streak_bonus_days":0,"streak_bonus_credit":0,
+		"checkin_dates":null,"week_checkin_days":0,
+		"week_progress":[false,false,false,false,false,false,false],"total_credits":0,
+		"start_time":"2026-09-30 00:00:00","end_time":"2026-12-31 23:59:59",
+		"theme_name":"Buddy加油站","season":10,"activity_name":"Buddy应用",
+		"claim_button_text":"立即领取","action_button":{"show":true,
+		"text":"体验Buddy应用","action":"workbuddy://home?openBuddySwitcher=true"}}}`
+	st, err := ParseCheckinEnvelope([]byte(live))
+	if err != nil {
+		t.Fatalf("live payload failed to parse: %v", err)
+	}
+	if !st.TodayCheckedIn {
+		t.Error("today_checked_in must be true")
+	}
+	if st.DailyCredit != 100 || st.TodayCredit != 100 {
+		t.Errorf("credits = daily %d today %d, want 100/100", st.DailyCredit, st.TodayCredit)
+	}
+	if st.Season != 10 {
+		t.Errorf("season = %d, want 10", st.Season)
+	}
+	if st.ThemeName != "Buddy加油站" || st.ActivityName != "Buddy应用" {
+		t.Errorf("theme = %q activity = %q", st.ThemeName, st.ActivityName)
+	}
+	if len(st.WeekProgress) != 7 {
+		t.Errorf("week_progress len = %d, want 7", len(st.WeekProgress))
+	}
+	if st.ActionButton == nil || st.ActionButton["action"] != "workbuddy://home?openBuddySwitcher=true" {
+		t.Errorf("action_button = %+v", st.ActionButton)
 	}
 }
 

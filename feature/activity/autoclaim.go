@@ -678,12 +678,15 @@ func runAutoClaimTick(now time.Time) {
 	}
 }
 
-// runTravelAutoTick: act on cached travel states when auto-travel enabled.
+// runTravelAutoTick refreshes every enabled WB-CN account's cat-travel state
+// and, when auto-travel is on, acts on it (idle→depart / arrived→claim).
+//
+// The STATE REFRESH is unconditional: the panel's countdown reads from
+// travelStateCache, so it must stay warm even when auto-travel is off and even
+// when no browser is open. Only the ACTIONS are gated by the config.
 func runTravelAutoTick(now time.Time) {
 	st := loadPluginState()
-	if st.AutoTravel == nil || !st.AutoTravel.Enabled {
-		return
-	}
+	actOnIt := st.AutoTravel != nil && st.AutoTravel.Enabled
 	// Poll every enabled WB-CN account's live travel status directly — do NOT
 	// rely on travelCache, which is only populated when the growth panel happens
 	// to be open. Otherwise an "arrived → reward waiting" cat would never be
@@ -692,22 +695,26 @@ func runTravelAutoTick(now time.Time) {
 	if err != nil {
 		return
 	}
-	// Front-end hand-off: if the operator is on the "All" view (manual batch),
-	// pause the WHOLE ticker; if a specific account is focused, skip only that
-	// one (front end drives it); otherwise poll everyone.
+	// Front-end hand-off applies to ACTIONS only. If the operator is on the
+	// "All" view (manual batch), don't act; if a specific account is focused,
+	// skip acting on that one (the front end drives it). State refresh still
+	// runs for everyone so the countdown never goes stale.
 	focus := internal.UIFocusAccount()
-	if focus == internal.UIFocusAll {
-		return
-	}
+	skipActions := focus == internal.UIFocusAll
 	for _, e := range files {
 		if e.Disabled {
 			continue
 		}
-		if focus != "" && focus != internal.UIFocusAll && e.AuthIndex == focus {
-			continue
-		}
 		acc, aerr := internal.AccountFromEntry(e)
 		if aerr != nil || acc == nil || acc.Provider != core.ProviderWBCN {
+			continue
+		}
+		focused := focus != "" && focus != internal.UIFocusAll && e.AuthIndex == focus
+
+		if !actOnIt || skipActions || focused {
+			// State-only refresh: keeps the cached countdown authoritative
+			// without touching the cat.
+			refreshTravelState(acc, e.AuthIndex)
 			continue
 		}
 		// Runs idle→depart / arrived→claim for this account and updates the cache.

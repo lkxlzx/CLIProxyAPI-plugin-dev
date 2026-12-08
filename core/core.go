@@ -7,6 +7,7 @@
 package core
 
 import (
+	"math"
 	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
@@ -77,14 +78,18 @@ type Identity struct {
 // struct directly, so missing tags would emit "Remain"/"Updated" and the detail
 // modal (which reads lowercase) would show blanks.
 type CreditSnapshot struct {
-	Remain   float64         `json:"remain"`
-	Used     float64         `json:"used"`
-	Size     float64         `json:"size"`
-	Percent  float64         `json:"percent"`
-	Expiring float64         `json:"expiring"`
-	Unit     string          `json:"unit"`
-	Packages []CreditPackage `json:"packages"`
-	Updated  string          `json:"updated"`
+	Remain   float64 `json:"remain"`
+	Used     float64 `json:"used"`
+	Size     float64 `json:"size"`
+	// Percent is the REMAIN percentage, floor(remain/size*100) — the number the
+	// official client prints as "剩余{percent}%".
+	Percent float64 `json:"percent"`
+	// UsedPercent is round(used/size*100) — what the official progress bar fills.
+	UsedPercent float64         `json:"usedPercent"`
+	Expiring    float64         `json:"expiring"`
+	Unit        string          `json:"unit"`
+	Packages    []CreditPackage `json:"packages"`
+	Updated     string          `json:"updated"`
 
 	// Grouped breakdown as the official panel renders it (WorkBuddy CN
 	// get-user-resource-summary -> CreditGroups). Optional: cores without a
@@ -121,6 +126,18 @@ type CreditPackage struct {
 	Days     int     `json:"days"`
 	CycleEnd string  `json:"cycleEnd"`
 	Expired  bool    `json:"expired"`
+	// CycleStart is the package's own period start ("2026-12-02 14:41:38").
+	// Upstream sends CycleStartTime alongside CycleEndTime; carrying it lets the
+	// panel show "3 / 7 天" instead of only "4 天后到期".
+	CycleStart string `json:"cycleStart,omitempty"`
+	// TotalDays is the full period length in days (start→end). 0 when the
+	// upstream did not send a start time.
+	TotalDays int `json:"totalDays,omitempty"`
+	// GrantSource is the structured origin enum from AccountAttributes
+	// (grantSource): daily_checkin / growth_travel / growth_task_* /
+	// lottery_draw / ... This is the reliable way to tell welfare grants from
+	// paid packages — matching on the Chinese display name is not.
+	GrantSource string `json:"grantSource,omitempty"`
 }
 
 // AccountInfo is the account-detail snapshot.
@@ -238,14 +255,38 @@ func Register(p Provider, c Core) {
 	}
 }
 
-// Finalize computes Size/Percent from Remain/Used if not set.
+// Finalize computes Size/UsedPercent from Remain/Used if not set.
+//
+// Percent mirrors the official client exactly (renderer/assets/
+// SubscriptionUsagePanel-*.js):
+//
+//	calcRemainPercent(total, left) = Math.floor(left / total * 100)  // clamped 0..100
+//	calcUsedPercent(total, used)   = Math.round(used / total * 100)  // clamped 0..100
+//
+// The desktop client shows "剩余{floor}%" as text and draws the progress bar
+// with round(used). We expose both so the panel cannot drift from it: Percent
+// is the REMAIN percentage (what the label says), UsedPercent drives the bar.
 func (c *CreditSnapshot) Finalize() {
 	if c.Size == 0 {
 		c.Size = c.Remain + c.Used
 	}
 	if c.Size > 0 {
-		c.Percent = float64(int64(c.Remain/c.Size*10000+0.5)) / 100
+		remainPct := math.Floor(c.Remain / c.Size * 100)
+		usedPct := math.Round(c.Used / c.Size * 100)
+		c.Percent = clampPct(remainPct)
+		c.UsedPercent = clampPct(usedPct)
 	}
+}
+
+// clampPct keeps a percentage inside 0..100 — official calc*Percent both clamp.
+func clampPct(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
 }
 
 // OAuthStart describes a login start result.

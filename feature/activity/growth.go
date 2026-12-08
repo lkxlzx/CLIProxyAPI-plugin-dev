@@ -125,29 +125,47 @@ func buildGrowthResponse(authIndex string) internal.ManagementResponse {
 
 	summary := map[string]any{}
 	if spec, e1 := c.GrowthStreakSpec(acc); e1 == nil {
-		if data, e2 := internal.GrowthDo(spec); e2 == nil {
-			var s wb_cn.GrowthStreakFull
-			if json.Unmarshal(data, &s) == nil {
-				summary["streak_days"] = s.Streak.Days
-				summary["makeup_cards"] = s.MakeupCards.Balance
-				summary["tiers"] = []map[string]any{
-					{"tier": "7d", "status": internal.FirstNonEmptyLocal(s.RedemptionStatus.Tier7dStatus, "locked")},
-					{"tier": "14d", "status": internal.FirstNonEmptyLocal(s.RedemptionStatus.Tier14dStatus, "locked")},
-					{"tier": "28d", "status": internal.FirstNonEmptyLocal(s.RedemptionStatus.Tier28dStatus, "locked")},
+			if data, e2 := internal.GrowthDo(spec); e2 == nil {
+				var s wb_cn.GrowthStreakFull
+				if json.Unmarshal(data, &s) == nil {
+					summary["streak_days"] = s.Streak.Days
+					summary["makeup_cards"] = s.MakeupCards.Balance
+					// Reward detail per tier, keyed by tier name so the panel can
+					// show "28d: 150 积分" without a second request.
+					rewards := map[string]wb_cn.GrowthTier{}
+					for _, t := range s.RedemptionStatus.Tiers {
+						if t.Tier != "" {
+							rewards[t.Tier] = t
+						}
+					}
+					tierRow := func(name, status string) map[string]any {
+						row := map[string]any{"tier": name, "status": internal.FirstNonEmptyLocal(status, "locked")}
+						if r, ok := rewards[name]; ok {
+							row["days"] = r.Days
+							row["credit"] = r.Credit
+							row["energy"] = r.Energy
+							row["cards"] = r.Cards
+							row["chances"] = r.Chances
+						}
+						return row
+					}
+					summary["tiers"] = []map[string]any{
+						tierRow("7d", s.RedemptionStatus.Tier7dStatus),
+						tierRow("14d", s.RedemptionStatus.Tier14dStatus),
+						tierRow("28d", s.RedemptionStatus.Tier28dStatus),
+					}
 				}
 			}
-		}
 	}
 	if ch, ok := fetchLotteryChances(acc); ok {
 		summary["lottery_chances"] = ch
 	}
-	if spec, e1 := c.GrowthTravelStatusSpec(acc); e1 == nil {
-		if data, e2 := internal.GrowthDo(spec); e2 == nil {
-			var tv wb_cn.GrowthTravel
-			if json.Unmarshal(data, &tv) == nil {
-				summary["travel"] = map[string]any{"state": tv.State, "daily_limit_reached": tv.DailyLimitReached, "reward_credit": tv.RewardCredit, "record_id": tv.RecordID}
-			}
-		}
+	// Travel state: read the backend cache first (kept warm by the 15s ticker,
+	// independent of auto-travel and of any open browser), falling back to a
+	// live fetch only when it is cold. record_id is not part of TravelView, so
+	// carry it on the cached summary too — the claim path needs it.
+	if tv, ok := travelSummaryFor(acc, authIndex); ok {
+		summary["travel"] = tv
 	}
 	if spec, e1 := c.GrowthEnergySpec(acc); e1 == nil {
 		if data, e2 := internal.GrowthDo(spec); e2 == nil {
@@ -160,11 +178,43 @@ func buildGrowthResponse(authIndex string) internal.ManagementResponse {
 	if affordable, cost, maxOpen, qerr := fetchBuddyQuota(acc); qerr == nil {
 		summary["buddy_quota"] = map[string]any{"affordable": affordable, "cost_per_open": cost, "max_open_count": maxOpen}
 	}
-	summary["total_granted"] = int64(internal.RoundCredit(internal.WelfareGrantedFor(acc)) + 0.5)
+	// 已获取福利积分: sum the package list by grantSource — the server's own
+	// breakdown. The local WelfareGranted accumulator resets on a new machine
+	// and misses anything granted by another client, so it is only a fallback
+	// for accounts whose packages failed to load.
+	if granted, ok := welfareGrantedFromPackages(acc); ok {
+		summary["total_granted"] = int64(granted + 0.5)
+	} else {
+		summary["total_granted"] = int64(internal.RoundCredit(internal.WelfareGrantedFor(acc)) + 0.5)
+	}
 
 	views := make([]map[string]any, 0, len(tasks))
 	for _, t := range tasks {
 		views = append(views, growthTaskView(t))
+	}
+	// Task availability, so the panel can disable the "run all tasks" button
+	// instead of firing a no-op that reports success. A mature account has every
+	// task claimed and nothing to accept — clicking used to return
+	// "完成 +0 积分", which looked like the run happened.
+	acceptN, claimN, doneN := 0, 0, 0
+	for _, t := range tasks {
+		if t.Claimed {
+			doneN++
+			continue
+		}
+		if t.Claimable {
+			claimN++
+		}
+		if s := strings.TrimSpace(t.AcceptStatus); !t.Locked && (s == "" || s == "not_accepted") {
+			acceptN++
+		}
+	}
+	summary["task_avail"] = map[string]any{
+		"total":     len(tasks),
+		"accept":    acceptN,
+		"claim":     claimN,
+		"claimed":   doneN,
+		"actionable": acceptN + claimN,
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{
 		"account": map[string]any{
@@ -173,6 +223,26 @@ func buildGrowthResponse(authIndex string) internal.ManagementResponse {
 		},
 		"summary": summary, "tasks": views, "fetched_at": time.Now().Format(time.RFC3339),
 	})
+}
+
+// welfareGrantedFromPackages totals every package whose grantSource is a
+// welfare origin (check-in / growth task / travel / lottery), using the
+// package's full Size (granted amount, not what is left).
+//
+// Returns ok=false when the package list is empty — then the caller falls back
+// to the local accumulator rather than reporting 0.
+func welfareGrantedFromPackages(acc *core.Account) (float64, bool) {
+	cr, err := internal.Info.GetCachedCredits(acc)
+	if err != nil || cr == nil || len(cr.Packages) == 0 {
+		return 0, false
+	}
+	total := 0.0
+	for _, p := range cr.Packages {
+		if wb_cn.IsWelfareGrantSource(p.GrantSource) {
+			total += p.Size
+		}
+	}
+	return internal.RoundCredit(total), true
 }
 
 func fetchLotteryChances(acc *core.Account) (int, bool) {
@@ -275,6 +345,22 @@ func runGrowthTaskAutomation(acc *core.Account, claim bool) (int64, []string, er
 		}
 		if reData, rerr := internal.GrowthDo(listSpec); rerr == nil {
 			tasks = wb_cn.ParseGrowthTasks(reData)
+		}
+	}
+
+	// Report an empty run honestly. On a mature account every task is already
+	// claimed, so there is nothing to accept or claim; returning a bare nil made
+	// the panel print "完成 +0 积分" as if work had been done.
+	if len(codes) == 0 {
+		claimable := 0
+		for _, t := range tasks {
+			if t.Claimable && !t.Claimed {
+				claimable++
+			}
+		}
+		if claimable == 0 {
+			logs = append(logs, "当前账号没有可接取或可领取的任务（成长任务已全部完成或未下发）")
+			return 0, logs, nil
 		}
 	}
 
@@ -507,6 +593,13 @@ func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
 	if err := json.Unmarshal(data, &st); err != nil {
 		return "", err
 	}
+	// Feed the same payload to the state cache so the panel's countdown reflects
+	// this poll without a second request. Derive from the FULL type, not the
+	// 4-field GrowthTravel above (which cannot see arrive_at). Parse errors are
+	// tolerated: the action path below still works off the subset.
+	if full, perr := wb_cn.ParseTravelStatus(data); perr == nil {
+		storeTravelState(authIndex, wb_cn.DeriveTravelView(full, shared.NowCST().Unix()), full.RecordID)
+	}
 	switch {
 	case st.State == "idle" && !st.DailyLimitReached:
 		dspec, _ := c.GrowthTravelDepartSpec(acc, 4)
@@ -538,8 +631,124 @@ func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
 	}
 }
 
-// (travelCache removed: it was write-only — the auto loop polls live travel
-// status directly and never read it, so it was both dead and an unbounded map.)
+// --- travel state cache (backend-owned) -----------------------------------
+
+// travelStateCache holds the last known TravelView per auth_index, refreshed by
+// the 15s background tick INDEPENDENTLY of auto-travel and of any open browser.
+//
+// Why a cache instead of fetching inside buildGrowthResponse: the panel needs an
+// authoritative countdown even when nobody is looking, and the countdown must
+// keep advancing between (possibly slow) panel polls. The ticker is the sole
+// writer; the summary reads it and only falls back to a live fetch when the
+// entry is missing or older than travelCacheStaleAfter (e.g. freshly added
+// account, or the ticker has not run its first pass yet).
+const travelCacheStaleAfter = 45 * time.Second
+
+type travelCacheEntry struct {
+	view     wb_cn.TravelView
+	recordID int64
+	at       time.Time
+}
+
+var (
+	travelStateMu    sync.RWMutex
+	travelStateCache = map[string]travelCacheEntry{}
+)
+
+// storeTravelState records a freshly observed state and prunes dead entries.
+func storeTravelState(authIndex string, v wb_cn.TravelView, recordID int64) {
+	if authIndex == "" {
+		return
+	}
+	travelStateMu.Lock()
+	travelStateCache[authIndex] = travelCacheEntry{view: v, recordID: recordID, at: time.Now()}
+	// Bound the map: drop entries nobody has refreshed in an hour (removed
+	// accounts, rotated auth_index). Cheap; runs on every tick.
+	if len(travelStateCache) > 64 {
+		for k, e := range travelStateCache {
+			if time.Since(e.at) > time.Hour {
+				delete(travelStateCache, k)
+			}
+		}
+	}
+	travelStateMu.Unlock()
+}
+
+// loadTravelState returns the cached view when it is still fresh.
+func loadTravelState(authIndex string) (wb_cn.TravelView, int64, bool) {
+	travelStateMu.RLock()
+	defer travelStateMu.RUnlock()
+	e, ok := travelStateCache[authIndex]
+	if !ok || time.Since(e.at) > travelCacheStaleAfter {
+		return wb_cn.TravelView{}, 0, false
+	}
+	return e.view, e.recordID, true
+}
+
+// refreshTravelState fetches travel/status for one account and caches the view.
+// Called by the background ticker on the state-only path (auto-travel off,
+// "All" view, or a focused account).
+//
+// The clock offset is measured HERE, at response time, and banked into the
+// cached view. Consumers therefore never re-measure it: local_now - server_now
+// stays pinned to the moment the payload arrived.
+func refreshTravelState(acc *core.Account, authIndex string) {
+	c := wb_cn.Core{}
+	spec, err := c.GrowthTravelStatusSpec(acc)
+	if err != nil {
+		return
+	}
+	data, err := internal.GrowthDo(spec)
+	if err != nil {
+		return
+	}
+	st, err := wb_cn.ParseTravelStatus(data)
+	if err != nil {
+		return
+	}
+	storeTravelState(authIndex, wb_cn.DeriveTravelView(st, shared.NowCST().Unix()), st.RecordID)
+}
+
+// travelSummaryFor builds the panel's travel block from the cache, falling back
+// to a live fetch when the cache is cold.
+func travelSummaryFor(acc *core.Account, authIndex string) (map[string]any, bool) {
+	v, recordID, ok := loadTravelState(authIndex)
+	if !ok {
+		refreshTravelState(acc, authIndex)
+		v, recordID, ok = loadTravelState(authIndex)
+		if !ok {
+			return nil, false
+		}
+	}
+	out := travelViewToSummary(v)
+	out["record_id"] = recordID
+	return out, true
+}
+
+// travelViewToSummary flattens the view into the JSON the panel consumes.
+func travelViewToSummary(v wb_cn.TravelView) map[string]any {
+	out := map[string]any{
+		"state":                 v.State,
+		"daily_limit_reached":   v.DailyLimitReached,
+		"reward_credit":         v.RewardCredit,
+		"location_name":         v.LocationName,
+		"remaining_seconds":     v.RemainingSeconds,
+		"ready_at":              v.ReadyAt,
+		"arrive_at_local":       v.ArriveAtLocal,
+		"server_offset_seconds": v.ServerOffsetSeconds,
+		"can_depart":            v.CanDepart,
+		"can_claim":             v.CanClaim,
+	}
+	// Postcard prose, verbatim (it contains newlines and a sign-off).
+	if v.Letter != nil {
+		out["letter"] = map[string]any{
+			"id":         v.Letter.ID,
+			"text":       v.Letter.Text,
+			"guide_text": v.Letter.GuideText,
+		}
+	}
+	return out
+}
 
 // --- streak + lottery ------------------------------------------------------
 

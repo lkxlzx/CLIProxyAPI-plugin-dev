@@ -97,13 +97,38 @@ type TravelView struct {
 	// ReadyAt is the local time the claim becomes available (== ArriveAtLocal
 	// while traveling; empty otherwise).
 	ReadyAt string `json:"readyAt,omitempty"`
+	// Letter is the postcard the buddy writes on arrival. Upstream sends the
+	// full prose (with line breaks and a sign-off naming the destination), so
+	// it is carried verbatim; nil while traveling/idle.
+	Letter *TravelLetter `json:"letter,omitempty"`
 }
 
-// ParseTravelStatus decodes {code,msg,data} into TravelStatus.
+// ParseTravelStatus decodes a travel/status body into TravelStatus.
+//
+// Accepts BOTH shapes, because callers reach it through different paths:
+//   - the full {code,msg,data} envelope (direct HTTP response), and
+//   - the already-unwrapped data object (internal.GrowthDo runs UnwrapGrowthData
+//     first, so feature/activity passes the bare payload).
+//
+// Detecting on the presence of "state" is unambiguous: the envelope has no
+// top-level "state", and the data object always does.
 func ParseTravelStatus(raw []byte) (*TravelStatus, error) {
 	out := &TravelStatus{}
-	if err := growthData(raw, out, "travel status"); err != nil {
-		return nil, err
+	var probe struct {
+		State json.RawMessage `json:"state"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return nil, fmt.Errorf("travel status not JSON: %w", err)
+	}
+	if len(probe.State) == 0 {
+		// Envelope form — unwrap first.
+		if err := growthData(raw, out, "travel status"); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return nil, fmt.Errorf("travel status not JSON: %w", err)
 	}
 	return out, nil
 }
@@ -147,6 +172,10 @@ func DeriveTravelViewWithOffset(st *TravelStatus, nowLocal, offset int64) Travel
 	}
 	if st.Location != nil {
 		v.LocationName = st.Location.Name
+	}
+	// The postcard is only meaningful once the buddy is back.
+	if st.Letter != nil && st.State == TravelStateArrived {
+		v.Letter = st.Letter
 	}
 	if nowLocal <= 0 {
 		nowLocal = st.ServerNow + offset

@@ -172,13 +172,28 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 			}
 		}
 	}
-	switch {
-	case len(histSet) >= 2:
-		// Authoritative: enough recorded days to trust over a streak guess.
-		recent = checkinRecent(histSet, today, 7)
+	// Streak: the SERVER is authoritative when it reports a positive value.
+	// Local reconstruction drifts on makeup cards, broken streaks and the
+	// server's own streak semantics (it can also lag a check-in done elsewhere).
+	// We only fall back to the local history when the server gives us nothing —
+	// streak_days==0 while today IS checked in is self-contradictory, so treat
+	// that one case as "server did not compute it".
+	streakOut = st.StreakDays
+	if streakOut <= 0 && st.TodayCheckedIn && len(histSet) > 0 {
 		streakOut = checkinStreak(histSet, today)
+	}
+	switch {
+	case len(histSet) >= 1:
+		// Weekly dots come from the union of local history and whatever the
+		// server sent (checkin_dates merged into histSet above). week_progress
+		// is all-false on this server even after a successful check-in — it
+		// never backfills — so it cannot be the sole source. Taking the UNION
+		// means a fresh install (empty local history) still renders the days the
+		// server knows about instead of an empty row.
+		recent = checkinRecent(histSet, today, 7)
 	case serverWeek != nil:
-		// Server sent its own week map — render it verbatim.
+		// No dated history at all, but the server sent its own week map —
+		// render it verbatim.
 		recent = make([]any, 0, len(serverWeek))
 		for _, ok := range serverWeek {
 			recent = append(recent, ok)
@@ -190,8 +205,7 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 		// Bootstrap (no recorded history yet): derive from the daily-checkin
 		// streak_days, matching hub/V2 (checkin streak_days is the check-in
 		// streak; growth-center streak.days is a separate "consecutive login"
-		// metric shown elsewhere). Once >=2 real days are recorded, the
-		// persisted checkin_history takes over.
+		// metric shown elsewhere).
 		recent = weekFromStreak(st.StreakDays, st.TodayCheckedIn, 7)
 	}
 	res := map[string]any{
@@ -201,6 +215,25 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 		"daily_credit":     st.DailyCredit,
 		"today_credit":     st.TodayCredit,
 		"recent_days":      recent,
+
+		// Activity presentation, passed through untouched. The official client
+		// renders these directly (Buddy 加油站 / 第 N 赛季 / 活动起止 / 按钮文案),
+		// so the panel can match it without a second request. Parsed by
+		// CheckinStatus since the payload was first captured.
+		"theme_name":          st.ThemeName,
+		"season":              st.Season,
+		"activity_name":       st.ActivityName,
+		"claim_button_text":   st.ClaimButtonText,
+		"start_time":          st.StartTime,
+		"end_time":            st.EndTime,
+		"active":              st.Active,
+		"week_checkin_days":   st.WeekCheckinDays,
+		"total_credits":       st.TotalCredits,
+		"is_streak_day":       st.IsStreakDay,
+		"next_streak_day":     st.NextStreakDay,
+		"streak_bonus_days":   st.StreakBonusDays,
+		"streak_bonus_credit": st.StreakBonusCredit,
+		"action_button":       st.ActionButton,
 	}
 	ckMu.Lock()
 	sweepCkCacheLocked(time.Now())

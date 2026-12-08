@@ -306,7 +306,21 @@ type GrowthStreakFull struct {
 		Tier7dStatus  string `json:"tier_7d_status"`
 		Tier14dStatus string `json:"tier_14d_status"`
 		Tier28dStatus string `json:"tier_28d_status"`
+		// Tiers carries the reward each tier pays out (verified live 2026-12-08):
+		// {"tier":"7d","days":7,"credit":0,"energy":2,"cards":1,"chances":1}.
+		// The panel shows these so a user knows what a 28-day run is worth.
+		Tiers []GrowthTier `json:"tiers"`
 	} `json:"redemption_status"`
+}
+
+// GrowthTier is one streak-redemption tier from /activity/growth/streak.
+type GrowthTier struct {
+	Tier    string `json:"tier"`
+	Days    int    `json:"days"`
+	Credit  int    `json:"credit"`
+	Energy  int    `json:"energy"`
+	Cards   int    `json:"cards"`
+	Chances int    `json:"chances"`
 }
 
 // GrowthLotteryChances holds both endpoint shapes (balance|chances).
@@ -316,6 +330,11 @@ type GrowthLotteryChances struct {
 }
 
 // GrowthTravel is the travel status payload.
+//
+// Deprecated: kept for the automation paths that only need the state flags.
+// It carries a strict SUBSET of travel/status, so anything time-related
+// (depart_at / arrive_at / server_now / location) is lost on unmarshal. Use
+// TravelStatus + DeriveTravelView for anything that renders a countdown.
 type GrowthTravel struct {
 	State             string `json:"state"`
 	DailyLimitReached bool   `json:"daily_limit_reached"`
