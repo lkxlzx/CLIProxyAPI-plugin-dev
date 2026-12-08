@@ -85,6 +85,24 @@ type CreditSnapshot struct {
 	Unit     string          `json:"unit"`
 	Packages []CreditPackage `json:"packages"`
 	Updated  string          `json:"updated"`
+
+	// Grouped breakdown as the official panel renders it (WorkBuddy CN
+	// get-user-resource-summary -> CreditGroups). Optional: cores without a
+	// grouping concept leave these empty.
+	Groups []CreditGroup `json:"groups,omitempty"`
+	// PlanName / PlanPaid mirror the subscription identity the summary returns
+	// (SubscriptionPackageName / IsPaidUser).
+	PlanName string `json:"planName,omitempty"`
+	PlanPaid bool   `json:"planPaid,omitempty"`
+}
+
+// CreditGroup is one bucket of credits ("套餐基础积分", "平台奖励积分", ...).
+type CreditGroup struct {
+	Kind   string  `json:"kind"`
+	Name   string  `json:"name"`
+	Remain float64 `json:"remain"`
+	Used   float64 `json:"used"`
+	Size   float64 `json:"size"`
 }
 
 type CreditPackage struct {

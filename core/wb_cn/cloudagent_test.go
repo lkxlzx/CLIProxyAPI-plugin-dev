@@ -230,3 +230,53 @@ func TestOnlyChatIsCompressed(t *testing.T) {
 		}
 	}
 }
+
+// TestParseResourceSummaryLiveCreditGroups covers the full live summary shape
+// captured 2026-12-08: CreditGroups buckets plus subscription identity.
+func TestParseResourceSummaryLiveCreditGroups(t *testing.T) {
+	raw := `{"code":0,"msg":"OK","data":{
+		"Packages":[
+			{"PackageCode":"TCACA_code_007_nzdH5h4Nl0","CycleTotalCapacity":"1783",
+			 "CycleRemainCapacity":"1778.79","CycleUsedCapacity":"4.21","CapacityUnit":"credits"},
+			{"PackageCode":"TCACA_code_008_cfWoLwvjU4","CycleTotalCapacity":"500",
+			 "CycleRemainCapacity":"500","CycleUsedCapacity":"0","CapacityUnit":"credits"}],
+		"TotalCredits":"2578.79",
+		"SubscriptionPackageCode":"",
+		"SubscriptionPackageName":"体验版",
+		"IsPaidUser":false,
+		"CreditGroups":[
+			{"Kind":"plan_base","Name":"套餐基础积分","CycleTotalCapacity":"500","CycleRemainCapacity":"500","CycleUsedCapacity":"0"},
+			{"Kind":"plan_bonus","Name":"套餐赠送积分","CycleTotalCapacity":"0","CycleRemainCapacity":"0","CycleUsedCapacity":"0"},
+			{"Kind":"addon","Name":"购买积分","CycleTotalCapacity":"0","CycleRemainCapacity":"0","CycleUsedCapacity":"0"},
+			{"Kind":"benefit","Name":"平台奖励积分","CycleTotalCapacity":"2083","CycleRemainCapacity":"2078.79","CycleUsedCapacity":"4.21"}]}}`
+	s, err := parseResourceSummary([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if s.PlanName != "体验版" {
+		t.Errorf("PlanName = %q, want 体验版", s.PlanName)
+	}
+	if s.PlanPaid {
+		t.Error("PlanPaid should be false")
+	}
+	if len(s.Groups) != 4 {
+		t.Fatalf("groups = %d, want 4", len(s.Groups))
+	}
+	if s.Groups[3].Kind != "benefit" || s.Groups[3].Name != "平台奖励积分" {
+		t.Errorf("group3 = %+v", s.Groups[3])
+	}
+	if s.Groups[3].Remain < 2078.7 || s.Groups[3].Remain > 2078.8 {
+		t.Errorf("group3 remain = %v", s.Groups[3].Remain)
+	}
+
+	// Folded snapshot must carry groups + plan through.
+	snap := &core.CreditSnapshot{Unit: "credit"}
+	applySummary(snap, s)
+	if len(snap.Groups) != 4 || snap.PlanName != "体验版" {
+		t.Errorf("snapshot = groups:%d plan:%q", len(snap.Groups), snap.PlanName)
+	}
+	// Totals still come from Packages, not Groups.
+	if snap.Size < 2282 || snap.Size > 2284 {
+		t.Errorf("size = %v, want ~2283 (1783+500)", snap.Size)
+	}
+}

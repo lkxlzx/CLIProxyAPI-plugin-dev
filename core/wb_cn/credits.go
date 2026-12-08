@@ -39,7 +39,7 @@ const (
 	creditsFreePath         = "/v2/billing/meter/get-user-resource-free-packages"
 	creditsEnterprisePath   = "/v2/billing/meter/get-enterprise-user-usage"
 	creditsLegacyPath       = "/v2/billing/meter/get-user-resource"
-	creditsPageSize         = 200 // official cap (account.js: Se = 200)
+	creditsPageSize         = 200     // official cap (account.js: Se = 200)
 	creditsResourceStatuses = "[0,3]" // valid + used-up
 )
 
@@ -80,9 +80,9 @@ func (Core) FetchCredits(acc *core.Account, do core.ModelDo) (*core.CreditSnapsh
 	}
 
 	for _, src := range []struct {
-		path    string
-		extra   map[string]any
-		okFlag  *bool
+		path   string
+		extra  map[string]any
+		okFlag *bool
 	}{
 		{creditsPaidPath, map[string]any{"NeedRenewInfo": true}, &paidOK},
 		{creditsFreePath, nil, &freeOK},
@@ -219,8 +219,25 @@ func fetchEnterpriseCredits(acc *core.Account, t credTokens, do core.ModelDo) *c
 }
 
 // resourceSummary is the normalized shape of get-user-resource-summary.
+// Live shape (2026-12-08):
+//
+//	{"Packages":[{...}], "CreditGroups":[{Kind,Name,CycleTotalCapacity,...}],
+//	 "TotalCredits":"2578.79...", "SubscriptionPackageName":"体验版",
+//	 "IsPaidUser":false, "SubscriptionPackageCode":""}
 type resourceSummary struct {
 	Packages []summaryPackage
+	Groups   []summaryGroup
+	PlanName string
+	PlanPaid bool
+}
+
+// summaryGroup is one CreditGroups bucket.
+type summaryGroup struct {
+	Kind   string
+	Name   string
+	Total  float64
+	Remain float64
+	Used   float64
 }
 
 type summaryPackage struct {
@@ -255,7 +272,27 @@ func parseResourceSummary(body []byte) (*resourceSummary, error) {
 	if len(list) == 0 {
 		list = asSlice(data["Resources"])
 	}
-	out := &resourceSummary{}
+	out := &resourceSummary{
+		PlanName: shared.Str(data["SubscriptionPackageName"]),
+		PlanPaid: toBoolLoose(data["IsPaidUser"]),
+	}
+	// CreditGroups: the official panel's grouped breakdown.
+	for _, it := range asSlice(data["CreditGroups"]) {
+		g := asMap(it)
+		if g == nil {
+			continue
+		}
+		total := firstFloat(g, "CycleTotalCapacity", "cycleTotalCapacity")
+		remain := firstFloat(g, "CycleRemainCapacity", "cycleRemainCapacity")
+		used := firstFloat(g, "CycleUsedCapacity", "cycleUsedCapacity")
+		out.Groups = append(out.Groups, summaryGroup{
+			Kind:   shared.Str(g["Kind"]),
+			Name:   shared.Str(g["Name"]),
+			Total:  total,
+			Remain: remain,
+			Used:   used,
+		})
+	}
 	for _, it := range list {
 		m := asMap(it)
 		if m == nil {
@@ -280,7 +317,9 @@ func parseResourceSummary(body []byte) (*resourceSummary, error) {
 	return out, nil
 }
 
-// applySummary folds summary totals into the snapshot.
+// applySummary folds summary totals into the snapshot. Totals come from the
+// Packages list (what the client sums via sumSummaryCapacity); Groups are then
+// carried through for display, not for arithmetic.
 func applySummary(snap *core.CreditSnapshot, s *resourceSummary) {
 	for _, p := range s.Packages {
 		snap.Size += p.CycleTotal
@@ -288,6 +327,18 @@ func applySummary(snap *core.CreditSnapshot, s *resourceSummary) {
 		if p.CycleTotal > p.CycleRemain {
 			snap.Used += p.CycleTotal - p.CycleRemain
 		}
+	}
+	for _, g := range s.Groups {
+		snap.Groups = append(snap.Groups, core.CreditGroup{
+			Kind: g.Kind, Name: g.Name,
+			Remain: g.Remain, Used: g.Used, Size: g.Total,
+		})
+	}
+	if s.PlanName != "" {
+		snap.PlanName = s.PlanName
+	}
+	if s.PlanPaid {
+		snap.PlanPaid = true
 	}
 }
 
@@ -348,3 +399,16 @@ func firstFloat(m map[string]any, keys ...string) float64 {
 // "no data" instead of crashing the info engine.
 func asMap(v any) map[string]any { m, _ := v.(map[string]any); return m }
 func asSlice(v any) []any        { s, _ := v.([]any); return s }
+
+// toBoolLoose reads a truthy JSON value (bool, "true", 1) leniently.
+func toBoolLoose(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		return strings.EqualFold(strings.TrimSpace(t), "true") || strings.TrimSpace(t) == "1"
+	case float64:
+		return t != 0
+	}
+	return false
+}

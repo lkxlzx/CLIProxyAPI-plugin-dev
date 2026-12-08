@@ -210,7 +210,7 @@ func TestCheckinStatusParsesFullFieldSet(t *testing.T) {
 		"checkin_dates":["2026-12-03","2026-12-04","2026-12-05","2026-12-06","2026-12-07"],
 		"total_credits":120,"start_time":"2026-11-01","end_time":"2026-12-31",
 		"theme_name":"winter","season":"S3","activity_name":"冬日签到",
-		"claim_button_text":"签到领取","action_button":"claim"}}`
+		"claim_button_text":"签到领取","action_button":{"show":true,"text":"领取","action":"claim"}}}`
 	st, err := ParseCheckinEnvelope([]byte(raw))
 	if err != nil {
 		t.Fatalf("ParseCheckinEnvelope: %v", err)
@@ -221,8 +221,12 @@ func TestCheckinStatusParsesFullFieldSet(t *testing.T) {
 	if st.Season != "S3" || st.ThemeName != "winter" || st.ActivityName != "冬日签到" {
 		t.Errorf("activity fields not parsed: %+v", st)
 	}
-	if st.ClaimButtonText != "签到领取" || st.ActionButton != "claim" {
-		t.Errorf("button fields not parsed: %+v", st)
+	if st.ClaimButtonText != "签到领取" {
+		t.Errorf("claim_button_text = %q", st.ClaimButtonText)
+	}
+	// action_button is an object upstream: {show,text,action}.
+	if st.ActionButton == nil || st.ActionButton["action"] != "claim" {
+		t.Errorf("action_button = %+v", st.ActionButton)
 	}
 	if len(st.CheckinDates) != 5 {
 		t.Errorf("checkin_dates = %d, want 5", len(st.CheckinDates))

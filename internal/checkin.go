@@ -125,8 +125,8 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 	if perr != nil {
 		return nil
 	}
-	// The WB server returns week_progress all-false and checkin_dates null (it
-	// does NOT send per-day history). Rather than rely on a streak-derived guess
+	// The server's week_progress is preferred when present (see below); otherwise
+	// fall back to persisted history. Rather than rely on a streak-derived guess
 	// (which drifts on makeup cards / broken streaks / server streak semantics),
 	// drive the weekly dots from the persisted checkin_history in the credential.
 	// Bootstrap: if no history has been recorded yet, fall back to the
@@ -149,11 +149,21 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 	}
 	var recent []any
 	streakOut := st.StreakDays
+	// The CN server sends week_progress: a 7-element bool array (Mon..Sun) that
+	// is the authoritative weekly view — verified live 2026-12-08. Prefer it.
+	serverWeek := append([]bool(nil), st.WeekProgress...)
 	serverWeekEmpty := true
-	// The official client does not send a week-progress array; it sends the
-	// concrete list of checked-in dates (checkin_dates). Fold those into the same
-	// date set so the weekly dots come from the server whenever it has data,
-	// without inventing a field the upstream never emits.
+	if len(serverWeek) == 7 {
+		for _, ok := range serverWeek {
+			if ok {
+				serverWeekEmpty = false
+				break
+			}
+		}
+	} else {
+		serverWeek = nil
+	}
+	// checkin_dates may also be present; fold it in as a secondary source.
 	for _, d := range st.CheckinDates {
 		if d = strings.TrimSpace(d); len(d) >= 10 {
 			if _, err := time.Parse("2006-01-02", d[:10]); err == nil {
@@ -167,8 +177,14 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 		// Authoritative: enough recorded days to trust over a streak guess.
 		recent = checkinRecent(histSet, today, 7)
 		streakOut = checkinStreak(histSet, today)
+	case serverWeek != nil:
+		// Server sent its own week map — render it verbatim.
+		recent = make([]any, 0, len(serverWeek))
+		for _, ok := range serverWeek {
+			recent = append(recent, ok)
+		}
 	case !serverWeekEmpty:
-		// Server sent concrete checked-in dates — render those directly.
+		// Only checkin_dates was available — derive the week from them.
 		recent = checkinRecent(histSet, today, 7)
 	default:
 		// Bootstrap (no recorded history yet): derive from the daily-checkin

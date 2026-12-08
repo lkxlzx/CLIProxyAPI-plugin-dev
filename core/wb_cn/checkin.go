@@ -37,7 +37,12 @@ type CheckinStatus struct {
 	StreakBonusDays   int      `json:"streak_bonus_days"`
 	StreakBonusCredit int      `json:"streak_bonus_credit"`
 	CheckinDates      []string `json:"checkin_dates"`
-	TotalCredits      int      `json:"total_credits"`
+	// WeekCheckinDays / WeekProgress are sent by the CN server (verified
+	// 2026-12-08): week_progress is a 7-element bool array, Monday..Sunday.
+	// The panel uses them when checkin_dates is null.
+	WeekCheckinDays int    `json:"week_checkin_days"`
+	WeekProgress    []bool `json:"week_progress"`
+	TotalCredits    int    `json:"total_credits"`
 
 	// Activity presentation. The official client renders these directly; carried
 	// here so the panel can show the same copy and theme without extra calls.
@@ -47,7 +52,9 @@ type CheckinStatus struct {
 	Season          string `json:"season"`
 	ActivityName    string `json:"activity_name"`
 	ClaimButtonText string `json:"claim_button_text"`
-	ActionButton    string `json:"action_button"`
+	// ActionButton is an OBJECT upstream: {show,text,action}. Kept raw so the
+	// panel can read whichever fields it needs.
+	ActionButton map[string]any `json:"action_button"`
 }
 
 // CheckinResult is the outcome of a claim attempt.
