@@ -221,17 +221,68 @@ func applyWBStainless(h http.Header, includeTimeout bool) {
 	}
 }
 
-// applyWBTrace sets the trace family for the workbuddy desktop product
-// (withParent=true): X-Trace-ID/X-B3-*, traceparent, b3 with parent span.
-func applyWBTrace(h http.Header) {
-	trace := wbMessageID()
+// agentPurpose picks X-Agent-Purpose from the model.
+//
+// The desktop client sends "conversation" for every real turn but
+// "conversation_topic" for the session-title generation call, which is a
+// separate lightweight request (model wb-lite, first system message is the
+// "Generate a concise, sentence-case title…" prompt). Captured 2/24 on
+// 2026-12-08 and 2/4 on 2026-12-09.
+func agentPurpose(model string) string {
+	if strings.EqualFold(strings.TrimSpace(model), "wb-lite") {
+		return "conversation_topic"
+	}
+	return "conversation"
+}
+
+// wbTraceFor returns the (trace, parent) pair for one conversation.
+//
+// Captured on the 2026-12-08 and 2026-12-09 sessions: within ONE conversation
+// every request repeats the same X-B3-TraceId AND the same X-B3-ParentSpanId,
+// while X-B3-SpanId changes per request. A new conversation gets a fresh pair.
+// Regenerating both per request (the old behaviour) made every turn look like
+// its own root span — a server-side correlation break.
+//
+// The trace id is NOT a UUIDv7: every captured value is flat random hex with no
+// time-ordered prefix (7578c069708e4484a7d19d6a721da246), unlike x-request-id
+// which does carry the millisecond prefix. Deriving it from wbMessageID() leaked
+// a timestamp into a field the real client keeps random.
+func wbTraceFor(conversationID string) (trace, parent string) {
+	traceMu.Lock()
+	defer traceMu.Unlock()
+	if e, ok := traceCache[conversationID]; ok {
+		return e.trace, e.parent
+	}
+	// Bound the map: drop everything once it grows past a conversation's worth
+	// of history (a long-running process serving many chats).
+	if len(traceCache) > 256 {
+		for k := range traceCache {
+			delete(traceCache, k)
+		}
+	}
+	trace = wbRandomHex(16)
+	parent = wbRandomHex(8)
+	traceCache[conversationID] = wbTracePair{trace: trace, parent: parent}
+	return trace, parent
+}
+
+type wbTracePair struct{ trace, parent string }
+
+var (
+	traceMu    sync.Mutex
+	traceCache = map[string]wbTracePair{}
+)
+
+// applyWBTrace sets the trace family for the workbuddy desktop product.
+// trace+parent are per-conversation, span is per-request.
+func applyWBTrace(h http.Header, conversationID string) {
+	trace, parent := wbTraceFor(conversationID)
 	span := wbRandomHex(8)
 	h.Set("X-Trace-ID", trace)
 	h.Set("X-B3-TraceId", trace)
 	h.Set("X-B3-SpanId", span)
 	h.Set("X-B3-Sampled", "1")
 	h.Set("traceparent", "00-"+trace+"-"+span+"-01")
-	parent := wbRandomHex(8)
 	h.Set("b3", trace+"-"+span+"-1-"+parent)
 	h.Set("X-B3-ParentSpanId", parent)
 }
@@ -246,7 +297,12 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		conversationID = wbUUIDv4()
 	}
 	messageID := wbMessageID()
-	conversationRequestID := messageID // main-conversation: request id drives both
+	// X-Request-ID and X-Conversation-Request-ID are DIFFERENT ids upstream.
+	// Captured 24/24 on 2026-12-08 and again on 2026-12-09: x-request-id mirrors
+	// x-conversation-message-id, while x-conversation-request-id is its own
+	// UUIDv7 drawn slightly earlier. Sharing one value for both was a constant,
+	// machine-detectable difference from the real client.
+	conversationRequestID := wbMessageID()
 	uid := strings.TrimSpace(acc.UID)
 	if uid == "" {
 		uid = "anonymous"
@@ -255,7 +311,14 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 	token := strings.TrimSpace(t.AccessToken)
 	product := normalizeProduct(t.Product)
 	_, endpointXDomain := chatEndpoint(product)
-	xDomain := firstNonEmpty(hostFromURL(acc.Domain), endpointXDomain, chatXDomain)
+	// X-Domain must be the CHAT host, not the login host. acc.Domain holds the
+	// realm/login domain (www.codebuddy.cn) because that is where the OAuth
+	// token came from, but the live desktop client sends the model host:
+	//   POST https://www.workbuddy.cn/v2/chat/completions
+	//   X-Domain: www.workbuddy.cn
+	// (verified on the 2026-12-08 and 2026-12-09 captures). Prefer the
+	// endpoint's own domain and only fall back to the credential's.
+	xDomain := firstNonEmpty(endpointXDomain, hostFromURL(acc.Domain), chatXDomain)
 
 	// Shared identity layer (all products).
 	h.Set("Content-Type", "application/json")
@@ -379,11 +442,11 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 //		applyWBStainless(h, true) // CLI includes X-Stainless-Timeout
 //		applyWBTraceCLI(h)        // CLI: traceparent + b3 + parent
 //
-	default: // prodWorkBuddy desktop — header set pinned to the 2026-12-07 capture
-		// Exactly 28 headers on the wire; named/valued as the official 5.12.3 build.
+	default: // prodWorkBuddy desktop — header set pinned to the live captures
+		// Exactly 30 headers on the wire; named/valued as the official 5.12.3 build.
 		h.Set("Accept", "application/json")
 		h.Set("X-Agent-Intent", "craft")
-		h.Set("X-Agent-Purpose", "conversation")
+		h.Set("X-Agent-Purpose", agentPurpose(model))
 		h.Set("X-Agent-Runtime", "local-agent")
 		h.Set("X-Client-Version", desktopVersionCN())
 		h.Set("X-Client-Platform", wbClientPlatform)
@@ -407,7 +470,7 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		// acp-connection-id on model traffic. Content-Encoding: gzip IS sent, but
 		// SpecChat sets it (it owns the body); chat is the only endpoint the
 		// client compresses — growth/billing/cloudagent bodies stay plaintext.
-		applyWBTrace(h)
+		applyWBTrace(h, conversationID)
 	}
 	return h
 }
