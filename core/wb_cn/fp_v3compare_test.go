@@ -56,8 +56,8 @@ func TestCompareWithRealToken(t *testing.T) {
 	if !realSeg0OK || !synSeg0OK {
 		t.Errorf("seg0 outside observed family: real=%d synth=%d", r0, s0)
 	}
-	realSeg2OK := r2 == wbSeg2Base || r2 == wbSeg2Alt
-	synSeg2OK := s2 == wbSeg2Base || s2 == wbSeg2Alt
+	realSeg2OK := r2 == wbSeg2Len
+	synSeg2OK := s2 == wbSeg2Len
 	if !realSeg2OK || !synSeg2OK {
 		t.Errorf("seg2 outside observed family: real=%d synth=%d", r2, s2)
 	}

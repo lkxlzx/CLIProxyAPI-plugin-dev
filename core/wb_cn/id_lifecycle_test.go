@@ -1,0 +1,132 @@
+package wb_cn
+
+// id_lifecycle_test.go: pins the dynamic-ID algorithms reversed from the
+// 2026-12-08 / 2026-12-09 captures. See WorkBuddy-动态ID算法逆向报告.md.
+
+import (
+	"encoding/base64"
+	"strings"
+	"testing"
+)
+
+// TestConvReqIDIsPerConversation covers the 45-request conversation: the real
+// client carries exactly ONE x-conversation-request-id for the whole session.
+func TestConvReqIDIsPerConversation(t *testing.T) {
+	const conv = "conv-lifecycle-1111-4222-8333-444444444444"
+	acc := caAcc()
+
+	var first string
+	for i := 0; i < 5; i++ {
+		h := chatHdrFor(t, acc, conv)
+		got := h.Get("X-Conversation-Request-Id")
+		if first == "" {
+			first = got
+			continue
+		}
+		if got != first {
+			t.Fatalf("turn %d: conv-request-id = %q, want the session value %q", i, got, first)
+		}
+	}
+	// It must still be a UUIDv7-shaped 32-hex id.
+	if len(first) != 32 || first[12] != '7' {
+		t.Errorf("conv-request-id = %q, want a 32-hex UUIDv7", first)
+	}
+}
+
+// TestRequestIDChangesEveryTurn is the counterpart: request/message ids are
+// per-request even inside one conversation.
+func TestRequestIDChangesEveryTurn(t *testing.T) {
+	const conv = "conv-lifecycle-2222-4222-8333-555555555555"
+	acc := caAcc()
+	seen := map[string]bool{}
+	for i := 0; i < 5; i++ {
+		h := chatHdrFor(t, acc, conv)
+		rid := h.Get("X-Request-Id")
+		if seen[rid] {
+			t.Fatalf("turn %d repeated request id %q", i, rid)
+		}
+		seen[rid] = true
+		if h.Get("X-Conversation-Message-Id") != rid {
+			t.Error("message id must equal request id")
+		}
+	}
+}
+
+// TestNewConversationIsUUIDv7 covers the observed v7 conversation ids: a client
+// that starts a fresh chat stamps the creation time into the id.
+func TestNewConversationIsUUIDv7(t *testing.T) {
+	acc := caAcc()
+	body := []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`)
+	spec, err := (Core{}).SpecChat(acc, body, "deepseek-v4.1-flash", true)
+	if err != nil {
+		t.Fatalf("SpecChat: %v", err)
+	}
+	id := spec.Headers.Get("X-Conversation-Id")
+	plain := strings.ReplaceAll(id, "-", "")
+	if len(plain) != 32 {
+		t.Fatalf("conversation id = %q, want a dashed uuid", id)
+	}
+	if plain[12] != '7' {
+		t.Errorf("conversation id version = %c, want 7 (new chats are UUIDv7)", plain[12])
+	}
+}
+
+// TestDeviceTokenStableWithinWindow proves the 5-minute rotation model: two
+// calls inside one window produce a byte-identical token, which is what the
+// capture shows (192 requests sharing one token).
+func TestDeviceTokenStableWithinWindow(t *testing.T) {
+	a := wbSyntheticDeviceToken("workbuddy-cn|rotation")
+	b := wbSyntheticDeviceToken("workbuddy-cn|rotation")
+	if a != b {
+		t.Error("token must be stable within a rotation window")
+	}
+}
+
+// TestDeviceTokenSegmentLengths pins the re-measured distribution.
+func TestDeviceTokenSegmentLengths(t *testing.T) {
+	tok := wbSyntheticDeviceToken("workbuddy-cn|lengths")
+	parts := strings.Split(strings.TrimPrefix(tok, "v3:"), "#")
+	if len(parts) != 3 {
+		t.Fatalf("segments = %d, want 3", len(parts))
+	}
+	if parts[1] != "0" {
+		t.Errorf("seg1 = %q, want the literal \"0\"", parts[1])
+	}
+	seg0, err := base64.StdEncoding.DecodeString(parts[0])
+	if err != nil {
+		t.Fatalf("seg0 base64: %v", err)
+	}
+	switch len(seg0) {
+	case 533, 537, 541:
+	default:
+		t.Errorf("seg0 len = %d, want 533/537/541", len(seg0))
+	}
+	seg2, err := base64.StdEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("seg2 base64: %v", err)
+	}
+	if len(seg2) != 352 {
+		t.Errorf("seg2 len = %d, want 352", len(seg2))
+	}
+}
+
+// TestSessionIDsDistinct checks trace/parent/convReq are three different values
+// drawn once per conversation.
+func TestSessionIDsDistinct(t *testing.T) {
+	const conv = "conv-lifecycle-3333-4222-8333-666666666666"
+	trace, parent, convReq := wbSessionIDs(conv)
+	if trace == "" || parent == "" || convReq == "" {
+		t.Fatal("session ids must all be set")
+	}
+	if trace == convReq || parent == convReq || trace == parent {
+		t.Error("trace / parent / conv-request-id must be three distinct values")
+	}
+	if len(trace) != 32 || len(parent) != 16 || len(convReq) != 32 {
+		t.Errorf("lengths: trace=%d parent=%d convReq=%d", len(trace), len(parent), len(convReq))
+	}
+	// Second call returns the same trio.
+	t2, p2, c2 := wbSessionIDs(conv)
+	if t2 != trace || p2 != parent || c2 != convReq {
+		t.Error("session ids must be stable within a conversation")
+	}
+}

@@ -94,8 +94,11 @@ func buildChatBodyWithModels(payload []byte, model, product string, models []cor
 		convID = strings.TrimSpace(s)
 	}
 	if convID == "" {
-		// Session ids are UUIDv4, not UUIDv7 (see wbUUIDv4).
-		convID = wbUUIDv4()
+		// A NEW conversation gets a UUIDv7: the captured client stamps the
+		// creation time into it (01a25937-6259-7ad9-… decoded to 13:12:11.609,
+		// the same second as the request). Older sessions keep whatever v4 id
+		// they were created with, but anything this plugin starts is fresh.
+		convID = wbUUIDv7()
 	}
 	return in, convID, nil
 }

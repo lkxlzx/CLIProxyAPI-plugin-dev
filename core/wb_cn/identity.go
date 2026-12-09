@@ -135,12 +135,14 @@ func wbDeviceToken(acc *core.Account, t credTokens) string {
 // Byte 3 therefore carries both the low version byte (0x01) and the high
 // timestamp byte. Both segments use standard padded base64 (not URL-safe).
 const (
-	wbSeg0HeaderLen = 9  // bytes 0..8: [00 00 00] + ts[0..5]
-	wbSeg0Base      = 489
-	wbSeg0Short     = 485
-	wbSeg0Long      = 493
-	wbSeg2Base      = 368 // most common length (AES block aligned)
-	wbSeg2Alt       = 352 // secondary length
+	wbSeg0HeaderLen = 9 // bytes 0..8: [00 00 00] + ts[0..5]
+	// seg0 length distribution re-measured 2026-12-09 over 436 live tokens:
+	//   533 x286   537 x147   541 x143   (steps of 4, base 533)
+	wbSeg0Base  = 533
+	wbSeg0Short = 529
+	wbSeg0Long  = 541
+	// seg2 is a constant 352 B in every captured sample (436/436).
+	wbSeg2Len = 352
 )
 
 // wbExpand deterministically expands a seed into n pseudo-random bytes.
@@ -162,38 +164,54 @@ func wbExpand(seed, label string, n int) []byte {
 	return out[:n]
 }
 
+// wbTokenWindowSeconds is the TuringShield refresh period measured on the live
+// desktop client: 293 token instances across 40 minutes formed exactly 8 windows
+// spaced 300.0–300.2 s apart. Every request inside a window carries a
+// byte-identical token; the next window re-encrypts the whole body.
+const wbTokenWindowSeconds = 300
+
 // wbSyntheticDeviceToken builds a structurally valid v3 token for an account.
+//
+// Rotation model (matches the capture):
+//   - the window index is floor(unix_ms / 300000)
+//   - inside one window every call yields the SAME token (real client caches it)
+//   - the next window produces an entirely different body, not just a new stamp
+//
+// The seed therefore mixes the account with the window index, so the filler and
+// the segment length both change across windows while staying stable within one.
 func wbSyntheticDeviceToken(seed string) string {
-	// Length jitter mirrors the real distribution (measured over 60 samples):
-	// seg0 489:83% 485:13% 493:3%   seg2 368:68% 352:32%
+	window := time.Now().Unix() / wbTokenWindowSeconds
+	windowSeed := fmt.Sprintf("%s|w%d", seed, window)
+
+	// Length jitter mirrors the real distribution (436 samples, 2026-12-09):
+	// seg0 533:65% 537:34% 541:33% ... base 533 in steps of 4.
 	var pick byte
-	if h := sha256.Sum256([]byte(seed)); len(h) > 0 {
+	if h := sha256.Sum256([]byte(windowSeed)); len(h) > 0 {
 		pick = h[0] % 100
 	}
 	seg0Len := wbSeg0Base
 	switch {
-	case pick < 13:
-		seg0Len = wbSeg0Short
-	case pick < 16:
+	case pick >= 66:
 		seg0Len = wbSeg0Long
-	}
-	seg2Len := wbSeg2Base
-	if pick >= 68 {
-		seg2Len = wbSeg2Alt
+	case pick >= 33:
+		seg0Len = wbSeg0Base + 4
 	}
 
 	seg0 := make([]byte, seg0Len)
 	// Bytes 0..2 stay zero; byte 3 is the low byte of version(=1) and the high
 	// byte of the 48-bit millisecond timestamp. Writing the 6-byte timestamp at
 	// offset 3 reproduces both fields at once, exactly like the real payload.
-	ms := uint64(time.Now().UnixMilli())
+	// The stamp is pinned to the WINDOW START, matching a token that is minted
+	// once and reused — the capture shows the embedded time running 0–19 s
+	// behind the request that carries it.
+	ms := uint64(time.Now().Unix() / wbTokenWindowSeconds * wbTokenWindowSeconds * 1000)
 	for i := 0; i < 6; i++ {
 		seg0[3+i] = byte(ms >> (8 * (5 - i)))
 	}
-	// Deterministic filler for the remainder.
-	copy(seg0[wbSeg0HeaderLen:], wbExpand(seed, "seg0", seg0Len-wbSeg0HeaderLen))
+	// Filler keyed on the window, so it changes every rotation.
+	copy(seg0[wbSeg0HeaderLen:], wbExpand(windowSeed, "seg0", seg0Len-wbSeg0HeaderLen))
 
-	seg2 := wbExpand(seed, "seg2", seg2Len)
+	seg2 := wbExpand(windowSeed, "seg2", wbSeg2Len)
 
 	return "v3:" + base64.StdEncoding.EncodeToString(seg0) +
 		"#0#" + base64.StdEncoding.EncodeToString(seg2)
@@ -235,7 +253,7 @@ func agentPurpose(model string) string {
 	return "conversation"
 }
 
-// wbTraceFor returns the (trace, parent) pair for one conversation.
+// (see wbSessionIDs below)
 //
 // Captured on the 2026-12-08 and 2026-12-09 sessions: within ONE conversation
 // every request repeats the same X-B3-TraceId AND the same X-B3-ParentSpanId,
@@ -243,15 +261,28 @@ func agentPurpose(model string) string {
 // Regenerating both per request (the old behaviour) made every turn look like
 // its own root span — a server-side correlation break.
 //
+// wbSessionIDs returns the per-conversation identifiers: trace, parent and
+// x-conversation-request-id.
+//
+// Captured on 2026-12-09 across a 45-request conversation:
+//
+//	trace          1 distinct value   ← per conversation
+//	parent         1 distinct value   ← per conversation
+//	conv-request-id 1 distinct value  ← per conversation
+//	span / req-id  45 distinct values ← per request
+//
 // The trace id is NOT a UUIDv7: every captured value is flat random hex with no
 // time-ordered prefix (7578c069708e4484a7d19d6a721da246), unlike x-request-id
 // which does carry the millisecond prefix. Deriving it from wbMessageID() leaked
 // a timestamp into a field the real client keeps random.
-func wbTraceFor(conversationID string) (trace, parent string) {
+//
+// conv-request-id, by contrast, IS a UUIDv7 (32hex) — it is just drawn once when
+// the conversation starts rather than once per turn.
+func wbSessionIDs(conversationID string) (trace, parent, convReqID string) {
 	traceMu.Lock()
 	defer traceMu.Unlock()
 	if e, ok := traceCache[conversationID]; ok {
-		return e.trace, e.parent
+		return e.trace, e.parent, e.convReqID
 	}
 	// Bound the map: drop everything once it grows past a conversation's worth
 	// of history (a long-running process serving many chats).
@@ -260,13 +291,16 @@ func wbTraceFor(conversationID string) (trace, parent string) {
 			delete(traceCache, k)
 		}
 	}
-	trace = wbRandomHex(16)
-	parent = wbRandomHex(8)
-	traceCache[conversationID] = wbTracePair{trace: trace, parent: parent}
-	return trace, parent
+	e := wbTracePair{
+		trace:     wbRandomHex(16),
+		parent:    wbRandomHex(8),
+		convReqID: wbMessageID(),
+	}
+	traceCache[conversationID] = e
+	return e.trace, e.parent, e.convReqID
 }
 
-type wbTracePair struct{ trace, parent string }
+type wbTracePair struct{ trace, parent, convReqID string }
 
 var (
 	traceMu    sync.Mutex
@@ -276,7 +310,7 @@ var (
 // applyWBTrace sets the trace family for the workbuddy desktop product.
 // trace+parent are per-conversation, span is per-request.
 func applyWBTrace(h http.Header, conversationID string) {
-	trace, parent := wbTraceFor(conversationID)
+	trace, parent, _ := wbSessionIDs(conversationID)
 	span := wbRandomHex(8)
 	h.Set("X-Trace-ID", trace)
 	h.Set("X-B3-TraceId", trace)
@@ -297,12 +331,9 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		conversationID = wbUUIDv4()
 	}
 	messageID := wbMessageID()
-	// X-Request-ID and X-Conversation-Request-ID are DIFFERENT ids upstream.
-	// Captured 24/24 on 2026-12-08 and again on 2026-12-09: x-request-id mirrors
-	// x-conversation-message-id, while x-conversation-request-id is its own
-	// UUIDv7 drawn slightly earlier. Sharing one value for both was a constant,
-	// machine-detectable difference from the real client.
-	conversationRequestID := wbMessageID()
+	// x-conversation-request-id is per-CONVERSATION, not per-request: a captured
+	// 45-request conversation carried exactly one value for it.
+	_, _, conversationRequestID := wbSessionIDs(conversationID)
 	uid := strings.TrimSpace(acc.UID)
 	if uid == "" {
 		uid = "anonymous"

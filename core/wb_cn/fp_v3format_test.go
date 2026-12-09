@@ -67,11 +67,9 @@ func TestSyntheticDeviceTokenShape(t *testing.T) {
 			len(seg0), wbSeg0Base, wbSeg0Short, wbSeg0Long)
 	}
 
-	// seg2 length must be one of the two observed values.
-	switch len(seg2) {
-	case wbSeg2Base, wbSeg2Alt:
-	default:
-		t.Errorf("seg2 len = %d, want %d or %d", len(seg2), wbSeg2Base, wbSeg2Alt)
+	// seg2 is a constant 352 B in every captured sample (436/436, 2026-12-09).
+	if len(seg2) != wbSeg2Len {
+		t.Errorf("seg2 len = %d, want %d", len(seg2), wbSeg2Len)
 	}
 
 	// Header bytes 0..2 are zero; the 6-byte timestamp starts at byte 3.
@@ -91,9 +89,15 @@ func TestSyntheticDeviceTokenTimestamp(t *testing.T) {
 		ms = ms<<8 | int64(seg0[3+i])
 	}
 
-	// Allow a small window; the real token is within a few ms of local time.
-	if ms < before-1000 || ms > after+1000 {
-		t.Errorf("embedded timestamp %d outside [%d, %d]", ms, before, after)
+	// The stamp is pinned to the CURRENT 5-minute window start, because the real
+	// client mints one token per window and reuses it. The capture shows the
+	// embedded time running 0–19 s behind the requests that carry it, so assert
+	// the stamp sits inside the window that contains "now".
+	_ = after
+	windowStart := before / int64(wbTokenWindowSeconds) / 1000 * int64(wbTokenWindowSeconds) * 1000
+	windowEnd := windowStart + int64(wbTokenWindowSeconds)*1000
+	if ms < windowStart || ms >= windowEnd {
+		t.Errorf("embedded timestamp %d outside window [%d, %d)", ms, windowStart, windowEnd)
 	}
 }
 
