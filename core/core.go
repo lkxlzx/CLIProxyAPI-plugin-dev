@@ -78,9 +78,9 @@ type Identity struct {
 // struct directly, so missing tags would emit "Remain"/"Updated" and the detail
 // modal (which reads lowercase) would show blanks.
 type CreditSnapshot struct {
-	Remain   float64 `json:"remain"`
-	Used     float64 `json:"used"`
-	Size     float64 `json:"size"`
+	Remain float64 `json:"remain"`
+	Used   float64 `json:"used"`
+	Size   float64 `json:"size"`
 	// Percent is the REMAIN percentage, floor(remain/size*100) — the number the
 	// official client prints as "剩余{percent}%".
 	Percent float64 `json:"percent"`
@@ -228,6 +228,18 @@ type Core interface {
 	ParseCredits(raw []byte) (*CreditSnapshot, error)
 	ParseAccountInfo(raw []byte) (*AccountInfo, error)
 	ParseModels(raw []byte) ([]ModelInfo, error)
+}
+
+// SessionAwareCore is an OPTIONAL capability: the provider wants the Agent's
+// session identity when building a chat Spec, because its upstream SDK mints
+// per-session trace/span ids that must stay stable across turns.
+//
+// CLIProxyAPI forwards the client's header set on every executor call, and the
+// Agent session id arrives there as X-Session-ID (see
+// internal/api/server_routes.go). Providers that don't implement this keep using
+// the plain SpecChat signature.
+type SessionAwareCore interface {
+	SpecChatWithSession(acc *Account, body []byte, model string, stream bool, sessionID string) (*engine.RequestSpec, error)
 }
 
 // Dispatch returns the Core for a provider (switch, not registry — only 3).

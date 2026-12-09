@@ -137,7 +137,19 @@ func (Core) BuildIdentity(acc *core.Account) (core.Identity, error) {
 }
 
 // SpecChat builds a chat RequestSpec.
-func (Core) SpecChat(acc *core.Account, body []byte, model string, stream bool) (*engine.RequestSpec, error) {
+func (c Core) SpecChat(acc *core.Account, body []byte, model string, stream bool) (*engine.RequestSpec, error) {
+	return c.specChat(acc, body, model, stream, "")
+}
+
+// SpecChatWithSession implements core.SessionAwareCore. sessionID is the Agent
+// session identity the host forwards as X-Session-ID; it keys the per-session
+// trace/span pair so every turn of one Agent session shares one trace id,
+// matching the desktop client which repeats trace + parent across a conversation.
+func (c Core) SpecChatWithSession(acc *core.Account, body []byte, model string, stream bool, sessionID string) (*engine.RequestSpec, error) {
+	return c.specChat(acc, body, model, stream, sessionID)
+}
+
+func (c Core) specChat(acc *core.Account, body []byte, model string, stream bool, sessionID string) (*engine.RequestSpec, error) {
 	t, err := tokensOf(acc)
 	if err != nil {
 		return nil, err
@@ -148,6 +160,14 @@ func (Core) SpecChat(acc *core.Account, body []byte, model string, stream bool) 
 	if err != nil {
 		return nil, err
 	}
+	// The Agent session is the trace/span key: it outlives one HTTP request,
+	// while conversation_id may be absent on translated payloads. convID still
+	// becomes the wire X-Conversation-Id, so fall back to it when no session id
+	// was forwarded.
+	traceKey := strings.TrimSpace(sessionID)
+	if traceKey == "" {
+		traceKey = convID
+	}
 	raw, _ := json.Marshal(chatBody)
 	// The official desktop client gzips the chat body and sends
 	// Content-Encoding: gzip (verified on 24 live /v2/chat/completions calls,
@@ -156,7 +176,7 @@ func (Core) SpecChat(acc *core.Account, body []byte, model string, stream bool) 
 	if gerr != nil {
 		return nil, gerr
 	}
-	h := chatHeaders(acc, t, id, model, convID)
+	h := chatHeaders(acc, t, id, model, convID, traceKey)
 	h.Set("Content-Encoding", "gzip")
 	baseURL, _ := chatEndpoint(product)
 	return &engine.RequestSpec{
@@ -246,7 +266,7 @@ func (Core) RefreshToken(acc *core.Account) error {
 		return fmt.Errorf("no refresh token")
 	}
 	id, _ := (Core{}).BuildIdentity(acc)
-	h := chatHeaders(acc, t, id, "", "")
+	h := chatHeaders(acc, t, id, "", "", "")
 	h.Set("X-Refresh-Token", t.RefreshToken)
 	h.Set("X-Auth-Refresh-Source", "plugin")
 	h.Set("X-CodeBuddy-Request", "1")

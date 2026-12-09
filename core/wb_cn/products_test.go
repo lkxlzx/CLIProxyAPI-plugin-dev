@@ -27,7 +27,7 @@ func TestProductFingerprints(t *testing.T) {
 	}
 	for _, c := range cases {
 		acc, tk := mkAcc("u-"+c.product, c.product)
-		h := chatHeaders(acc, tk, core.Identity{}, "m", "")
+		h := chatHeaders(acc, tk, core.Identity{}, "m", "", "")
 		if got := h.Get("User-Agent"); got != c.ua {
 			t.Errorf("[%s] UA=%q want %q", c.product, got, c.ua)
 		}
@@ -41,7 +41,7 @@ func TestProductFingerprints(t *testing.T) {
 	}
 	// CLU must NOT send caller_method / device token; desktop CN does send caller_method.
 	_, tkCli := mkAcc("u-cli", "cli")
-	hcli := chatHeaders(&core.Account{UID: "u-cli", Opaque: map[string]any{"accessToken": "x", "product": "cli"}}, tkCli, core.Identity{}, "m", "")
+	hcli := chatHeaders(&core.Account{UID: "u-cli", Opaque: map[string]any{"accessToken": "x", "product": "cli"}}, tkCli, core.Identity{}, "m", "", "")
 	if len(hcli.Values("Caller_Method")) != 0 {
 		t.Errorf("cli must not send caller_method")
 	}
@@ -51,7 +51,7 @@ func TestProductFingerprints(t *testing.T) {
 	_ = hcli
 	// IDE (5.0.0 harness path) sends plain JSON content-type and JSON accept.
 	_, tkIde := mkAcc("u-ide", "ide")
-	hide := chatHeaders(&core.Account{UID: "u-ide", Opaque: map[string]any{"accessToken": "x", "product": "ide"}}, tkIde, core.Identity{}, "m", "")
+	hide := chatHeaders(&core.Account{UID: "u-ide", Opaque: map[string]any{"accessToken": "x", "product": "ide"}}, tkIde, core.Identity{}, "m", "", "")
 	if hide.Get("Content-Type") != "application/json" {
 		t.Errorf("ide content-type=%q", hide.Get("Content-Type"))
 	}

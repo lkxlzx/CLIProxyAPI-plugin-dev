@@ -30,6 +30,34 @@ type executorRequest struct {
 	AuthMetadata    map[string]any `json:"AuthMetadata"`
 	Payload         []byte         `json:"Payload"`
 	OriginalRequest []byte         `json:"OriginalRequest"`
+	// Headers is the client's request header set, passed through unchanged by
+	// CLIProxyAPI (pluginapi.ExecutorRequest.Headers; no json tag, so the wire
+	// key is "Headers" with a map[string][]string value). It carries the Agent's
+	// session identity as X-Session-ID — the field the model-request trace/span
+	// pair must be keyed on so every turn of one Agent session shares one trace
+	// id, exactly like the official desktop client.
+	Headers map[string][]string `json:"Headers"`
+}
+
+// sessionIDFromHeaders extracts the Agent session identity the host forwards.
+//
+// CLIProxyAPI writes it into X-Session-ID (internal/api/server_routes.go:
+// selectionHeaders.Set("X-Session-ID", routing.ID)) and documents it as the
+// generic session header alongside the vendor-specific ones. Without it the
+// plugin has to invent a session per request, which makes every turn look like
+// an unrelated root span.
+func sessionIDFromHeaders(h map[string][]string) string {
+	for k, vs := range h {
+		if !strings.EqualFold(k, "X-Session-ID") {
+			continue
+		}
+		for _, v := range vs {
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
 }
 
 func routeExecutor(raw []byte, stream bool) ([]byte, error) {
@@ -106,7 +134,16 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 	if acc.Models == nil {
 		acc.Models = internal.Info.GetCachedModels(acc)
 	}
-	spec, err := c.SpecChat(acc, body, model, stream)
+	// Forward the Agent session identity into the Spec so providers that mint
+	// per-session trace/span ids can key them on it. CLIProxyAPI passes the
+	// client's headers through verbatim; the session id arrives as X-Session-ID.
+	sessionID := sessionIDFromHeaders(req.Headers)
+	var spec *engine.RequestSpec
+	if sac, ok := c.(core.SessionAwareCore); ok {
+		spec, err = sac.SpecChatWithSession(acc, body, model, stream, sessionID)
+	} else {
+		spec, err = c.SpecChat(acc, body, model, stream)
+	}
 	if err != nil {
 		return shared.UpstreamErr(500, 0, "executor spec: "+err.Error()), nil
 	}

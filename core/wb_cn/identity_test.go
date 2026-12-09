@@ -19,7 +19,7 @@ func TestChatHeaderFingerprint(t *testing.T) {
 		Opaque:   map[string]any{"accessToken": "eyJ.test.tok", "enterpriseId": ""},
 	}
 	tk, _ := tokensOf(acc)
-	h := chatHeaders(acc, tk, core.Identity{}, "hy4std", "")
+	h := chatHeaders(acc, tk, core.Identity{}, "hy4std", "", "")
 
 	// Exact values observed on the wire.
 	want := map[string]string{
@@ -115,7 +115,7 @@ func TestChatHeaderCount(t *testing.T) {
 		Opaque:   map[string]any{"accessToken": "eyJ.test.tok"},
 	}
 	tk, _ := tokensOf(acc)
-	h := chatHeaders(acc, tk, core.Identity{}, "m", "")
+	h := chatHeaders(acc, tk, core.Identity{}, "m", "", "")
 	n := len(h)
 	// 25 exact + trace(7) ≈ 25..29 depending on optional device token.
 	if n < 24 || n > 30 {

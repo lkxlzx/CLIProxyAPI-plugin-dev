@@ -46,8 +46,8 @@ func TestChatHeadersPerAccountDistinct(t *testing.T) {
 	a2 := &core.Account{Provider: core.ProviderWBCN, UID: "uid-2222", Domain: "www.workbuddy.cn", Opaque: map[string]any{"accessToken": "x2"}}
 	t1, _ := tokensOf(a1)
 	t2, _ := tokensOf(a2)
-	h1 := chatHeaders(a1, t1, core.Identity{}, "m", "")
-	h2 := chatHeaders(a2, t2, core.Identity{}, "m", "")
+	h1 := chatHeaders(a1, t1, core.Identity{}, "m", "", "")
+	h2 := chatHeaders(a2, t2, core.Identity{}, "m", "", "")
 	if sameDeviceTokenBody(h1.Get("X-Device-Token"), h2.Get("X-Device-Token")) {
 		t.Fatalf("two accounts share X-Device-Token body — 风控关联")
 	}

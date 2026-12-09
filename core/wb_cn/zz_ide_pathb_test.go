@@ -11,7 +11,7 @@ import (
 func TestIDEHeadersMatchCapture(t *testing.T) {
 	acc := &core.Account{UID: "d05fbfea-a998-4e7a-a051-a9efb34cad8e", Domain: "www.codebuddy.cn"}
 	tok := credTokens{AccessToken: "tok", Product: "ide"}
-	h := chatHeaders(acc, tok, core.Identity{}, "deepseek-v4.1-flash", "")
+	h := chatHeaders(acc, tok, core.Identity{}, "deepseek-v4.1-flash", "", "")
 
 	want := map[string]string{
 		"Content-Type":              "application/json",
