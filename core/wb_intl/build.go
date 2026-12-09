@@ -19,6 +19,12 @@ func buildChatBody(payload []byte, model string) (map[string]any, string, error)
 }
 
 func buildChatBodyProduct(payload []byte, model, product string) (map[string]any, string, error) {
+	return buildChatBodyWithModels(payload, model, product, nil)
+}
+
+// buildChatBodyWithModels is buildChatBodyProduct plus the discovered model
+// catalogue, which drives per-model max_tokens / reasoning_effort validation.
+func buildChatBodyWithModels(payload []byte, model, product string, models []core.ModelInfo) (map[string]any, string, error) {
 	var in map[string]any
 	if len(payload) > 0 {
 		if err := json.Unmarshal(payload, &in); err != nil {
@@ -55,12 +61,16 @@ func buildChatBodyProduct(payload []byte, model, product string) (map[string]any
 		}
 		delete(in, "max_completion_tokens")
 	}
-	if normalizeProduct(product) == prodCLI {
-		delete(in, "metadata")
-		delete(in, "conversation_id")
-		delete(in, "previous_response_id")
-		in["cache_retention"] = "long"
-	}
+	// case prodCLI is disabled (see identity.go); its body rule is kept for
+	// reference and intentionally not applied.
+	// if normalizeProduct(product) == prodCLI {
+	// 	delete(in, "metadata")
+	// 	delete(in, "conversation_id")
+	// 	delete(in, "previous_response_id")
+	// 	in["cache_retention"] = "long"
+	// }
+	// Per-model parameter pass (IDE only; see modelparams.go).
+	applyModelParams(in, models, product)
 	convID := "conv-" + shared.RandomHex(12)
 	return in, convID, nil
 }

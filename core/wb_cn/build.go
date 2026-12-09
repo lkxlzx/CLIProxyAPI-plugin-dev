@@ -20,6 +20,12 @@ func buildChatBody(payload []byte, model string) (map[string]any, string, error)
 }
 
 func buildChatBodyProduct(payload []byte, model, product string) (map[string]any, string, error) {
+	return buildChatBodyWithModels(payload, model, product, nil)
+}
+
+// buildChatBodyWithModels is buildChatBodyProduct plus the discovered model
+// catalogue, which drives per-model max_tokens / reasoning_effort validation.
+func buildChatBodyWithModels(payload []byte, model, product string, models []core.ModelInfo) (map[string]any, string, error) {
 	var in map[string]any
 	if len(payload) > 0 {
 		if err := json.Unmarshal(payload, &in); err != nil {
@@ -64,6 +70,23 @@ func buildChatBodyProduct(payload []byte, model, product string) (map[string]any
 		delete(in, "previous_response_id")
 		in["cache_retention"] = "long"
 	}
+	// IDE product: the harness always sends these knobs on model traffic.
+	// Live capture 2026-12-08 shows cache_retention / reasoning_summary /
+	// verbosity present on every main-conversation request.
+	if normalizeProduct(product) == prodIDE {
+		if _, ok := in["cache_retention"]; !ok {
+			in["cache_retention"] = "long"
+		}
+		if _, ok := in["reasoning_summary"]; !ok {
+			in["reasoning_summary"] = "auto"
+		}
+		if _, ok := in["verbosity"]; !ok {
+			in["verbosity"] = "high"
+		}
+	}
+	// Per-model parameter pass: clamp max_tokens and validate reasoning_effort
+	// against the resolved catalogue (see modelparams.go).
+	applyModelParams(in, models, product)
 	// Official client uses a dashed UUIDv7 for X-Conversation-ID; reuse the
 	// caller-provided conversation_id when present so a session stays stable.
 	convID := ""
@@ -71,7 +94,8 @@ func buildChatBodyProduct(payload []byte, model, product string) (map[string]any
 		convID = strings.TrimSpace(s)
 	}
 	if convID == "" {
-		convID = wbUUIDv7()
+		// Session ids are UUIDv4, not UUIDv7 (see wbUUIDv4).
+		convID = wbUUIDv4()
 	}
 	return in, convID, nil
 }
@@ -315,15 +339,21 @@ func parseRemoteConfig(raw []byte) ([]core.ModelInfo, error) {
 			ProOnly:     proOnly[id],
 			Vendor:      shared.Str(m["vendor"]),
 		}
-		// reasoning: real selectable levels come from supportedEfforts (e.g.
-		// low/high/max). Older shapes only carry a single `effort` with no
-		// supportedEfforts — those models expose no explicit level menu (the panel
-		// shows a plain "默认"), so we leave ReasoningEfforts empty.
+		// reasoning has two shapes:
+		//   a) selectable menu  {supportedEfforts:[...], defaultEffort:"high"}
+		//      -> DefaultEffort is only the initial pick; the user may choose any
+		//         supported level, so a caller value must NOT be overwritten.
+		//   b) fixed effort     {effort:"medium"}
+		//      -> no menu; the upstream expects exactly this value.
 		if rm, ok := m["reasoning"].(map[string]any); ok {
-			if effs := strSlice(rm["supportedEfforts"]); len(effs) > 0 {
+			effs := strSlice(rm["supportedEfforts"])
+			if len(effs) > 0 {
 				mi.ReasoningEfforts = effs
+				mi.DefaultEffort = firstNonEmpty(shared.Str(rm["defaultEffort"]), effs[0])
+			} else if fixed := shared.Str(rm["effort"]); fixed != "" {
+				mi.FixedEffort = fixed
+				mi.DefaultEffort = fixed
 			}
-			mi.DefaultEffort = firstNonEmpty(shared.Str(rm["defaultEffort"]), shared.Str(rm["effort"]))
 		}
 		// relatedModels → variant map.
 		if rel, ok := m["relatedModels"].(map[string]any); ok && len(rel) > 0 {

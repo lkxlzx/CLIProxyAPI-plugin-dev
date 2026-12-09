@@ -173,8 +173,16 @@ type ModelInfo struct {
 	FreeTier    bool
 	Vendor      string
 	// ReasoningEfforts are the selectable effort levels (e.g. low/medium/high/max).
+	// Empty means the model exposes no effort menu.
 	ReasoningEfforts []string
-	DefaultEffort    string
+	// DefaultEffort is the initial level shown in the picker. It is only
+	// meaningful together with ReasoningEfforts; callers may still choose another
+	// supported level, so this is a default, not a fixed value.
+	DefaultEffort string
+	// FixedEffort is the model's single, non-selectable effort ("reasoning.effort"
+	// with no supportedEfforts). When set, the upstream expects exactly this value
+	// and the picker shows no menu.
+	FixedEffort string
 	// RelatedModels maps a variant role (free/paid/lite/...) to another model id.
 	RelatedModels map[string]string
 	// Promotions are the active marketing campaigns (night discount, limited-time

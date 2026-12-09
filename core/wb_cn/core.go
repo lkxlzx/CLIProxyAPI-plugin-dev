@@ -144,7 +144,7 @@ func (Core) SpecChat(acc *core.Account, body []byte, model string, stream bool) 
 	}
 	id, _ := (Core{}).BuildIdentity(acc)
 	product := t.Product
-	chatBody, convID, err := buildChatBodyProduct(body, model, product)
+	chatBody, convID, err := buildChatBodyWithModels(body, model, product, acc.Models)
 	if err != nil {
 		return nil, err
 	}

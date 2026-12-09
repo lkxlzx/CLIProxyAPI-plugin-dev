@@ -28,7 +28,21 @@ const (
 
 	ideProductName      = "CodeBuddy"
 	ideIDEType          = "CodeBuddyIDE"
-	ideProductVersionCN = "4.12.4"
+	ideProductVersionCN = "5.0.0" // CodeBuddy IDE (CN) — live capture 2026-12-08
+
+	// The IDE model request is issued by the bundled agent harness, so the UA
+	// carries three tokens: IDE platform, product, and harness identity.
+	ideHarnessVersion = "2.188.1"
+	ideHarnessAgent   = "Agent/CBC/0.2.0-snapshot-cc24d5e5460152725bfd55a3653c9b6dc74fb8a6"
+	ideUAComplete     = "CodeBuddyIDE/" + ideProductVersionCN + " CodeBuddy/" +
+		ideHarnessVersion + " " + ideHarnessAgent
+
+	// OpenAI Node SDK profile reported by the harness runtime.
+	ideOpenAISDKPackageVersion = "7.39.0"
+	ideOpenAISDKRuntimeVersion = "v26.3.0"
+
+	// The IDE sends a valid device token together with this non-fatal error code.
+	deviceTokenErrorCode = "-100005"
 
 	cliVersionCN = "2.181.0"
 )
@@ -53,8 +67,8 @@ func productUA(product string) string {
 	case prodVSCode:
 		return vscodePlatformName + "/" + vscodeIDEVersion + " " + vscodeProductName + "/" + vscodeProductVersion
 	case prodIDE:
-		v := ideProductVersionCN
-		return ideIDEType + "/" + v + " " + ideProductName + "/" + v
+		// Harness-issued request: three tokens (IDE / product / agent harness).
+		return ideUAComplete
 	case prodCLI:
 		return "CLI/" + cliVersionCN + " CodeBuddy/" + cliVersionCN
 	default:

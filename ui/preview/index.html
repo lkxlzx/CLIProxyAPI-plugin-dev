@@ -1124,10 +1124,10 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
     </div></div>
     <div class="activity-section" id="activityDaily"><div class="section-card">
       <div class="section-head">
-        <div><h2 class="section-title">每日任务</h2><div class="section-sub">国内版签到 / 国际版每日活跃奖励（+30 积分，次日到账）· CodeArts 签到每日 100 积分</div></div>
+        <div><h2 class="section-title">每日任务</h2><div class="section-sub">WorkBuddy/CodeBuddy CN 签到 / WorkBuddy/CodeBuddy 每日活跃奖励（+30 积分，次日到账）· CodeArts 签到每日 100 积分</div></div>
         <div class="section-tools">
-          <button class="btn small" id="dailyAllBtn">点亮全部国际版</button>
-          <button class="btn small" id="checkinAllBtn">签到全部国内版</button>
+          <button class="btn small" id="dailyAllBtn">点亮全部 WorkBuddy/CodeBuddy</button>
+          <button class="btn small" id="checkinAllBtn">签到全部 WorkBuddy/CodeBuddy CN</button>
         </div>
       </div>
       <div class="checkin-list" id="checkinList"></div>
@@ -1137,11 +1137,11 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
     <div class="activity-section" id="activityGrowth"><div class="section-card" style="margin-bottom:14px">
       <div class="section-head">
         <div>
-          <h2 class="section-title">成长任务与福利（国内版）</h2>
+          <h2 class="section-title">成长任务与福利（WorkBuddy/CodeBuddy CN）</h2>
           <div class="section-sub">Buddy 加油站签到 · 做任务领积分 · 猫猫旅行 · 连登管家与抽奖 · 盲盒</div>
         </div>
         <div class="section-tools">
-          <select class="select" id="growthAccountSelect" aria-label="选择国内版账号"></select>
+          <select class="select" id="growthAccountSelect" aria-label="选择 WorkBuddy/CodeBuddy CN 账号"></select>
         </div>
       </div>
       <div style="padding:14px 18px; display:flex; gap:8px; flex-wrap:wrap; align-items:center">
@@ -1171,7 +1171,7 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
       </div>
       <div class="accounts-pagination activity-pagination" data-pager="growth"></div>
     </div>
-    <div class="task-log" id="growthLog" style="margin-bottom:14px">任务日志：选择国内版账号后可查看成长任务流水。</div>
+    <div class="task-log" id="growthLog" style="margin-bottom:14px">任务日志：选择 WorkBuddy/CodeBuddy CN 账号后可查看成长任务流水。</div>
 </div>
     <div class="activity-section" id="activityAutoClaim">
     <div class="section-card">
@@ -1270,8 +1270,8 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
           <div class="section-sub">在线获取的模型状态、权限、能力与计费信息</div>
         </div>
         <div class="tabs tabs-compact" id="modelRealmSwitch" role="tablist" aria-label="模型版本切换">
-          <button class="tab active" data-model-realm="cn">国内版 <span class="count" id="modelCnCount">0</span></button>
-          <button class="tab" data-model-realm="intl">海外版 <span class="count" id="modelIntlCount">0</span></button>
+          <button class="tab active" data-model-realm="cn">WorkBuddy/CodeBuddy CN <span class="count" id="modelCnCount">0</span></button>
+          <button class="tab" data-model-realm="intl">WorkBuddy/CodeBuddy <span class="count" id="modelIntlCount">0</span></button>
           <button class="tab" data-model-realm="codearts">CodeArts <span class="count" id="modelCodeartsCount">0</span></button>
         </div>
       </div>
@@ -1291,7 +1291,7 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
     <div class="model-summary-grid" id="modelSummary"></div>
     <div class="section-card">
       <div class="section-head">
-        <div><h2 class="section-title" id="modelListTitle">国内版模型</h2><div class="section-sub" id="modelListSub">—</div></div>
+        <div><h2 class="section-title" id="modelListTitle">WorkBuddy/CodeBuddy CN 模型</h2><div class="section-sub" id="modelListSub">—</div></div>
         <div class="section-sub">点击行查看完整信息</div>
       </div>
       <div class="table-wrap">
@@ -1403,8 +1403,8 @@ const initials = (name) => {
   const s = String(name || "WB").replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, "");
   return (s.slice(0, 2) || "WB").toUpperCase();
 };
-const regionName = (r) => r === "cn" ? "国内版" : r === "codearts" ? "CodeArts" : "国际版";
-const categoryName = (r) => r === "cn" ? "Workbuddy-cn" : r === "codearts" ? "CodeArts" : "Workbuddy";
+const regionName = (r) => r === "cn" ? "WorkBuddy/CodeBuddy CN" : r === "codearts" ? "CodeArts" : "WorkBuddy/CodeBuddy";
+const categoryName = (r) => r === "cn" ? "Workbuddy CN" : r === "codearts" ? "CodeArts" : "Workbuddy-AI";
 // provider badge: returns a tiny colored label for cross-provider accounts.
 const providerBadge = (a) => {
   const r = a && a.region;
@@ -1656,8 +1656,8 @@ function renderActivitySummary() {
   const creditCard = (label, accent, iconColor, remain, consume, expiring) =>
     `<article class="summary-card" style="--summary-accent:${accent}"><div class="summary-top"><span class="summary-label">${label}</span><span class="summary-icon"${iconColor ? ` style="color:${iconColor}"` : ""}>${coinIcon}</span></div><div class="expb2-row"><div class="expb2-lv">${money(remain)}</div><div class="expb2-rv" style="color:${accent}">${money(expiring)}</div><div class="expb2-lk">可用积分 · 今日消耗 ${money(consume)}</div><div class="expb2-rk">今日到期积分</div></div>${SC_WAVE}</article>`;
   box.innerHTML = `
-    ${creditCard("WorkBuddy-国内版", "var(--success-color)", "", cnRemain, cnConsume, cnExpiring)}
-    ${creditCard("WorkBuddy-国际版", "var(--primary-color)", "", intlRemain, intlConsume, intlExpiring)}
+    ${creditCard("WorkBuddy/CodeBuddy CN", "var(--success-color)", "", cnRemain, cnConsume, cnExpiring)}
+    ${creditCard("WorkBuddy/CodeBuddy", "var(--primary-color)", "", intlRemain, intlConsume, intlExpiring)}
     ${creditCard("CodeArts", "#00a8a0", "#00a8a0", caRemain, caConsume, caExpiring)}
     <article class="summary-card" style="--summary-accent: #8b5cf6"><div class="summary-top"><span class="summary-label">今日任务</span><span class="summary-icon violet"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/><path d="m9 16 2 2 4-4"/></svg></span></div><div class="expb2-row"><div class="expb2-lv">${taskDone} / ${taskTotal}</div><div class="expb2-rv" style="color:#8b5cf6">${auto} / ${active.length}</div><div class="expb2-lk">签到 / 活跃</div><div class="expb2-rk">自动领取</div></div>${SC_WAVE}</article>
     <article class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">待领取奖励</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3 2.7 5.5 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1-4.4-4.3 6.1-.9L12 3Z"/></svg></span></div><div class="expb2-row"><div class="expb2-lv">${todo}</div><div class="expb2-rv" style="color:var(--primary-color)">${todo > 0 ? "可领取" : "—"}</div><div class="expb2-lk">成长任务可领取</div><div class="expb2-rk">状态</div></div>${SC_WAVE}</article>`;
@@ -1701,7 +1701,7 @@ function renderAccountTable() {
     // 出口类型：CodeArts 只有一个出口，名字就叫 CodeArts，不给切换按钮。
     const productButtons = (a.region === "codearts")
       ? `<span class="prov-tag prov-ca">CodeArts</span>`
-      : [["workbuddy", "WB"], ["ide", "IDE"], ["vscode", "VSC"], ["cli", "CLI"]].map(([value, label]) =>
+      : [["workbuddy", "WB"], ["ide", "IDE"]].map(([value, label]) =>
           `<button class="btn small ${product === value ? "active" : ""}" data-product-switch="${value}" data-id="${a.id}">${label}</button>`).join("");
     return `<tr class="account-row" data-id="${a.id}">
       <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : (a.region === "codearts" ? "codearts" : "")}">${initials(a.nickname)}</div><div class="account-cell"><strong>${a.nickname}${providerBadge(a)}</strong><small>${a.provider} · UID ${a.uid}</small></div></div></td>
@@ -2657,14 +2657,14 @@ function renderModels() {
   document.getElementById("modelPlanBadge").textContent = modelCatalogLoaded
     ? (planText ? planText + (data.paid ? " · 付费" : " · 免费") : "—")
     : "—";
-  document.getElementById("modelListTitle").textContent = modelState.realm === "cn" ? "国内版模型" : (modelState.realm === "codearts" ? "CodeArts 模型" : "海外版模型");
+  document.getElementById("modelListTitle").textContent = modelState.realm === "cn" ? "Workbuddy CN 模型" : (modelState.realm === "codearts" ? "CodeArts 模型" : "Workbuddy-AI 模型");
   const all = data.models || [];
   const freeCount = all.filter((m) => m.creditsValue === 0 || m.freeTier || (m.promotions || []).some((p) => p.factor === 0)).length;
   const paidCount = all.filter((m) => m.creditsValue > 0).length;
   const proCount = all.filter((m) => m.proOnly).length;
   const promoCount = all.filter((m) => (m.promotions || []).length > 0).length;
   document.getElementById("modelSummary").innerHTML = `
-    <div class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">模型总数</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg></span></div><div class="summary-value">${all.length}</div><div class="summary-sub">${modelState.realm === "cn" ? "国内版可用模型" : "海外版可用模型"}</div>${SC_WAVE}</div>
+    <div class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">模型总数</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg></span></div><div class="summary-value">${all.length}</div><div class="summary-sub">${modelState.realm === "cn" ? "WorkBuddy/CodeBuddy CN 可用模型" : "WorkBuddy/CodeBuddy 可用模型"}</div>${SC_WAVE}</div>
     <div class="summary-card" style="--summary-accent: var(--success-color)"><div class="summary-top"><span class="summary-label">免费 / 限时免费</span><span class="summary-icon green"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg></span></div><div class="summary-value">${freeCount}</div><div class="summary-sub">积分为 0 或当前活动免费</div>${SC_WAVE}</div>
     <div class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">付费模型</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg></span></div><div class="summary-value">${paidCount}</div><div class="summary-sub">按积分倍率计费</div>${SC_WAVE}</div>
     <div class="summary-card" style="--summary-accent: #8b5cf6"><div class="summary-top"><span class="summary-label">Pro 专属</span><span class="summary-icon violet"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4Z"/></svg></span></div><div class="summary-value">${proCount}</div><div class="summary-sub">需 Pro 套餐解锁</div>${SC_WAVE}</div>
@@ -2717,7 +2717,7 @@ function openModelDrawer(id) {
   const plan = data.plan || "-";  // backend-reported only
   document.getElementById("modelDrawerAvatar").textContent = (m.name || "M").replace(/\s+/g, "").slice(0, 2).toUpperCase();
   document.getElementById("modelDrawerName").textContent = m.name;
-  document.getElementById("modelDrawerId").textContent = `${m.id} · ${modelState.realm === "cn" ? "国内版" : "海外版"}`;
+  document.getElementById("modelDrawerId").textContent = `${m.id} · ${modelState.realm === "cn" ? "WorkBuddy/CodeBuddy CN" : "WorkBuddy/CodeBuddy"}`;
   const access = modelAccess(m);
   const variant = (m.variant && m.variant.other) ? `${m.variant.role === "free" ? m.id : m.variant.other} ↔ ${m.variant.role === "paid" ? m.id : m.variant.other}` : "无";
   const tags = modelTagText(m);
@@ -3069,7 +3069,7 @@ function amProductButtons(a) {
     return '<span class="prov-tag prov-ca">CodeArts</span>';
   }
   const current = a.product || "workbuddy";
-  return [["workbuddy", "WB"], ["ide", "IDE"], ["vscode", "VSC"], ["cli", "CLI"]].map(([value, label]) =>
+  return [["workbuddy", "WB"], ["ide", "IDE"]].map(([value, label]) =>
     `<button class="btn small ${current === value ? "active" : ""}" data-product-switch="${value}" data-id="${amEscape(a.id)}">${label}</button>`).join("");
 }
 
@@ -3141,11 +3141,11 @@ function amCreditHistoryTable(a) {
 function amDailyCard(a) {
   if (a.checkin && a.checkin.supported) {
     const recent = a.checkin.recent || [];
-    return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">国内版签到</h3><div class="am-card-sub">每日登录积分</div></div><span class="badge ${a.checkin.done ? "badge-active" : "badge-plan"}">${a.checkin.done ? "今日已签到" : "今日未签到"}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">${a.checkin.done ? "已签到" : "未签到"}<small>今日</small></div><div class="am-credit-total">连签 ${a.checkin.streak} 天<br>每日 ${a.checkin.daily} 积分</div></div><div class="am-progress green"><i style="width:${Math.min(100, (a.checkin.streak || 0) / 7 * 100)}%"></i></div><div class="am-progress-meta"><span>连续签到</span><span>${recent.map((ok) => ok ? "✓" : "·").join(" ")}</span></div></div></div>`;
+    return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">WorkBuddy/CodeBuddy CN 签到</h3><div class="am-card-sub">每日登录积分</div></div><span class="badge ${a.checkin.done ? "badge-active" : "badge-plan"}">${a.checkin.done ? "今日已签到" : "今日未签到"}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">${a.checkin.done ? "已签到" : "未签到"}<small>今日</small></div><div class="am-credit-total">连签 ${a.checkin.streak} 天<br>每日 ${a.checkin.daily} 积分</div></div><div class="am-progress green"><i style="width:${Math.min(100, (a.checkin.streak || 0) / 7 * 100)}%"></i></div><div class="am-progress-meta"><span>连续签到</span><span>${recent.map((ok) => ok ? "✓" : "·").join(" ")}</span></div></div></div>`;
   }
   if (a.daily && a.daily.supported) {
     const recent = a.daily.recent || [];
-    return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">国际版每日活跃</h3><div class="am-card-sub">每日活跃奖励</div></div><span class="badge ${a.daily.lit ? "badge-active" : "badge-plan"}">${a.daily.lit ? "今日已点亮" : "今日未点亮"}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">+${a.daily.reward}<small>积分</small></div><div class="am-credit-total">连续 ${a.daily.streak} 天<br>次日到账</div></div><div class="am-progress green"><i style="width:${Math.min(100, (a.daily.streak || 0) / 7 * 100)}%"></i></div><div class="am-progress-meta"><span>连续点亮</span><span>${recent.map((ok) => ok ? "✓" : "·").join(" ")}</span></div></div></div>`;
+    return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">WorkBuddy/CodeBuddy 每日活跃</h3><div class="am-card-sub">每日活跃奖励</div></div><span class="badge ${a.daily.lit ? "badge-active" : "badge-plan"}">${a.daily.lit ? "今日已点亮" : "今日未点亮"}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">+${a.daily.reward}<small>积分</small></div><div class="am-credit-total">连续 ${a.daily.streak} 天<br>次日到账</div></div><div class="am-progress green"><i style="width:${Math.min(100, (a.daily.streak || 0) / 7 * 100)}%"></i></div><div class="am-progress-meta"><span>连续点亮</span><span>${recent.map((ok) => ok ? "✓" : "·").join(" ")}</span></div></div></div>`;
   }
   return '<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">每日任务</h3><div class="am-card-sub">签到 / 活跃</div></div></div><div class="am-card-body"><div class="am-empty">暂无每日任务数据</div></div></div>';
 }
@@ -3419,8 +3419,8 @@ function selectOAuthRealm(realm) {
 function oauthRealmMeta(realm) {
   if (realm === "codearts") return { label: "CodeArts", host: "codearts.huaweicloud.com" };
   return realm === "cn"
-    ? { label: "国内版", host: "copilot.tencent.com" }
-    : { label: "国际版", host: "www.workbuddy.ai" };
+    ? { label: "WorkBuddy/CodeBuddy CN", host: "copilot.tencent.com" }
+    : { label: "WorkBuddy/CodeBuddy", host: "www.workbuddy.ai" };
 }
 
 function oauthStepsWait(realm) {
@@ -3526,8 +3526,8 @@ async function openOAuthDialog() {
   modalAutoClose = false;
   document.getElementById("modalTitle").textContent = "添加账号（OAuth 授权）";
   document.getElementById("modalBody").innerHTML = `<div class="oauth-version-box"><div class="import-hint" style="margin:0 0 8px">选择要登录的 Provider：</div><div class="oauth-options">
-    <label class="oauth-option active" data-oauth-realm="cn"><input type="radio" name="oauthRealm" value="cn" checked><strong>WorkBuddy 国内版</strong> <small style="display:inline;margin-left:6px">（copilot.tencent.com）</small></label>
-    <label class="oauth-option" data-oauth-realm="intl"><input type="radio" name="oauthRealm" value="intl"><strong>WorkBuddy 国际版</strong> <small style="display:inline;margin-left:6px">（www.workbuddy.ai）</small></label>
+    <label class="oauth-option active" data-oauth-realm="cn"><input type="radio" name="oauthRealm" value="cn" checked><strong>WorkBuddy/CodeBuddy CN</strong> <small style="display:inline;margin-left:6px">（copilot.tencent.com）</small></label>
+    <label class="oauth-option" data-oauth-realm="intl"><input type="radio" name="oauthRealm" value="intl"><strong>WorkBuddy/CodeBuddy</strong> <small style="display:inline;margin-left:6px">（www.workbuddy.ai）</small></label>
     <label class="oauth-option" data-oauth-realm="codearts"><input type="radio" name="oauthRealm" value="codearts"><strong>CodeArts</strong> <small style="display:inline;margin-left:6px">（华为云 · 盘古助手，PKCE+DPoP）</small></label>
   </div></div><div id="oauthSteps"></div>`;
   document.querySelectorAll("[data-oauth-realm]").forEach((btn) => btn.addEventListener("click", async () => {
@@ -4113,16 +4113,16 @@ document.getElementById("checkinAllBtn").addEventListener("click", () => {
   // Only WorkBuddy 国内版 accounts — CodeArts signs per-account from its own
   // row (no cross-provider batch). Count only cn so the prompt matches reality.
   const pending = accounts.filter((a) => a.region === "cn" && a.checkin.supported && !a.checkin.done);
-  if (!pending.length) { toast("无需签到", "国内版账号今天都已签到"); return; }
-  openConfirm("批量签到", `将为 ${pending.length} 个国内版账号签到（CodeArts 请在各自账号行单独签到），是否继续？`, () => {
+  if (!pending.length) { toast("无需签到", "WorkBuddy/CodeBuddy CN 账号今天都已签到"); return; }
+  openConfirm("批量签到", `将为 ${pending.length} 个 WorkBuddy/CodeBuddy CN 账号签到（CodeArts 请在各自账号行单独签到），是否继续？`, () => {
     runBatchActivity("checkin").catch((err) => toast("批量签到失败", err.message || String(err)));
   });
 });
 
 function batchDaily() {
   const pending = accounts.filter((a) => a.daily && a.daily.supported && !a.daily.lit);
-  if (!pending.length) { toast("无需点亮", "国际版账号今天都已点亮"); return; }
-  openConfirm("批量点亮每日活跃", `将为 ${pending.length} 个国际版账号发送活跃报告，奖励次日到账，是否继续？`, () => {
+  if (!pending.length) { toast("无需点亮", "WorkBuddy/CodeBuddy 账号今天都已点亮"); return; }
+  openConfirm("批量点亮每日活跃", `将为 ${pending.length} 个 WorkBuddy/CodeBuddy 账号发送活跃报告，奖励次日到账，是否继续？`, () => {
     runBatchActivity("daily").catch((err) => toast("批量点亮失败", err.message || String(err)));
   });
 }

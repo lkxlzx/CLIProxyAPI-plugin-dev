@@ -39,3 +39,7 @@ Thumbs.db
 /reljobs.json
 /checks.json
 /rel.json
+
+# Local capture / analysis scratch — never commit (contains live tokens,
+# account ids and full request bodies).
+cap/

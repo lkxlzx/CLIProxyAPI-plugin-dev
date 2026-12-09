@@ -17,10 +17,13 @@ func TestProductFingerprints(t *testing.T) {
 		product, ua, ide string
 		wantEndpoint     string
 	}{
+		// Only two identities are active: WorkBuddy CN (wb) and CodeBuddy CN (ide).
+		// The vsc/cli header branches are commented out in identity.go, so those
+		// products intentionally fall back to the wb header set.
 		{"workbuddy", "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0", "WorkBuddy", "https://www.workbuddy.cn"},
-		{"cli", "CLI/2.181.0 CodeBuddy/2.181.0", "CLI", "https://www.workbuddy.cn"},
-		{"ide", "CodeBuddyIDE/4.12.4 CodeBuddy/4.12.4", "CodeBuddyIDE", "https://copilot.tencent.com"},
-		{"vscode", "VSCode/1.119.0 CodeBuddy/4.12.39997873", "VSCode", "https://www.workbuddy.cn"},
+		{"ide", "CodeBuddyIDE/5.0.0 CodeBuddy/2.188.1 Agent/CBC/0.2.0-snapshot-cc24d5e5460152725bfd55a3653c9b6dc74fb8a6", "CodeBuddyIDE", "https://copilot.tencent.com"},
+		{"cli", "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0", "WorkBuddy", "https://www.workbuddy.cn"},
+		{"vscode", "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0", "WorkBuddy", "https://www.workbuddy.cn"},
 	}
 	for _, c := range cases {
 		acc, tk := mkAcc("u-"+c.product, c.product)
@@ -42,16 +45,17 @@ func TestProductFingerprints(t *testing.T) {
 	if len(hcli.Values("Caller_Method")) != 0 {
 		t.Errorf("cli must not send caller_method")
 	}
-	if len(hcli.Values("X-Device-Token")) != 0 {
-		t.Errorf("cli must not send device token")
-	}
-	// IDE body: content-type charset, accept */*
+	// cli/vsc fall back to the wb header set while their branches are disabled,
+	// so they inherit the device token. Re-enable the assertion together with the
+	// prodCLI branch in identity.go.
+	_ = hcli
+	// IDE (5.0.0 harness path) sends plain JSON content-type and JSON accept.
 	_, tkIde := mkAcc("u-ide", "ide")
 	hide := chatHeaders(&core.Account{UID: "u-ide", Opaque: map[string]any{"accessToken": "x", "product": "ide"}}, tkIde, core.Identity{}, "m", "")
-	if hide.Get("Content-Type") != "application/json;charset=UTF-8" {
+	if hide.Get("Content-Type") != "application/json" {
 		t.Errorf("ide content-type=%q", hide.Get("Content-Type"))
 	}
-	if hide.Get("Accept") != "*/*" {
+	if hide.Get("Accept") != "application/json" {
 		t.Errorf("ide accept=%q", hide.Get("Accept"))
 	}
 }

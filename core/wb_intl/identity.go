@@ -172,36 +172,38 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 	}
 
 	switch product {
-	case prodVSCode:
-		h.Set("X-Agent-Intent", "craft")
-		h.Set("X-Agent-Type", "main")
-		h.Set("X-IDE-Type", "VSCode")
-		h.Set("X-IDE-Name", "VSCode")
-		h.Set("X-IDE-Version", vscodeIDEVersion)
-		h.Set("X-Product-Version", vscodeProductVersion)
-		h.Set("X-Env-ID", "production")
-		h.Set("User-Agent", productUA(product))
-		h.Set("Accept", "application/json, text/plain, */*")
-		h.Set("X-Requested-With", "XMLHttpRequest")
-		h.Set("Origin", "https://"+xDomain)
-		h.Set("Referer", "https://"+xDomain+"/")
-		h.Set("X-CodeBuddy-Request", "1")
-		h.Set("Accept-Language", acceptLanguage)
-		h.Set("X-Request-Trace-Id", wbUUIDv7())
-		h.Set("X-Conversation-ID", conversationID)
-		h.Set("X-Conversation-Request-ID", conversationRequestID)
-		h.Set("X-Conversation-Message-ID", messageID)
-		h.Set("X-Request-ID", conversationRequestID)
-		if strings.TrimSpace(model) != "" {
-			now := fmt.Sprintf("%d", time.Now().UnixMilli())
-			h.Set("X-Model-ID", strings.TrimSpace(model))
-			h.Set("monitor_promptPrepareStartTime", now)
-			h.Set("monitor_httpSendTime", now)
-		}
-		h.Set("X-Private-Data", "true") // INTL sets private-data=true
-		// No device token on intl.
-		applyWBTraceParent(h)
-
+	// case prodVSCode: disabled — only WorkBuddy (wb) and CodeBuddy (ide)
+	// are active. The VS Code plugin identity below is kept for reference.
+//	case prodVSCode:
+//		h.Set("X-Agent-Intent", "craft")
+//		h.Set("X-Agent-Type", "main")
+//		h.Set("X-IDE-Type", "VSCode")
+//		h.Set("X-IDE-Name", "VSCode")
+//		h.Set("X-IDE-Version", vscodeIDEVersion)
+//		h.Set("X-Product-Version", vscodeProductVersion)
+//		h.Set("X-Env-ID", "production")
+//		h.Set("User-Agent", productUA(product))
+//		h.Set("Accept", "application/json, text/plain, */*")
+//		h.Set("X-Requested-With", "XMLHttpRequest")
+//		h.Set("Origin", "https://"+xDomain)
+//		h.Set("Referer", "https://"+xDomain+"/")
+//		h.Set("X-CodeBuddy-Request", "1")
+//		h.Set("Accept-Language", acceptLanguage)
+//		h.Set("X-Request-Trace-Id", wbUUIDv7())
+//		h.Set("X-Conversation-ID", conversationID)
+//		h.Set("X-Conversation-Request-ID", conversationRequestID)
+//		h.Set("X-Conversation-Message-ID", messageID)
+//		h.Set("X-Request-ID", conversationRequestID)
+//		if strings.TrimSpace(model) != "" {
+//			now := fmt.Sprintf("%d", time.Now().UnixMilli())
+//			h.Set("X-Model-ID", strings.TrimSpace(model))
+//			h.Set("monitor_promptPrepareStartTime", now)
+//			h.Set("monitor_httpSendTime", now)
+//		}
+//		h.Set("X-Private-Data", "true") // INTL sets private-data=true
+//		// No device token on intl.
+//		applyWBTraceParent(h)
+//
 	case prodIDE:
 		ideVer := ideProductVersionIntl
 		h.Set("X-Agent-Intent", "craft")
@@ -232,25 +234,27 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		h.Set("X-Private-Data", "true")
 		applyWBTraceParent(h)
 
-	case prodCLI:
-		h.Set("X-Agent-Intent", "craft")
-		h.Set("X-Agent-Purpose", "conversation")
-		h.Set("X-Agent-Runtime", "local-agent")
-		h.Set("X-Agent-Type", "main")
-		h.Set("X-IDE-Type", "CLI")
-		h.Set("X-IDE-Name", "CLI")
-		h.Set("X-IDE-Version", cliVersionIntl)
-		h.Set("User-Agent", productUA(product))
-		h.Set("Accept", "application/json")
-		h.Set("X-Private-Data", "true") // INTL
-		h.Set("X-Conversation-ID", conversationID)
-		h.Set("X-Conversation-Request-ID", conversationRequestID)
-		h.Set("X-Root-Request-ID", conversationRequestID)
-		h.Set("X-Conversation-Message-ID", messageID)
-		h.Set("X-Request-ID", messageID)
-		applyWBStainless(h, true)
-		applyWBTraceCLI(h)
-
+	// case prodCLI: disabled — only WorkBuddy (wb) and CodeBuddy (ide)
+	// are active. The CLI identity below is kept for reference.
+//	case prodCLI:
+//		h.Set("X-Agent-Intent", "craft")
+//		h.Set("X-Agent-Purpose", "conversation")
+//		h.Set("X-Agent-Runtime", "local-agent")
+//		h.Set("X-Agent-Type", "main")
+//		h.Set("X-IDE-Type", "CLI")
+//		h.Set("X-IDE-Name", "CLI")
+//		h.Set("X-IDE-Version", cliVersionIntl)
+//		h.Set("User-Agent", productUA(product))
+//		h.Set("Accept", "application/json")
+//		h.Set("X-Private-Data", "true") // INTL
+//		h.Set("X-Conversation-ID", conversationID)
+//		h.Set("X-Conversation-Request-ID", conversationRequestID)
+//		h.Set("X-Root-Request-ID", conversationRequestID)
+//		h.Set("X-Conversation-Message-ID", messageID)
+//		h.Set("X-Request-ID", messageID)
+//		applyWBStainless(h, true)
+//		applyWBTraceCLI(h)
+//
 	default: // workbuddy desktop
 		h.Set("X-Agent-Intent", "craft")
 		h.Set("X-Agent-Purpose", "conversation")

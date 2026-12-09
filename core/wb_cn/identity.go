@@ -64,6 +64,23 @@ func wbUUIDv7() string {
 	return formatUUID(b)
 }
 
+// wbUUIDv4 returns a plain random UUID v4.
+//
+// The session id (X-Conversation-ID) uses v4, NOT v7: of 160 live main
+// requests only two conversation ids appear (one per session), both with
+// version nibble 4 and no time-ordered prefix (e.g. b96d4e3a-4a11-4...).
+// The v7 form is reserved for one-shot auxiliary requests. Request ids stay
+// on UUIDv7 — that time ordering is visible in the capture.
+func wbUUIDv4() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return formatUUID(b)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return formatUUID(b)
+}
+
 // deviceTokenOwner tracks the first uid seen using an imported real device
 // token. If the SAME imported token shows up under a DIFFERENT account, the two
 // logins would share one hardware device fingerprint (关联封号) — so we drop the
@@ -224,8 +241,9 @@ func applyWBTrace(h http.Header) {
 func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conversationID string) http.Header {
 	h := http.Header{}
 	if conversationID == "" {
-		// Official client uses a standard dashed UUIDv7 for the session id.
-		conversationID = wbUUIDv7()
+		// Session id is a plain UUIDv4 (see wbUUIDv4); it is created once per
+// conversation and reused for every turn in it.
+		conversationID = wbUUIDv4()
 	}
 	messageID := wbMessageID()
 	conversationRequestID := messageID // main-conversation: request id drives both
@@ -256,101 +274,111 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 	}
 
 	switch product {
-	case prodVSCode:
-		h.Set("X-Agent-Intent", "craft")
-		h.Set("X-Agent-Type", "main")
-		h.Set("X-IDE-Type", "VSCode")
-		h.Set("X-IDE-Name", "VSCode")
-		h.Set("X-IDE-Version", vscodeIDEVersion)
-		h.Set("X-Product-Version", vscodeProductVersion)
-		h.Set("X-Env-ID", "production")
-		h.Set("User-Agent", productUA(product))
-		h.Set("Accept", "application/json, text/plain, */*")
-		h.Set("X-Requested-With", "XMLHttpRequest")
-		h.Set("Origin", "https://"+xDomain)
-		h.Set("Referer", "https://"+xDomain+"/")
-		h.Set("X-CodeBuddy-Request", "1")
-		h.Set("Accept-Language", acceptLanguage)
-		h.Set("X-Request-Trace-Id", wbUUIDv7())
-		h.Set("X-Conversation-ID", conversationID)
-		h.Set("X-Conversation-Request-ID", conversationRequestID)
-		h.Set("X-Conversation-Message-ID", messageID)
-		h.Set("X-Request-ID", conversationRequestID)
-		if strings.TrimSpace(model) != "" {
-			now := fmt.Sprintf("%d", time.Now().UnixMilli())
-			h.Set("X-Model-ID", strings.TrimSpace(model))
-			h.Set("monitor_promptPrepareStartTime", now)
-			h.Set("monitor_httpSendTime", now)
-		}
-		// CN VSCode: X-Private-Data only for intl; enterprise skips device token.
-		if enterpriseID == "" {
-			if dt := wbDeviceToken(acc, t); dt != "" {
-				h.Set("X-Device-Token", dt)
-			} else {
-				h.Set("X-Device-Token-Error", "sdk_not_initialized")
-			}
-		}
-		applyWBTraceParent(h) // vscode uses b3 with parent
-
+	// case prodVSCode: disabled — only WorkBuddy CN (wb) and CodeBuddy CN (ide)
+	// are active. The VS Code plugin identity below is kept for reference.
+//	case prodVSCode:
+//		h.Set("X-Agent-Intent", "craft")
+//		h.Set("X-Agent-Type", "main")
+//		h.Set("X-IDE-Type", "VSCode")
+//		h.Set("X-IDE-Name", "VSCode")
+//		h.Set("X-IDE-Version", vscodeIDEVersion)
+//		h.Set("X-Product-Version", vscodeProductVersion)
+//		h.Set("X-Env-ID", "production")
+//		h.Set("User-Agent", productUA(product))
+//		h.Set("Accept", "application/json, text/plain, */*")
+//		h.Set("X-Requested-With", "XMLHttpRequest")
+//		h.Set("Origin", "https://"+xDomain)
+//		h.Set("Referer", "https://"+xDomain+"/")
+//		h.Set("X-CodeBuddy-Request", "1")
+//		h.Set("Accept-Language", acceptLanguage)
+//		h.Set("X-Request-Trace-Id", wbUUIDv7())
+//		h.Set("X-Conversation-ID", conversationID)
+//		h.Set("X-Conversation-Request-ID", conversationRequestID)
+//		h.Set("X-Conversation-Message-ID", messageID)
+//		h.Set("X-Request-ID", conversationRequestID)
+//		if strings.TrimSpace(model) != "" {
+//			now := fmt.Sprintf("%d", time.Now().UnixMilli())
+//			h.Set("X-Model-ID", strings.TrimSpace(model))
+//			h.Set("monitor_promptPrepareStartTime", now)
+//			h.Set("monitor_httpSendTime", now)
+//		}
+//		// CN VSCode: X-Private-Data only for intl; enterprise skips device token.
+//		if enterpriseID == "" {
+//			if dt := wbDeviceToken(acc, t); dt != "" {
+//				h.Set("X-Device-Token", dt)
+//			} else {
+//				h.Set("X-Device-Token-Error", "sdk_not_initialized")
+//			}
+//		}
+//		applyWBTraceParent(h) // vscode uses b3 with parent
+//
 	case prodIDE:
-		ideVer := ideProductVersionCN
-		h.Set("X-Agent-Intent", "craft")
-		h.Set("X-Agent-Type", "main")
-		h.Set("X-IDE-Type", ideIDEType)
-		h.Set("X-IDE-Name", ideIDEType)
-		h.Set("X-IDE-Version", ideVer)
-		h.Set("X-Product-Version", ideVer)
-		h.Set("X-Env-ID", "production")
-		h.Set("User-Agent", productUA(product))
-		h.Set("Content-Type", "application/json;charset=UTF-8")
-		h.Set("Accept", "*/*")
-		h.Set("Accept-Language", "*")
-		h.Set("Accept-Encoding", "br, gzip, deflate")
-		h.Set("Sec-Fetch-Mode", "cors")
-		h.Set("X-Requested-With", "XMLHttpRequest")
-		h.Set("X-Request-Trace-Id", wbUUIDv7())
-		h.Set("X-Conversation-ID", conversationID)
-		h.Set("X-Conversation-Request-ID", conversationRequestID)
-		h.Set("X-Conversation-Message-ID", messageID)
-		h.Set("X-Request-ID", conversationRequestID)
-		if strings.TrimSpace(model) != "" {
-			now := fmt.Sprintf("%d", time.Now().UnixMilli())
-			h.Set("X-Model-ID", strings.TrimSpace(model))
-			h.Set("monitor_promptPrepareStartTime", now)
-			h.Set("monitor_httpSendTime", now)
-		}
-		if enterpriseID == "" {
-			if dt := wbDeviceToken(acc, t); dt != "" {
-				h.Set("X-Device-Token", dt)
-			} else {
-				h.Set("X-Device-Token-Error", "sdk_not_initialized")
-			}
-		}
-		applyWBTraceParent(h) // ide uses b3 with parent
-
-	case prodCLI:
+		// CodeBuddyIDE 5.0.0 model traffic — the harness (agent-harness 2.188.1)
+		// posts directly to copilot.tencent.com/v2/chat/completions through its
+		// axios->fetch adapter. Header set and values are pinned to the live
+		// capture of 19/19 identical main-conversation requests (2026-12-08).
+		h.Set("Content-Type", "application/json")
+		h.Set("Accept", "application/json")
+		h.Set("User-Agent", ideUAComplete)
+		h.Set("X-Agent-Core", "agent-cli")
 		h.Set("X-Agent-Intent", "craft")
 		h.Set("X-Agent-Purpose", "conversation")
-		h.Set("X-Agent-Runtime", "local-agent")
+		h.Set("X-Agent-Runtime", "other")
 		h.Set("X-Agent-Type", "main")
-		h.Set("X-IDE-Type", "CLI")
-		h.Set("X-IDE-Name", "CLI")
-		h.Set("X-IDE-Version", cliVersionCN)
-		h.Set("User-Agent", productUA(product))
-		h.Set("Accept", "application/json")
-		if enterpriseID != "" {
-			h.Set("X-Private-Data", "true")
-		} else {
-			h.Set("X-Private-Data", "false")
-		}
+		h.Set("X-Auth-Method", "bearer")
+		h.Set("X-Private-Data", "true")
+		h.Set("X-IDE-Type", ideIDEType)
+		h.Set("X-IDE-Name", ideIDEType)
+		h.Set("X-IDE-Version", ideProductVersionCN)
+		// The harness always emits the feature-module header, even empty.
+		h.Set("X-Feature-Module", "")
+		h.Set("X-Requested-With", "XMLHttpRequest")
+		h.Set("X-Userinfo", wbUserinfo(uid))
+		// request-id mirrors the conversation message id on this path, and
+		// root-request-id mirrors the conversation request id.
 		h.Set("X-Conversation-ID", conversationID)
 		h.Set("X-Conversation-Request-ID", conversationRequestID)
-		h.Set("X-Root-Request-ID", conversationRequestID)
 		h.Set("X-Conversation-Message-ID", messageID)
 		h.Set("X-Request-ID", messageID)
-		applyWBStainless(h, true) // CLI includes X-Stainless-Timeout
-		applyWBTraceCLI(h)        // CLI: traceparent + b3 + parent
+		h.Set("X-Root-Request-ID", conversationRequestID)
+		if enterpriseID == "" {
+			if dt := wbDeviceToken(acc, t); dt != "" {
+				h.Set("X-Device-Token", dt)
+				// The live capture carries a token AND a non-fatal error code.
+				h.Set("X-Device-Token-Error", deviceTokenErrorCode)
+			} else {
+				h.Set("X-Device-Token-Error", "sdk_not_initialized")
+			}
+		}
+		applyIDETrace(h, conversationID, conversationRequestID)
+		applyIDEStainless(h)
+		_ = model // model travels in the body only on this path
 
+	// case prodCLI: disabled — only WorkBuddy CN (wb) and CodeBuddy CN (ide)
+	// are active. The CLI identity below is kept for reference.
+//	case prodCLI:
+//		h.Set("X-Agent-Intent", "craft")
+//		h.Set("X-Agent-Purpose", "conversation")
+//		h.Set("X-Agent-Runtime", "local-agent")
+//		h.Set("X-Agent-Type", "main")
+//		h.Set("X-IDE-Type", "CLI")
+//		h.Set("X-IDE-Name", "CLI")
+//		h.Set("X-IDE-Version", cliVersionCN)
+//		h.Set("User-Agent", productUA(product))
+//		h.Set("Accept", "application/json")
+//		if enterpriseID != "" {
+//			h.Set("X-Private-Data", "true")
+//		} else {
+//			h.Set("X-Private-Data", "false")
+//		}
+//		h.Set("X-Conversation-ID", conversationID)
+//		h.Set("X-Conversation-Request-ID", conversationRequestID)
+//		h.Set("X-Root-Request-ID", conversationRequestID)
+//		h.Set("X-Conversation-Message-ID", messageID)
+//		h.Set("X-Request-ID", messageID)
+//		applyWBStainless(h, true) // CLI includes X-Stainless-Timeout
+//		applyWBTraceCLI(h)        // CLI: traceparent + b3 + parent
+//
 	default: // prodWorkBuddy desktop — header set pinned to the 2026-12-07 capture
 		// Exactly 28 headers on the wire; named/valued as the official 5.12.3 build.
 		h.Set("Accept", "application/json")
@@ -382,6 +410,52 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		applyWBTrace(h)
 	}
 	return h
+}
+
+// applyIDETrace sets the CodeBuddyIDE 5.0.0 trace family. The live capture shows
+// b3, traceparent and X-B3-* all derived from ONE trace/span pair:
+//
+//	b3:          <trace>-<span>-1-<parent>
+//	traceparent: 00-<trace>-<span>-01
+//	x-b3-traceid = x-trace-id
+//
+// baggage carries intent + session + conversation-request ids.
+//
+// The trace id is NOT a UUIDv7: live capture of 146 main requests shows a flat
+// 32-hex random value with no time-ordered prefix (e.g. 4daa42886aa8eb02...),
+// unlike x-request-id which does carry the UUIDv7 prefix. Deriving the trace
+// from wbMessageID() would leak a timestamp into this field.
+func applyIDETrace(h http.Header, conversationID, conversationRequestID string) {
+	trace := wbRandomHex(16)
+	span := wbRandomHex(8)
+	parent := wbRandomHex(8)
+	h.Set("X-Trace-ID", trace)
+	h.Set("X-B3-TraceId", trace)
+	h.Set("X-B3-SpanId", span)
+	h.Set("X-B3-ParentSpanId", parent)
+	h.Set("X-B3-Sampled", "1")
+	h.Set("traceparent", "00-"+trace+"-"+span+"-01")
+	h.Set("b3", trace+"-"+span+"-1-"+parent)
+	h.Set("baggage", "x-agent-intent=craft,codebuddy.session_id="+conversationID+
+		",codebuddy.conversation_request_id="+conversationRequestID)
+}
+
+// applyIDEStainless sets the OpenAI Node SDK stainless profile reported by the
+// CodeBuddyIDE 5.0.0 harness runtime (SDK 7.39.0 on node v26.3.0).
+func applyIDEStainless(h http.Header) {
+	h.Set("X-Stainless-Lang", "js")
+	h.Set("X-Stainless-Package-Version", ideOpenAISDKPackageVersion)
+	h.Set("X-Stainless-OS", wbStainlessOS())
+	h.Set("X-Stainless-Arch", wbStainlessArch())
+	h.Set("X-Stainless-Runtime", "node")
+	h.Set("X-Stainless-Runtime-Version", ideOpenAISDKRuntimeVersion)
+	h.Set("X-Stainless-Retry-Count", "0")
+}
+
+// wbUserinfo builds the base64 JSON identity blob the IDE sends as X-Userinfo.
+func wbUserinfo(uid string) string {
+	raw := fmt.Sprintf(`{"uin":%q,"token_source":"bearer"}`, uid)
+	return base64.StdEncoding.EncodeToString([]byte(raw))
 }
 
 // applyWBTraceParent sets the vscode/ide trace family (b3 with parent span).
