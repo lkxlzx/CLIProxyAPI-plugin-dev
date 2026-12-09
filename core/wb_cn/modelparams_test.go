@@ -1,6 +1,7 @@
 package wb_cn
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -208,20 +209,32 @@ func TestMessageIDIsV7(t *testing.T) {
 	}
 }
 
-// The trace id must be flat random hex, not a UUIDv7 derivative.
+// The trace id must be flat random hex, not a UUIDv7 derivative, and it is
+// scoped per interaction: one interaction reuses its trace, consecutive
+// interactions differ.
 func TestTraceIDNotTimestamped(t *testing.T) {
-	seen := map[string]bool{}
+	const conv = "00000000-0000-4000-8000-000000000000"
+	prev := ""
 	for i := 0; i < 20; i++ {
+		reqID := fmt.Sprintf("req-%d", i)
 		h := http.Header{}
-		applyIDETrace(h, "00000000-0000-4000-8000-000000000000", "aaaa")
+		applyIDETrace(h, conv, reqID)
 		tr := h.Get("X-Trace-ID")
 		if len(tr) != 32 {
 			t.Fatalf("trace id %q wrong length", tr)
 		}
-		// A UUIDv7 prefix advances with wall clock; random hex must not be monotonic.
-		if seen[tr] {
-			t.Fatalf("trace id reused: %s", tr)
+
+		// Same interaction must reuse the trace (per-interaction scope).
+		h2 := http.Header{}
+		applyIDETrace(h2, conv, reqID)
+		if h2.Get("X-Trace-ID") != tr {
+			t.Fatalf("trace not stable within interaction %s", reqID)
 		}
-		seen[tr] = true
+
+		// A fresh interaction must get a different trace.
+		if prev != "" && prev == tr {
+			t.Fatalf("consecutive interactions share a trace: %s", tr)
+		}
+		prev = tr
 	}
 }
