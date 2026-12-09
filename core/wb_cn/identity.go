@@ -307,6 +307,54 @@ var (
 	traceCache = map[string]wbTracePair{}
 )
 
+// --- IDE (CodeBuddy CN) interaction-scoped trace ---
+//
+// The IDE scopes trace/parent to ONE USER INTERACTION, not to the whole
+// conversation. Verified on 157 main-conversation requests covering 45 user
+// inputs (2026-12-08..09):
+//
+//	conv-request-id -> trace            1:1  (45 groups, exactly one trace each)
+//	trace           -> conv-request-id  1:1
+//	x-root-request-id == conv-request-id     158/158
+//	per-group request counts: 1..18 (one prompt can drive 18 tool-loop calls)
+//
+// The harness agrees: AgentRunInterceptor.intercept bails out when
+// session.traceId already exists, and it starts a span named
+// SPAN_NAME_INTERACTION. Every model call inside one prompt therefore shares
+// the trace/parent pair, and the next prompt gets a fresh one.
+//
+// Keying on conversationRequestID (not conversationID) reproduces that: one
+// conversation holds many interactions, each with its own trace.
+type ideTracePair struct{ trace, parent string }
+
+var (
+	ideTraceMu    sync.Mutex
+	ideTraceCache = map[string]ideTracePair{}
+)
+
+// ideInteractionTrace returns the trace/parent pair for one user interaction,
+// minting and caching it on first use. Bounded like the wb cache: dropping the
+// whole map once it grows past a long session's worth of prompts keeps memory
+// flat, and only costs a new trace for interactions already finished.
+func ideInteractionTrace(conversationRequestID string) ideTracePair {
+	ideTraceMu.Lock()
+	defer ideTraceMu.Unlock()
+	if e, ok := ideTraceCache[conversationRequestID]; ok {
+		return e
+	}
+	if len(ideTraceCache) > 512 {
+		for k := range ideTraceCache {
+			delete(ideTraceCache, k)
+		}
+	}
+	e := ideTracePair{
+		trace:  wbRandomHex(16),
+		parent: wbRandomHex(8),
+	}
+	ideTraceCache[conversationRequestID] = e
+	return e
+}
+
 // applyWBTrace sets the trace family for the workbuddy desktop product.
 // trace+parent are per-conversation, span is per-request.
 func applyWBTrace(h http.Header, conversationID string) {
@@ -528,16 +576,17 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 // unlike x-request-id which does carry the UUIDv7 prefix. Deriving the trace
 // from wbMessageID() would leak a timestamp into this field.
 func applyIDETrace(h http.Header, conversationID, conversationRequestID string) {
-	trace := wbRandomHex(16)
+	// trace+parent are per USER INTERACTION (keyed on conversationRequestID),
+	// span is per request. See ideInteractionTrace for the capture evidence.
+	e := ideInteractionTrace(conversationRequestID)
 	span := wbRandomHex(8)
-	parent := wbRandomHex(8)
-	h.Set("X-Trace-ID", trace)
-	h.Set("X-B3-TraceId", trace)
+	h.Set("X-Trace-ID", e.trace)
+	h.Set("X-B3-TraceId", e.trace)
 	h.Set("X-B3-SpanId", span)
-	h.Set("X-B3-ParentSpanId", parent)
+	h.Set("X-B3-ParentSpanId", e.parent)
 	h.Set("X-B3-Sampled", "1")
-	h.Set("traceparent", "00-"+trace+"-"+span+"-01")
-	h.Set("b3", trace+"-"+span+"-1-"+parent)
+	h.Set("traceparent", "00-"+e.trace+"-"+span+"-01")
+	h.Set("b3", e.trace+"-"+span+"-1-"+e.parent)
 	h.Set("baggage", "x-agent-intent=craft,codebuddy.session_id="+conversationID+
 		",codebuddy.conversation_request_id="+conversationRequestID)
 }
