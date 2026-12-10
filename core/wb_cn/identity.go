@@ -173,6 +173,23 @@ func wbExpand(seed, label string, n int) []byte {
 // byte-identical token; the next window re-encrypts the whole body.
 const wbTokenWindowSeconds = 300
 
+// Token minting drift: the SDK stamps the token 100–120 s after the window
+// starts. Measured offsets (2026-12-10, 6 distinct tokens): 108.1, 108.4,
+// 115.8, 116.2, 116.5, 116.8 s.
+const (
+	wbTokenDriftMinSeconds = 100
+	wbTokenDriftMaxSeconds = 120
+)
+
+// wbTokenDriftSeconds returns this window's minting lag, derived from the
+// window seed so it is stable for the whole window (a cached token must report
+// the same instant on every request) while varying between windows.
+func wbTokenDriftSeconds(windowSeed string) int64 {
+	h := sha256.Sum256([]byte(windowSeed + "|drift"))
+	span := int64(wbTokenDriftMaxSeconds - wbTokenDriftMinSeconds + 1)
+	return int64(wbTokenDriftMinSeconds) + int64(h[0])%span
+}
+
 // wbSyntheticDeviceToken builds a structurally valid v3 token for an account.
 //
 // Rotation model (matches the capture):
@@ -182,6 +199,14 @@ const wbTokenWindowSeconds = 300
 //
 // The seed therefore mixes the account with the window index, so the filler and
 // the segment length both change across windows while staying stable within one.
+//
+// Timestamp drift: the real SDK mints the token 100–120 s AFTER the window
+// starts, not at the boundary. Offsets measured over 6 distinct tokens
+// (2026-12-10) were 108.1 / 108.4 / 115.8 / 116.2 / 116.5 / 116.8 s — a small
+// spread that never resets to zero. The drift is derived from the window seed,
+// so one window always reports the same instant, which is exactly what a cached
+// token looks like on the wire (the server mints it once and the client reuses
+// it for every request in that window).
 func wbSyntheticDeviceToken(seed string) string {
 	window := time.Now().Unix() / wbTokenWindowSeconds
 	windowSeed := fmt.Sprintf("%s|w%d", seed, window)
@@ -201,10 +226,10 @@ func wbSyntheticDeviceToken(seed string) string {
 	// Bytes 0..2 stay zero; byte 3 is the low byte of version(=1) and the high
 	// byte of the 48-bit millisecond timestamp. Writing the 6-byte timestamp at
 	// offset 3 reproduces both fields at once, exactly like the real payload.
-	// The stamp is pinned to the WINDOW START, matching a token that is minted
-	// once and reused — the capture shows the embedded time running 0–19 s
-	// behind the request that carries it.
-	ms := uint64(time.Now().Unix() / wbTokenWindowSeconds * wbTokenWindowSeconds * 1000)
+	// The stamp sits wbTokenDriftSeconds past the window start, matching the
+	// observed 100–120 s minting lag.
+	ms := uint64((time.Now().Unix()/wbTokenWindowSeconds*wbTokenWindowSeconds+
+		wbTokenDriftSeconds(windowSeed))*1000)
 	for i := 0; i < 6; i++ {
 		seg0[3+i] = byte(ms >> (8 * (5 - i)))
 	}

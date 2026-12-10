@@ -4,6 +4,7 @@ package wb_cn
 // 2026-12-08 / 2026-12-09 captures. See WorkBuddy-动态ID算法逆向报告.md.
 
 import (
+	"fmt"
 	"encoding/base64"
 	"strings"
 	"testing"
@@ -133,5 +134,48 @@ func TestSessionIDsDistinct(t *testing.T) {
 	t3, p3 := wbSessionIDs("01a25d4e060772408048182a1c9b2c03")
 	if t3 == trace || p3 == parent {
 		t.Error("a new interaction must not reuse the previous trace/parent")
+	}
+}
+
+// The token's embedded timestamp sits 100–120 s past its window start, and the
+// offset is stable for a whole window (a cached token reports one instant).
+func TestDeviceTokenDriftWindow(t *testing.T) {
+	const seed = "workbuddy-cn|drift-test"
+	tok := wbSyntheticDeviceToken(seed)
+	seg0, _, _ := decodeV3(t, tok)
+
+	ms := int64(0)
+	for i := 0; i < 6; i++ {
+		ms = ms<<8 | int64(seg0[3+i])
+	}
+	// The stamped instant is windowStart + drift, so the window it belongs to is
+	// the one whose start is 100..120 s earlier — derive it from the stamp minus
+	// the drift, not from ms itself (ms can sit past a boundary).
+	stampSec := ms / 1000
+	windowStart := (stampSec - int64(wbTokenDriftMinSeconds)) / int64(wbTokenWindowSeconds) *
+		int64(wbTokenWindowSeconds)
+	offset := stampSec - windowStart
+
+	if offset < wbTokenDriftMinSeconds || offset > wbTokenDriftMaxSeconds {
+		t.Errorf("drift = %ds, want %d..%d", offset, wbTokenDriftMinSeconds, wbTokenDriftMaxSeconds)
+	}
+
+	// Same window → identical token (cached).
+	if again := wbSyntheticDeviceToken(seed); again != tok {
+		t.Error("token must be byte-identical within one window")
+	}
+
+	// Drift is deterministic per window, so different windows spread out.
+	seen := map[int64]bool{}
+	for w := 0; w < 64; w++ {
+		seen[wbTokenDriftSeconds(fmt.Sprintf("%s|w%d", seed, w))] = true
+	}
+	if len(seen) < 5 {
+		t.Errorf("drift barely varies across windows: %d distinct values in 64", len(seen))
+	}
+	for v := range seen {
+		if v < wbTokenDriftMinSeconds || v > wbTokenDriftMaxSeconds {
+			t.Errorf("drift out of range: %d", v)
+		}
 	}
 }
