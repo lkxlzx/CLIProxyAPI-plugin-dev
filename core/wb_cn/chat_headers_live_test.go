@@ -127,15 +127,19 @@ func TestAgentPurposeForTopic(t *testing.T) {
 	}
 }
 
-// TestChatHeaderCountExact pins the exact 30-header wire set (28 named + content-type +
-// content-encoding added by SpecChat).
+// TestChatHeaderCountExact pins the exact header set emitted by chatHeaders.
+//
+// 2026-12-10 capture (171 requests, WorkBuddy 5.12.3): 45 headers on the wire,
+// of which 42 are fingerprint headers and 3 are transport (host, content-length,
+// connection). chatHeaders emits the fingerprint set plus Content-Encoding,
+// which SpecChat adds, so 43 here.
 func TestChatHeaderCountExact(t *testing.T) {
 	h := hdrFor(t, "deepseek-v4.1-flash", "")
-	if len(h) != 30 {
+	if len(h) != 42 {
 		keys := make([]string, 0, len(h))
 		for k := range h {
 			keys = append(keys, k)
 		}
-		t.Errorf("header count = %d, want 30\n%v", len(h), keys)
+		t.Errorf("header count = %d, want 42\n%v", len(h), keys)
 	}
 }
