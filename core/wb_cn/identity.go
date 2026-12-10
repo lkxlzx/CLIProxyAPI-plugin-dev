@@ -580,7 +580,11 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		h.Set("X-Conversation-Request-ID", conversationRequestID)
 		h.Set("X-Conversation-Message-ID", messageID)
 		h.Set("X-Request-ID", messageID)
-		h.Set("X-Root-Request-ID", conversationRequestID)
+		// The title-generation call omits root-request-id: 2/2 in the 2026-12-09
+		// IDE capture, the same rule the WorkBuddy desktop outlet follows.
+		if !isTopicPurpose(agentPurpose(model)) {
+			h.Set("X-Root-Request-ID", conversationRequestID)
+		}
 		if enterpriseID == "" {
 			if dt := wbDeviceToken(acc, t); dt != "" {
 				h.Set("X-Device-Token", dt)

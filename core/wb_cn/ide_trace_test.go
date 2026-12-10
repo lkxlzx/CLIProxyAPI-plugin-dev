@@ -12,6 +12,8 @@ package wb_cn
 import (
 	"net/http"
 	"testing"
+
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 )
 
 // All model calls inside one prompt share trace and parent.
@@ -101,5 +103,23 @@ func TestIDEBaggageContent(t *testing.T) {
 		"codebuddy.conversation_request_id=req-abc"
 	if got := h.Get("baggage"); got != want {
 		t.Errorf("baggage=%q want %q", got, want)
+	}
+}
+
+// The IDE title-generation call omits X-Root-Request-Id, matching WorkBuddy.
+// Captured 2/2 on the 2026-12-09 IDE traffic.
+func TestIDERootRequestIDOmittedForTopic(t *testing.T) {
+	acc := &core.Account{UID: "u", Domain: "www.codebuddy.cn"}
+	tk := credTokens{AccessToken: "tok", Product: "ide"}
+
+	conv := chatHeaders(acc, tk, core.Identity{}, "deepseek-v4.1-flash", "c", "r")
+	if conv.Get("X-Root-Request-ID") == "" {
+		t.Error("normal conversation must send X-Root-Request-ID")
+	}
+
+	topic := chatHeaders(acc, tk, core.Identity{}, "wb-lite", "c", "r")
+	if topic.Get("X-Root-Request-ID") != "" {
+		t.Errorf("title-generation call must omit X-Root-Request-ID, got %q",
+			topic.Get("X-Root-Request-ID"))
 	}
 }
