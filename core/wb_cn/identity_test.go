@@ -19,7 +19,7 @@ func TestChatHeaderFingerprint(t *testing.T) {
 		Opaque:   map[string]any{"accessToken": "eyJ.test.tok", "enterpriseId": ""},
 	}
 	tk, _ := tokensOf(acc)
-	h := chatHeaders(acc, tk, core.Identity{}, "hy4std", "", "")
+	h := chatHeaders(acc, tk, core.Identity{}, "hy4std", "", "", "conversation")
 
 	// Exact values observed on the wire.
 	want := map[string]string{
@@ -129,7 +129,7 @@ func TestChatHeaderCount(t *testing.T) {
 		Opaque:   map[string]any{"accessToken": "eyJ.test.tok"},
 	}
 	tk, _ := tokensOf(acc)
-	h := chatHeaders(acc, tk, core.Identity{}, "m", "", "")
+	h := chatHeaders(acc, tk, core.Identity{}, "m", "", "", "")
 	n := len(h)
 	// 2026-12-10 capture: 42 fingerprint headers (45 on the wire counting
 	// host/content-length/connection). Optional device token can add one.

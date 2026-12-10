@@ -30,8 +30,8 @@ func TestFullFingerprintIsolation(t *testing.T) {
 
 	// Per-request ids: two requests from the SAME account must have DIFFERENT
 	// message/request/trace ids (not a fixed per-account value).
-	h1 := chatHeaders(a1, t1, core.Identity{}, "m", "", "")
-	h2 := chatHeaders(a1, t1, core.Identity{}, "m", "", "")
+	h1 := chatHeaders(a1, t1, core.Identity{}, "m", "", "", "")
+	h2 := chatHeaders(a1, t1, core.Identity{}, "m", "", "", "")
 	for _, k := range []string{
 		"X-Conversation-Message-Id", "X-Request-Id", "X-Conversation-Request-Id",
 		"X-Trace-Id", "X-B3-Traceid", "X-B3-Spanid", "X-B3-Parentspanid",
@@ -43,8 +43,8 @@ func TestFullFingerprintIsolation(t *testing.T) {
 	}
 
 	// Cross-account: per-request ids must also never match (fresh random).
-	ha := chatHeaders(a1, t1, core.Identity{}, "m", "", "")
-	hb := chatHeaders(a2, t2, core.Identity{}, "m", "", "")
+	ha := chatHeaders(a1, t1, core.Identity{}, "m", "", "", "")
+	hb := chatHeaders(a2, t2, core.Identity{}, "m", "", "", "")
 	if ha.Get("X-Request-Id") == hb.Get("X-Request-Id") {
 		t.Error("request id collides across accounts")
 	}

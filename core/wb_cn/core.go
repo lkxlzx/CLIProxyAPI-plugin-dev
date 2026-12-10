@@ -176,7 +176,15 @@ func (c Core) specChat(acc *core.Account, body []byte, model string, stream bool
 	if gerr != nil {
 		return nil, gerr
 	}
-	h := chatHeaders(acc, t, id, model, convID, traceKey)
+	// Purpose is product-specific: WorkBuddy keys on the model, the IDE keys on
+	// the payload shape (both captured separately).
+	var purpose string
+	if normalizeProduct(product) == prodIDE {
+		purpose = idePurpose(chatBody)
+	} else {
+		purpose = wbDesktopPurpose(model)
+	}
+	h := chatHeaders(acc, t, id, model, convID, traceKey, purpose)
 	h.Set("Content-Encoding", "gzip")
 	baseURL, _ := chatEndpoint(product)
 	return &engine.RequestSpec{
@@ -266,7 +274,7 @@ func (Core) RefreshToken(acc *core.Account) error {
 		return fmt.Errorf("no refresh token")
 	}
 	id, _ := (Core{}).BuildIdentity(acc)
-	h := chatHeaders(acc, t, id, "", "", "")
+	h := chatHeaders(acc, t, id, "", "", "", "")
 	h.Set("X-Refresh-Token", t.RefreshToken)
 	h.Set("X-Auth-Refresh-Source", "plugin")
 	h.Set("X-CodeBuddy-Request", "1")

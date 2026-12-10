@@ -278,16 +278,70 @@ func agentPurpose(model string) string {
 	return "conversation"
 }
 
-// isTopicPurpose reports whether this request is the session-title generation
-// call. The desktop client omits X-Root-Request-ID on it (2/2 captured).
-func isTopicPurpose(purpose string) bool {
+// wbDesktopPurpose classifies a WorkBuddy desktop request. The title-generation
+// call is the only one that uses model "wb-lite" (2/2 on 2026-12-10).
+func wbDesktopPurpose(model string) string {
+	return agentPurpose(model)
+}
+
+// idePurpose classifies a CodeBuddy IDE request from the payload.
+//
+// The IDE does NOT switch models for title generation — both captured topic
+// requests used deepseek-v4.1-flash, the same model as normal turns. The
+// distinguishing feature is the payload: a topic call is ~3KB with a single
+// <session>…</session> user message, while a real turn is >100KB and carries
+// the system-reminder / memory-context preamble.
+func idePurpose(body map[string]any) string {
+	msgs, _ := body["messages"].([]any)
+	// A title request has exactly one system + one user message.
+	if len(msgs) != 2 {
+		return "conversation"
+	}
+	user, _ := msgs[1].(map[string]any)
+	if user == nil || !strings.EqualFold(shared.Str(user["role"]), "user") {
+		return "conversation"
+	}
+	var text string
+	switch c := user["content"].(type) {
+	case string:
+		text = c
+	case []any:
+		for _, part := range c {
+			p, _ := part.(map[string]any)
+			if p != nil && strings.EqualFold(shared.Str(p["type"]), "text") {
+				text = shared.Str(p["text"])
+			}
+		}
+	}
+	if strings.HasPrefix(strings.TrimSpace(text), "<session>") {
+		return "conversation_topic"
+	}
+	return "conversation"
+}
+
+// --- per-outlet purpose rules ---
+//
+// WorkBuddy and CodeBuddy IDE are independent products with independent
+// captures. They happen to agree on these two rules today, but each outlet owns
+// its own predicate so a change in one product never silently alters the other.
+
+// wbDesktopOmitsRootRequestID: the WorkBuddy 5.12.3 desktop client omits
+// X-Root-Request-ID on the session-title call. Captured 2/2 (2026-12-10,
+// 171 model requests).
+func wbDesktopOmitsRootRequestID(purpose string) bool {
 	return strings.EqualFold(purpose, "conversation_topic")
 }
 
-// isCompactPurpose reports whether this request is a context compaction. The
-// desktop client adds X-Context-Compacted: auto on it (1/1 captured).
-func isCompactPurpose(purpose string) bool {
+// wbDesktopAddsContextCompacted: the same client adds X-Context-Compacted: auto
+// on a compaction request. Captured 1/1.
+func wbDesktopAddsContextCompacted(purpose string) bool {
 	return strings.EqualFold(purpose, "conversation:compact")
+}
+
+// ideOmitsRootRequestID: the CodeBuddy IDE 5.0.0 harness omits X-Root-Request-ID
+// on the session-title call. Captured 2/2 (2026-12-09, 160 responses).
+func ideOmitsRootRequestID(purpose string) bool {
+	return strings.EqualFold(purpose, "conversation_topic")
 }
 
 // (see wbSessionIDs below)
@@ -466,7 +520,7 @@ func applyWBDesktopStainless(h http.Header) {
 //	per interaction:  X-Conversation-Request-Id, X-Root-Request-Id,
 //	                  X-Trace-Id/X-B3-TraceId, X-B3-ParentSpanId, baggage
 //	per request:      X-Conversation-Message-Id/X-Request-Id, X-B3-SpanId
-func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conversationID, traceKey string) http.Header {
+func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conversationID, traceKey, purpose string) http.Header {
 	h := http.Header{}
 	if conversationID == "" {
 		// A new conversation gets a UUIDv7 (see buildChatBodyWithModels).
@@ -582,7 +636,7 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		h.Set("X-Request-ID", messageID)
 		// The title-generation call omits root-request-id: 2/2 in the 2026-12-09
 		// IDE capture, the same rule the WorkBuddy desktop outlet follows.
-		if !isTopicPurpose(agentPurpose(model)) {
+		if !ideOmitsRootRequestID(purpose) {
 			h.Set("X-Root-Request-ID", conversationRequestID)
 		}
 		if enterpriseID == "" {
@@ -628,7 +682,6 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		// re-verified on 171 requests across 5 conversations and 13 user
 		// interactions (2026-12-10). See wb-desktop-header-set for the
 		// per-purpose deltas.
-		purpose := agentPurpose(model)
 		h.Set("Accept", "application/json")
 		h.Set("X-Agent-Intent", "craft")
 		h.Set("X-Agent-Purpose", purpose)
@@ -655,11 +708,11 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		h.Set("X-Request-ID", messageID)
 		// The title-generation call (conversation_topic) omits root-request-id:
 		// 2/2 captured. Every other purpose sends it, mirroring conv-req-id.
-		if !isTopicPurpose(purpose) {
+		if !wbDesktopOmitsRootRequestID(purpose) {
 			h.Set("X-Root-Request-ID", conversationRequestID)
 		}
 		// Compaction carries an extra marker (1/1 captured).
-		if isCompactPurpose(purpose) {
+		if wbDesktopAddsContextCompacted(purpose) {
 			h.Set("X-Context-Compacted", "auto")
 		}
 		// The desktop client DOES send the OpenAI SDK stainless family and a

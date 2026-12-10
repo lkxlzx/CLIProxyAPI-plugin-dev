@@ -20,7 +20,7 @@ func TestDumpChatHeaders(t *testing.T) {
 		Opaque:   map[string]any{"accessToken": "eyJhbGciOi.test"},
 	}
 	tk, _ := tokensOf(acc)
-	h := chatHeaders(acc, tk, core.Identity{}, "deepseek-v4.1-flash", "", "")
+	h := chatHeaders(acc, tk, core.Identity{}, "deepseek-v4.1-flash", "", "", "")
 
 	keys := make([]string, 0, len(h))
 	for k := range h {

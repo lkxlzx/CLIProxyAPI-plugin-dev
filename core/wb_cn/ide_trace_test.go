@@ -112,12 +112,12 @@ func TestIDERootRequestIDOmittedForTopic(t *testing.T) {
 	acc := &core.Account{UID: "u", Domain: "www.codebuddy.cn"}
 	tk := credTokens{AccessToken: "tok", Product: "ide"}
 
-	conv := chatHeaders(acc, tk, core.Identity{}, "deepseek-v4.1-flash", "c", "r")
+	conv := chatHeaders(acc, tk, core.Identity{}, "deepseek-v4.1-flash", "c", "r", "conversation")
 	if conv.Get("X-Root-Request-ID") == "" {
 		t.Error("normal conversation must send X-Root-Request-ID")
 	}
 
-	topic := chatHeaders(acc, tk, core.Identity{}, "wb-lite", "c", "r")
+	topic := chatHeaders(acc, tk, core.Identity{}, "deepseek-v4.1-flash", "c", "r", "conversation_topic")
 	if topic.Get("X-Root-Request-ID") != "" {
 		t.Errorf("title-generation call must omit X-Root-Request-ID, got %q",
 			topic.Get("X-Root-Request-ID"))
