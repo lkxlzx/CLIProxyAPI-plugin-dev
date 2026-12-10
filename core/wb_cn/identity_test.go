@@ -47,20 +47,34 @@ func TestChatHeaderFingerprint(t *testing.T) {
 		}
 	}
 
-	// Headers the official client NEVER sends on model traffic.
+	// Headers the desktop client never sends on model traffic.
+	//
+	// X-Stainless-*, Baggage, X-Root-Request-ID and X-Agent-Type WERE on this
+	// list; the 2026-12-10 capture (171 requests) shows the current 5.12.3
+	// build forwards all of them. Only the items below remain absent.
 	forbidden := []string{
-		"X-Stainless-Lang", "X-Stainless-OS", "X-Stainless-Arch",
-		"X-Stainless-Runtime", "X-Stainless-Runtime-Version",
-		"X-Stainless-Package-Version", "X-Stainless-Retry-Count",
 		"X-Stainless-Timeout",
-		"Baggage", "Caller_Method", "Acp-Connection-Id",
+		"Caller_Method", "Acp-Connection-Id",
 		"Content-Encoding", "Accept-Encoding",
-		"X-Root-Request-ID", "X-Agent-Type",
 		"Origin", "Referer",
 	}
 	for _, k := range forbidden {
 		if headerPresent(h, k) {
 			t.Errorf("header %q must NOT be sent (official client omits it)", k)
+		}
+	}
+
+	// Headers the current build DOES send.
+	required := []string{
+		"X-Stainless-Lang", "X-Stainless-OS", "X-Stainless-Arch",
+		"X-Stainless-Runtime", "X-Stainless-Runtime-Version",
+		"X-Stainless-Package-Version", "X-Stainless-Retry-Count",
+		"Baggage", "X-Root-Request-ID", "X-Agent-Type", "X-Auth-Method",
+		"X-Userinfo",
+	}
+	for _, k := range required {
+		if !headerPresent(h, k) {
+			t.Errorf("header %q must be sent (present in the 2026-12-10 capture)", k)
 		}
 	}
 
@@ -117,8 +131,9 @@ func TestChatHeaderCount(t *testing.T) {
 	tk, _ := tokensOf(acc)
 	h := chatHeaders(acc, tk, core.Identity{}, "m", "", "")
 	n := len(h)
-	// 25 exact + trace(7) ≈ 25..29 depending on optional device token.
-	if n < 24 || n > 30 {
+	// 2026-12-10 capture: 42 fingerprint headers (45 on the wire counting
+	// host/content-length/connection). Optional device token can add one.
+	if n < 41 || n > 43 {
 		names := make([]string, 0, n)
 		for k := range h {
 			names = append(names, k)

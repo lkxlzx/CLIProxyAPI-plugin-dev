@@ -1,8 +1,18 @@
 package wb_cn
 
-// session_trace_test.go: the Agent session (X-Session-ID from CLIProxyAPI) is
-// the key for the per-session trace/span trio. Two different Agent sessions must
-// never share a trace; repeated turns of ONE Agent session must reuse it.
+// session_trace_test.go: three-layer id scoping for the WorkBuddy desktop
+// outlet, re-verified 2026-12-10 on 171 model requests / 5 conversations /
+// 13 user interactions.
+//
+//	per conversation: X-Conversation-Id
+//	per interaction:  X-Conversation-Request-Id, X-Root-Request-Id,
+//	                  X-Trace-Id / X-B3-TraceId, X-B3-ParentSpanId, baggage
+//	per request:      X-Conversation-Message-Id / X-Request-Id, X-B3-SpanId
+//
+// The earlier version of this file asserted conv-request-id was per-conversation
+// and the trace was keyed on the Agent session. Both came from a 45-request
+// sample that was actually ONE prompt's tool loop, so those assertions were
+// wrong and have been replaced.
 
 import (
 	"testing"
@@ -26,34 +36,41 @@ func specForSession(t *testing.T, acc *core.Account, sessionID, convID string) m
 		"parent":  spec.Headers.Get("X-B3-ParentSpanId"),
 		"span":    spec.Headers.Get("X-B3-SpanId"),
 		"convReq": spec.Headers.Get("X-Conversation-Request-Id"),
+		"rootReq": spec.Headers.Get("X-Root-Request-Id"),
 		"req":     spec.Headers.Get("X-Request-Id"),
+		"msg":     spec.Headers.Get("X-Conversation-Message-Id"),
 		"convID":  spec.Headers.Get("X-Conversation-Id"),
 	}
 }
 
-// TestAgentSessionKeysTrace proves the Agent session id drives the trace pair:
-// two turns of the same Agent session share trace/parent/conv-request-id even
+// One interaction keeps trace/parent/conv-request-id across its tool loop, even
 // when the wire conversation id differs (translated payloads).
-func TestAgentSessionKeysTrace(t *testing.T) {
+func TestInteractionKeysTrace(t *testing.T) {
 	acc := caAcc()
-	a := specForSession(t, acc, "agent-session-A", "conv-1")
-	b := specForSession(t, acc, "agent-session-A", "conv-2")
+	a := specForSession(t, acc, "interaction-1", "conv-1")
+	b := specForSession(t, acc, "interaction-1", "conv-2")
 
 	if a["trace"] != b["trace"] {
-		t.Errorf("trace must be keyed on the Agent session: %s vs %s", a["trace"], b["trace"])
+		t.Errorf("trace must be keyed on the interaction: %s vs %s", a["trace"], b["trace"])
 	}
 	if a["parent"] != b["parent"] {
-		t.Errorf("parent must be keyed on the Agent session: %s vs %s", a["parent"], b["parent"])
+		t.Errorf("parent must be keyed on the interaction: %s vs %s", a["parent"], b["parent"])
 	}
 	if a["convReq"] != b["convReq"] {
-		t.Errorf("conv-request-id must be keyed on the Agent session: %s vs %s", a["convReq"], b["convReq"])
+		t.Error("conv-request-id must be stable within one interaction")
 	}
-	// Span and request id stay per-request.
+	if a["rootReq"] != a["convReq"] {
+		t.Errorf("root-request-id %s must equal conv-request-id %s", a["rootReq"], a["convReq"])
+	}
+	// Span / request id / message id stay per-request.
 	if a["span"] == b["span"] {
 		t.Error("span must change per request")
 	}
 	if a["req"] == b["req"] {
 		t.Error("request id must change per request")
+	}
+	if a["msg"] != a["req"] {
+		t.Error("request id must equal conversation-message-id")
 	}
 	// The wire conversation id is still what the body asked for.
 	if a["convID"] != "conv-1" || b["convID"] != "conv-2" {
@@ -61,20 +78,26 @@ func TestAgentSessionKeysTrace(t *testing.T) {
 	}
 }
 
-// TestDifferentAgentSessionsDifferentTrace is the isolation half.
-func TestDifferentAgentSessionsDifferentTrace(t *testing.T) {
+// Distinct interactions must not share a trace, even inside one conversation.
+func TestDifferentInteractionsDifferentTrace(t *testing.T) {
 	acc := caAcc()
-	a := specForSession(t, acc, "agent-session-A", "")
-	b := specForSession(t, acc, "agent-session-B", "")
+	a := specForSession(t, acc, "interaction-A", "conv-same")
+	b := specForSession(t, acc, "interaction-B", "conv-same")
 	if a["trace"] == b["trace"] {
-		t.Error("distinct Agent sessions must not share a trace id")
+		t.Error("distinct interactions must not share a trace id")
+	}
+	if a["parent"] == b["parent"] {
+		t.Error("distinct interactions must not share a parent span")
+	}
+	if a["convReq"] == b["convReq"] {
+		t.Error("distinct interactions must not share a conversation-request-id")
 	}
 }
 
 // TestTraceFormatMatchesOfficial pins the shape the desktop client emits:
-// trace 32 lowercase hex, parent 16, span 16, and b3 embedding them.
+// trace 32 lowercase hex, parent 16, span 16.
 func TestTraceFormatMatchesOfficial(t *testing.T) {
-	h := specForSession(t, caAcc(), "agent-session-F", "")
+	h := specForSession(t, caAcc(), "interaction-F", "")
 	if len(h["trace"]) != 32 {
 		t.Errorf("trace len = %d, want 32", len(h["trace"]))
 	}
@@ -90,16 +113,5 @@ func TestTraceFormatMatchesOfficial(t *testing.T) {
 				t.Fatalf("%s = %q is not lowercase hex", name, v)
 			}
 		}
-	}
-}
-
-// TestNoSessionFallsBackToConversation keeps the previous behaviour when the
-// host does not forward X-Session-ID.
-func TestNoSessionFallsBackToConversation(t *testing.T) {
-	acc := caAcc()
-	a := specForSession(t, acc, "", "conv-fallback")
-	b := specForSession(t, acc, "", "conv-fallback")
-	if a["trace"] != b["trace"] {
-		t.Error("without a session id the conversation id must still key the trace")
 	}
 }

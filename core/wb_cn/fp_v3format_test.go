@@ -60,11 +60,9 @@ func TestSyntheticDeviceTokenShape(t *testing.T) {
 	}
 
 	// seg0 length must be one of the three observed values.
-	switch len(seg0) {
-	case wbSeg0Base, wbSeg0Short, wbSeg0Long:
-	default:
-		t.Errorf("seg0 len = %d, want one of %d/%d/%d",
-			len(seg0), wbSeg0Base, wbSeg0Short, wbSeg0Long)
+	// Live envelope 2026-12-10 (171 tokens): 533 and 537 only.
+	if len(seg0) != wbSeg0Base && len(seg0) != wbSeg0Long {
+		t.Errorf("seg0 len = %d, want %d or %d", len(seg0), wbSeg0Base, wbSeg0Long)
 	}
 
 	// seg2 is a constant 352 B in every captured sample (436/436, 2026-12-09).

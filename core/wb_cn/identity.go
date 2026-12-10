@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -136,12 +137,14 @@ func wbDeviceToken(acc *core.Account, t credTokens) string {
 // timestamp byte. Both segments use standard padded base64 (not URL-safe).
 const (
 	wbSeg0HeaderLen = 9 // bytes 0..8: [00 00 00] + ts[0..5]
-	// seg0 length distribution re-measured 2026-12-09 over 436 live tokens:
-	//   533 x286   537 x147   541 x143   (steps of 4, base 533)
+	// seg0 length distribution re-measured 2026-12-10 over 171 live tokens:
+	//   533 x149   537 x22    (steps of 4, base 533)
+	// The 541 and 529 buckets from the 2026-12-09 sample did not recur; keep the
+	// two observed values so generated tokens stay inside the live envelope.
 	wbSeg0Base  = 533
-	wbSeg0Short = 529
-	wbSeg0Long  = 541
-	// seg2 is a constant 352 B in every captured sample (436/436).
+	wbSeg0Short = 533
+	wbSeg0Long  = 537
+	// seg2 is a constant 352 B in every captured sample (171/171).
 	wbSeg2Len = 352
 )
 
@@ -184,17 +187,14 @@ func wbSyntheticDeviceToken(seed string) string {
 	windowSeed := fmt.Sprintf("%s|w%d", seed, window)
 
 	// Length jitter mirrors the real distribution (436 samples, 2026-12-09):
-	// seg0 533:65% 537:34% 541:33% ... base 533 in steps of 4.
+	// seg0 533:87% 537:13% (2026-12-10, 171 samples).
 	var pick byte
 	if h := sha256.Sum256([]byte(windowSeed)); len(h) > 0 {
 		pick = h[0] % 100
 	}
 	seg0Len := wbSeg0Base
-	switch {
-	case pick >= 66:
+	if pick >= 87 {
 		seg0Len = wbSeg0Long
-	case pick >= 33:
-		seg0Len = wbSeg0Base + 4
 	}
 
 	seg0 := make([]byte, seg0Len)
@@ -253,6 +253,18 @@ func agentPurpose(model string) string {
 	return "conversation"
 }
 
+// isTopicPurpose reports whether this request is the session-title generation
+// call. The desktop client omits X-Root-Request-ID on it (2/2 captured).
+func isTopicPurpose(purpose string) bool {
+	return strings.EqualFold(purpose, "conversation_topic")
+}
+
+// isCompactPurpose reports whether this request is a context compaction. The
+// desktop client adds X-Context-Compacted: auto on it (1/1 captured).
+func isCompactPurpose(purpose string) bool {
+	return strings.EqualFold(purpose, "conversation:compact")
+}
+
 // (see wbSessionIDs below)
 //
 // Captured on the 2026-12-08 and 2026-12-09 sessions: within ONE conversation
@@ -261,46 +273,62 @@ func agentPurpose(model string) string {
 // Regenerating both per request (the old behaviour) made every turn look like
 // its own root span — a server-side correlation break.
 //
-// wbSessionIDs returns the per-conversation identifiers: trace, parent and
-// x-conversation-request-id.
+// wbSessionIDs returns the per-INTERACTION identifiers: trace and parent.
 //
-// Captured on 2026-12-09 across a 45-request conversation:
+// Re-verified 2026-12-10 across 171 model requests / 5 conversations / 13 user
+// inputs:
 //
-//	trace          1 distinct value   ← per conversation
-//	parent         1 distinct value   ← per conversation
-//	conv-request-id 1 distinct value  ← per conversation
-//	span / req-id  45 distinct values ← per request
+//	per interaction: trace, parent        (13 distinct pairs, 1:1 with conv-req-id)
+//	per request:     span, request-id, message-id
+//	per conversation: conversation-id only
+//
+// One prompt can drive 1..55 model calls (tool loop); all of them repeat the
+// same trace and parent. The earlier "per conversation" reading came from a
+// 45-request sample that was actually one prompt's tool loop.
 //
 // The trace id is NOT a UUIDv7: every captured value is flat random hex with no
 // time-ordered prefix (7578c069708e4484a7d19d6a721da246), unlike x-request-id
-// which does carry the millisecond prefix. Deriving it from wbMessageID() leaked
-// a timestamp into a field the real client keeps random.
+// which does carry the millisecond prefix. Deriving it from wbMessageID() would
+// leak a timestamp into a field the real client keeps random.
 //
-// conv-request-id, by contrast, IS a UUIDv7 (32hex) — it is just drawn once when
-// the conversation starts rather than once per turn.
-func wbSessionIDs(conversationID string) (trace, parent, convReqID string) {
+// key is the interaction identity (conversation-request-id when the caller
+// supplied one, otherwise a freshly minted id — see chatHeaders).
+func wbSessionIDs(key string) (trace, parent string) {
+	e := wbInteractionIDs3(key)
+	return e.trace, e.parent
+}
+
+// wbInteractionIDs returns the three per-interaction identifiers together:
+// conversation-request-id, trace and parent. They are minted once per prompt and
+// must stay fixed across that prompt's tool loop.
+func wbInteractionIDs(key string) (convReqID, trace, parent string) {
+	e := wbInteractionIDs3(key)
+	return e.convReqID, e.trace, e.parent
+}
+
+func wbInteractionIDs3(key string) wbTracePair {
 	traceMu.Lock()
 	defer traceMu.Unlock()
-	if e, ok := traceCache[conversationID]; ok {
-		return e.trace, e.parent, e.convReqID
+	if e, ok := traceCache[key]; ok {
+		return e
 	}
-	// Bound the map: drop everything once it grows past a conversation's worth
-	// of history (a long-running process serving many chats).
-	if len(traceCache) > 256 {
+	// Bound the map: interactions accumulate faster than conversations, so drop
+	// the whole map once it passes a long session's worth of prompts.
+	if len(traceCache) > 512 {
 		for k := range traceCache {
 			delete(traceCache, k)
 		}
 	}
 	e := wbTracePair{
+		convReqID: wbMessageID(),
 		trace:     wbRandomHex(16),
 		parent:    wbRandomHex(8),
-		convReqID: wbMessageID(),
 	}
-	traceCache[conversationID] = e
-	return e.trace, e.parent, e.convReqID
+	traceCache[key] = e
+	return e
 }
 
-type wbTracePair struct{ trace, parent, convReqID string }
+type wbTracePair struct{ convReqID, trace, parent string }
 
 var (
 	traceMu    sync.Mutex
@@ -356,9 +384,20 @@ func ideInteractionTrace(conversationRequestID string) ideTracePair {
 }
 
 // applyWBTrace sets the trace family for the workbuddy desktop product.
-// trace+parent are per-conversation, span is per-request.
-func applyWBTrace(h http.Header, conversationID string) {
-	trace, parent, _ := wbSessionIDs(conversationID)
+//
+// trace + parent are per USER INTERACTION, span is per request. Re-verified on
+// 171 requests / 5 conversations / 13 interactions (2026-12-10):
+//
+//	conversation-request-id -> trace  1:1   (13 groups, one trace each)
+//	one prompt drives 1..55 model calls, all sharing trace+parent
+//	span changes on every model call
+//
+// The earlier "per conversation" reading came from a 45-request sample that was
+// really ONE prompt's tool loop, not 45 separate turns.
+//
+// The baggage header carries the same interaction ids plus the desktop-only
+// buddy/prompt fields; workbuddy.prompt_request_id equals the trace id.
+func applyWBTrace(h http.Header, trace, parent, conversationID, conversationRequestID string) {
 	span := wbRandomHex(8)
 	h.Set("X-Trace-ID", trace)
 	h.Set("X-B3-TraceId", trace)
@@ -367,29 +406,55 @@ func applyWBTrace(h http.Header, conversationID string) {
 	h.Set("traceparent", "00-"+trace+"-"+span+"-01")
 	h.Set("b3", trace+"-"+span+"-1-"+parent)
 	h.Set("X-B3-ParentSpanId", parent)
+	h.Set("baggage", "buddyId=,buddyName=,"+
+		"workbuddy.prompt_request_id="+trace+
+		",workbuddy.client_send_time="+strconv.FormatInt(time.Now().UnixMilli(), 10)+
+		",codebuddy.session_id="+conversationID+
+		",codebuddy.conversation_request_id="+conversationRequestID+
+		",x-agent-intent=craft")
+}
+
+// applyWBDesktopStainless sets the OpenAI Node SDK family reported by the
+// WorkBuddy 5.12.3 desktop transport. Same SDK build as the IDE (7.39.0) but an
+// older embedded Node runtime (v22.21.1 vs v26.3.0).
+func applyWBDesktopStainless(h http.Header) {
+	h.Set("X-Stainless-Lang", "js")
+	h.Set("X-Stainless-Package-Version", wbDesktopSDKPackageVersion)
+	h.Set("X-Stainless-OS", wbStainlessOS())
+	h.Set("X-Stainless-Arch", wbStainlessArch())
+	h.Set("X-Stainless-Runtime", "node")
+	h.Set("X-Stainless-Runtime-Version", wbDesktopSDKRuntimeVersion)
+	h.Set("X-Stainless-Retry-Count", "0")
 }
 
 // --- chat headers (workbuddy desktop product, V2 default case) ---
 
 // chatHeaders builds the model-request header set.
 //
-// conversationID goes on the wire as X-Conversation-Id. traceKey keys the
-// per-session trace/parent/conv-request-id trio — it is the Agent session id
-// (X-Session-ID from the host) when one was forwarded, otherwise the
-// conversation id.
+// conversationID goes on the wire as X-Conversation-Id. traceKey identifies the
+// USER INTERACTION the request belongs to: every model call inside one prompt
+// shares it, and the next prompt gets a new one.
+//
+// Layering (re-verified 2026-12-10, 171 requests / 13 interactions):
+//
+//	per conversation: X-Conversation-Id
+//	per interaction:  X-Conversation-Request-Id, X-Root-Request-Id,
+//	                  X-Trace-Id/X-B3-TraceId, X-B3-ParentSpanId, baggage
+//	per request:      X-Conversation-Message-Id/X-Request-Id, X-B3-SpanId
 func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conversationID, traceKey string) http.Header {
 	h := http.Header{}
 	if conversationID == "" {
 		// A new conversation gets a UUIDv7 (see buildChatBodyWithModels).
 		conversationID = wbUUIDv7()
 	}
-	if traceKey == "" {
-		traceKey = conversationID
-	}
 	messageID := wbMessageID()
-	// x-conversation-request-id is per-CONVERSATION, not per-request: a captured
-	// 45-request conversation carried exactly one value for it.
-	_, _, conversationRequestID := wbSessionIDs(traceKey)
+	// x-conversation-request-id is per INTERACTION. It is cached together with
+	// trace/parent so all three stay fixed across one prompt's tool loop; the
+	// key is the interaction identity the caller forwarded (see specChat).
+	if traceKey == "" {
+		traceKey = wbMessageID()
+	}
+	conversationRequestID, trace, parent := wbInteractionIDs(traceKey)
 	uid := strings.TrimSpace(acc.UID)
 	if uid == "" {
 		uid = "anonymous"
@@ -530,11 +595,17 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 	//		applyWBTraceCLI(h)        // CLI: traceparent + b3 + parent
 	//
 	default: // prodWorkBuddy desktop — header set pinned to the live captures
-		// Exactly 30 headers on the wire; named/valued as the official 5.12.3 build.
+		// 45 headers on the wire (42 fingerprint + host/content-length/connection),
+		// re-verified on 171 requests across 5 conversations and 13 user
+		// interactions (2026-12-10). See wb-desktop-header-set for the
+		// per-purpose deltas.
+		purpose := agentPurpose(model)
 		h.Set("Accept", "application/json")
 		h.Set("X-Agent-Intent", "craft")
-		h.Set("X-Agent-Purpose", agentPurpose(model))
+		h.Set("X-Agent-Purpose", purpose)
 		h.Set("X-Agent-Runtime", "local-agent")
+		h.Set("X-Agent-Type", "main")
+		h.Set("X-Auth-Method", "bearer")
 		h.Set("X-Client-Version", desktopVersionCN())
 		h.Set("X-Client-Platform", wbClientPlatform)
 		h.Set("X-Client-Product", "WorkBuddy")
@@ -542,6 +613,7 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		h.Set("X-IDE-Name", "WorkBuddy")
 		h.Set("X-IDE-Type", "WorkBuddy")
 		h.Set("X-IDE-Version", desktopVersionCN())
+		h.Set("X-Userinfo", wbUserinfo(uid))
 		h.Set("User-Agent", desktopUA)
 		if enterpriseID == "" {
 			if dt := wbDeviceToken(acc, t); dt != "" {
@@ -552,12 +624,20 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		h.Set("X-Conversation-Request-ID", conversationRequestID)
 		h.Set("X-Conversation-Message-ID", messageID)
 		h.Set("X-Request-ID", messageID)
-		// No X-Stainless-*: the real desktop client strips the OpenAI SDK's own
-		// headers in its transport interceptor. No baggage / caller_method /
-		// acp-connection-id on model traffic. Content-Encoding: gzip IS sent, but
-		// SpecChat sets it (it owns the body); chat is the only endpoint the
-		// client compresses — growth/billing/cloudagent bodies stay plaintext.
-		applyWBTrace(h, traceKey)
+		// The title-generation call (conversation_topic) omits root-request-id:
+		// 2/2 captured. Every other purpose sends it, mirroring conv-req-id.
+		if !isTopicPurpose(purpose) {
+			h.Set("X-Root-Request-ID", conversationRequestID)
+		}
+		// Compaction carries an extra marker (1/1 captured).
+		if isCompactPurpose(purpose) {
+			h.Set("X-Context-Compacted", "auto")
+		}
+		// The desktop client DOES send the OpenAI SDK stainless family and a
+		// baggage header — earlier captures missed both because that build
+		// stripped them in its transport interceptor.
+		applyWBDesktopStainless(h)
+		applyWBTrace(h, trace, parent, conversationID, conversationRequestID)
 	}
 	return h
 }

@@ -16,8 +16,17 @@ const (
 
 	// Official OpenAI Node SDK fingerprint carried by the workbuddy desktop
 	// client's embedded runtime (X-Stainless-* headers).
-	openAISDKPackageVersion = "6.25.0"
+	//
+	// Re-measured 2026-12-10 over 171 model requests: SDK 7.39.0 on node
+	// v22.21.1. The desktop transport now forwards the SDK family instead of
+	// stripping it, so these do reach the wire on model traffic.
+	openAISDKPackageVersion = "7.39.0"
 	openAISDKRuntimeVersion = "v22.21.1"
+
+	// Product-scoped aliases: the IDE bundles a newer Node runtime than the
+	// desktop client, so the two profiles stay separate constants.
+	wbDesktopSDKPackageVersion = openAISDKPackageVersion
+	wbDesktopSDKRuntimeVersion = openAISDKRuntimeVersion
 
 	desktopClientVersionCN = "5.12.3"
 )

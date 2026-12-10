@@ -110,23 +110,28 @@ func TestDeviceTokenSegmentLengths(t *testing.T) {
 	}
 }
 
-// TestSessionIDsDistinct checks trace/parent/convReq are three different values
-// drawn once per conversation.
+// TestSessionIDsDistinct checks trace/parent are two different values drawn once
+// per INTERACTION (conversation-request-id), not once per conversation.
 func TestSessionIDsDistinct(t *testing.T) {
-	const conv = "conv-lifecycle-3333-4222-8333-666666666666"
-	trace, parent, convReq := wbSessionIDs(conv)
-	if trace == "" || parent == "" || convReq == "" {
-		t.Fatal("session ids must all be set")
+	const interaction = "01a25d442cd77fa5a460eebe95447f0f"
+	trace, parent := wbSessionIDs(interaction)
+	if trace == "" || parent == "" {
+		t.Fatal("interaction ids must all be set")
 	}
-	if trace == convReq || parent == convReq || trace == parent {
-		t.Error("trace / parent / conv-request-id must be three distinct values")
+	if trace == parent {
+		t.Error("trace / parent must be two distinct values")
 	}
-	if len(trace) != 32 || len(parent) != 16 || len(convReq) != 32 {
-		t.Errorf("lengths: trace=%d parent=%d convReq=%d", len(trace), len(parent), len(convReq))
+	if len(trace) != 32 || len(parent) != 16 {
+		t.Errorf("lengths: trace=%d parent=%d", len(trace), len(parent))
 	}
-	// Second call returns the same trio.
-	t2, p2, c2 := wbSessionIDs(conv)
-	if t2 != trace || p2 != parent || c2 != convReq {
-		t.Error("session ids must be stable within a conversation")
+	// Second call returns the same pair.
+	t2, p2 := wbSessionIDs(interaction)
+	if t2 != trace || p2 != parent {
+		t.Error("ids must be stable within one interaction")
+	}
+	// A different interaction gets a different pair.
+	t3, p3 := wbSessionIDs("01a25d4e060772408048182a1c9b2c03")
+	if t3 == trace || p3 == parent {
+		t.Error("a new interaction must not reuse the previous trace/parent")
 	}
 }
