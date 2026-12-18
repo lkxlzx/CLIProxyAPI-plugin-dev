@@ -48,22 +48,45 @@ var ActiveFunc func(p core.Provider, uid string) bool
 // process restart or a sustained upstream outage serve the last known balance
 // instead of showing 0.
 var (
+	creditHookMu       sync.RWMutex
 	CreditLastGoodLoad func(provider, uid string) *core.CreditSnapshot
 	CreditLastGoodSave func(provider, uid string, snapshot *core.CreditSnapshot)
 )
 
+// SetCreditLastGoodHooks installs the persistence hooks (called once by the
+// internal package init; tests may swap them). Guarded so background refresh
+// goroutines never race with a concurrent hook swap.
+func SetCreditLastGoodHooks(load func(provider, uid string) *core.CreditSnapshot, save func(provider, uid string, snapshot *core.CreditSnapshot)) {
+	creditHookMu.Lock()
+	CreditLastGoodLoad = load
+	CreditLastGoodSave = save
+	creditHookMu.Unlock()
+}
+
 func loadLastGoodCredit(p core.Provider, uid string) *core.CreditSnapshot {
-	if CreditLastGoodLoad == nil || uid == "" {
+	if uid == "" {
 		return nil
 	}
-	return CreditLastGoodLoad(string(p), uid)
+	creditHookMu.RLock()
+	load := CreditLastGoodLoad
+	creditHookMu.RUnlock()
+	if load == nil {
+		return nil
+	}
+	return load(string(p), uid)
 }
 
 func saveLastGoodCredit(p core.Provider, uid string, snap *core.CreditSnapshot) {
-	if CreditLastGoodSave == nil || uid == "" || !creditSnapshotUsable(snap) {
+	if uid == "" || !creditSnapshotUsable(snap) {
 		return
 	}
-	CreditLastGoodSave(string(p), uid, snap)
+	creditHookMu.RLock()
+	save := CreditLastGoodSave
+	creditHookMu.RUnlock()
+	if save == nil {
+		return
+	}
+	save(string(p), uid, snap)
 }
 
 // creditSnapshotUsable reports whether a snapshot carries a meaningful balance

@@ -174,8 +174,7 @@ func CreditLastGoodSave(provider, uid string, snap *core.CreditSnapshot) {
 // init wires infoengine's last-good credit hook. Done here (not in infoengine)
 // to avoid an import cycle: internal imports infoengine.
 func init() {
-	infoengine.CreditLastGoodLoad = CreditLastGoodLoad
-	infoengine.CreditLastGoodSave = CreditLastGoodSave
+	infoengine.SetCreditLastGoodHooks(CreditLastGoodLoad, CreditLastGoodSave)
 }
 
 // RecordCreditSnapshot diffs the latest balance against the last observed one

@@ -58,21 +58,20 @@ func TestCreditsAllZeroSnapshotKeepsLastGood(t *testing.T) {
 	var lastGood *core.CreditSnapshot
 	saveCalls := 0
 	oldLoad, oldSave := CreditLastGoodLoad, CreditLastGoodSave
-	CreditLastGoodLoad = func(p, uid string) *core.CreditSnapshot {
+	SetCreditLastGoodHooks(func(p, uid string) *core.CreditSnapshot {
 		if lastGood != nil {
 			cp := *lastGood
 			return &cp
 		}
 		return nil
-	}
-	CreditLastGoodSave = func(p, uid string, snap *core.CreditSnapshot) {
+	}, func(p, uid string, snap *core.CreditSnapshot) {
 		if snap != nil && snap.Remain > 0 {
 			cp := *snap
 			lastGood = &cp
 			saveCalls++
 		}
-	}
-	defer func() { CreditLastGoodLoad, CreditLastGoodSave = oldLoad, oldSave }()
+	})
+	defer SetCreditLastGoodHooks(oldLoad, oldSave)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
@@ -115,12 +114,11 @@ func TestCreditsColdCacheRestoresPersistedLastGood(t *testing.T) {
 	persisted := &core.CreditSnapshot{Remain: 3108, Used: 54.22, Size: 3162.22, Percent: 98}
 	persisted.Finalize()
 	oldLoad, oldSave := CreditLastGoodLoad, CreditLastGoodSave
-	CreditLastGoodLoad = func(p, uid string) *core.CreditSnapshot {
+	SetCreditLastGoodHooks(func(p, uid string) *core.CreditSnapshot {
 		cp := *persisted
 		return &cp
-	}
-	CreditLastGoodSave = func(p, uid string, snap *core.CreditSnapshot) {}
-	defer func() { CreditLastGoodLoad, CreditLastGoodSave = oldLoad, oldSave }()
+	}, func(p, uid string, snap *core.CreditSnapshot) {})
+	defer SetCreditLastGoodHooks(oldLoad, oldSave)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
