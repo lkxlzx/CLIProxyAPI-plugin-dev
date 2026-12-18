@@ -744,6 +744,9 @@ func HandleAccountsCredits() internal.ManagementResponse {
 					pkgs = append(pkgs, internal.PackageView(p))
 				}
 				it["packages"] = pkgs
+				// Always persist the refreshed baseline AND surface the updated
+				// local ledger in this same poll response so the frontend's
+				// credit_history follows actual usage changes.
 				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
 				it["credit_history"] = internal.CreditHistoryFor(acc)
 				it["today_consumed"] = todayConsumedFor(acc)

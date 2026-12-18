@@ -46,6 +46,7 @@ type CreditHistoryAccount struct {
 	WelfareDedupedKeys []string             `json:"welfare_deduped_keys,omitempty"`
 	Packages           []map[string]any     `json:"packages,omitempty"`
 	Entries            []CreditHistoryEntry `json:"entries,omitempty"`
+	LastUpdate         string               `json:"last_update,omitempty"`
 }
 
 type CreditHistoryFile struct {
@@ -178,14 +179,16 @@ func init() {
 }
 
 // RecordCreditSnapshot diffs the latest balance against the last observed one
-// and appends consume/grant ledger entries.
-func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, used, size float64, packages []map[string]any) {
+// and appends consume/grant ledger entries. Returns true when the persisted
+// ledger changed (new entry or changed baseline), so callers can know whether
+// credit_history moved on this poll.
+func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, used, size float64, packages []map[string]any) bool {
 	if acc == nil {
-		return
+		return false
 	}
 	key := CreditKey(string(acc.Provider), acc.UID)
 	if key == "" {
-		return
+		return false
 	}
 	welfareMu.Lock()
 	defer welfareMu.Unlock()
@@ -195,38 +198,49 @@ func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, u
 		st.Accounts[key] = CreditHistoryAccount{
 			AuthIndex: authIndex, AuthID: authID, UID: acc.UID, Label: acc.Nickname,
 			LastRemain: remain, LastUsed: used, LastSize: size, Packages: packages,
-			Entries: []CreditHistoryEntry{{Time: shared.NowCSTString(), Type: "snapshot", Balance: remain, Used: used, Note: "初始余额"}},
+			LastUpdate: shared.NowCSTString(),
+			Entries:    []CreditHistoryEntry{{Time: shared.NowCSTString(), Type: "snapshot", Balance: remain, Used: used, Note: "初始余额"}},
 		}
 		SaveCreditHistory(st)
-		return
+		return true
 	}
 	changed := false
+	// The balance can move in the same direction across polls (e.g. a request
+	// settled after the previous snapshot). Compare against the persisted
+	// baseline with a 0.0001 guard; a sub-cent drift still updates the baseline
+	// so the next real change isn't lost in accumulated rounding noise.
 	now := shared.NowCSTString()
 	deltaUsed := used - account.LastUsed
 	deltaRemain := remain - account.LastRemain
 	consumed := deltaUsed
-	if consumed <= 0.000001 && deltaRemain < -0.000001 {
+	if consumed <= 0.0001 && deltaRemain < -0.0001 {
 		consumed = -deltaRemain
 	}
-	if consumed > 0.000001 {
+	if consumed > 0.0001 {
 		account.Entries = append(account.Entries, CreditHistoryEntry{Time: now, Type: "consume", Amount: -RoundCredit(consumed), Balance: remain, Used: used, Note: "积分消耗"})
 		changed = true
 	}
-	if deltaRemain > 0.000001 && deltaUsed <= 0.000001 {
+	if deltaRemain > 0.0001 && deltaUsed <= 0.0001 {
 		account.Entries = append(account.Entries, CreditHistoryEntry{Time: now, Type: "grant", Amount: RoundCredit(deltaRemain), Balance: remain, Used: used, Note: "积分增加"})
 		changed = true
 	}
 	account.Packages = packages
-	if changed {
+	// Persist the latest baseline on every call (even when no entry crossed the
+	// threshold) so a slow multi-step balance drift (each poll < 0.0001) cannot
+	// accumulate forever without producing a ledger row.
+	if deltaUsed != 0 || deltaRemain != 0 || size != account.LastSize {
 		account.LastRemain = remain
 		account.LastUsed = used
 		account.LastSize = size
-		if len(account.Entries) > creditHistoryLimit {
-			account.Entries = account.Entries[len(account.Entries)-creditHistoryLimit:]
-		}
+		account.LastUpdate = now
+		changed = true
+	}
+	if len(account.Entries) > creditHistoryLimit {
+		account.Entries = account.Entries[len(account.Entries)-creditHistoryLimit:]
 	}
 	st.Accounts[key] = account
 	SaveCreditHistory(st)
+	return changed
 }
 
 // AddWelfareGrantDeduped accrues a claim reward into the welfare total, once

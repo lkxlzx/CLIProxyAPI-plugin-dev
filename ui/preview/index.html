@@ -5495,6 +5495,11 @@ async function syncAccountCredits() {
         if (JSON.stringify(nextHistory) !== JSON.stringify(account.creditHistory || [])) {
           account.creditHistory = nextHistory;
           changed = true;
+          // A ledger row was appended/changed in this poll: refresh any open
+          // detail modal's credit-history panel right away (not only when a
+          // balance/percent changed), otherwise the flow list lagged behind
+          // actual usage until a manual reload.
+          refreshOpenAccountModalIfSafe();
         }
       }
       if (item.remain !== undefined || item.used !== undefined || item.size !== undefined) {

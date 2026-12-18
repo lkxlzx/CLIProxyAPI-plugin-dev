@@ -170,6 +170,7 @@ try {
       credits: { remain: 294.67, used: 55.33, size: 350, percent: 84 },
     },
   };
+  const origFetch = sandbox.managementFetch;
   vm.runInContext('managementFetch = async () => ({ ok: true, json: async () => __det })', Object.assign(sandbox, { __det: det }));
   detailPending = vm.runInContext('refreshAccountDetail("idx1")', sandbox).then((ok) => {
     if (!ok) { fail('详情刷新返回 false'); return; }
@@ -186,7 +187,7 @@ try {
       if (!cond) { fail(`详情刷新 ${name} 不符`); okAll = false; }
     }
     if (okAll) pass('详情刷新解包并保留字段');
-  }).catch((e) => fail('详情刷新异常: ' + e.message));
+  }).catch((e) => fail('详情刷新异常: ' + e.message)).finally(() => { sandbox.managementFetch = origFetch; });
 } catch (e) {
   fail('详情刷新检查: ' + e.message);
 }
@@ -200,6 +201,7 @@ try {
           models: [{ id: 'a', name: 'A', creditsValue: 1.0 }, { id: 'b', name: 'B', creditsValue: 0 }] },
     intl: { models: [], counts: {} }, codearts: { models: [], counts: {} }
   } };
+  const origFetch2 = sandbox.managementFetch;
   vm.runInContext('managementFetch = async () => ({ ok: true, status: 200, json: async () => __mp })', Object.assign(sandbox, { __mp: payload }));
   modelPending = vm.runInContext('hydrateModelCatalog()', sandbox).then(() => {
     const counts = vm.runInContext('modelCatalogDemo.cn.counts', sandbox);
@@ -215,7 +217,7 @@ try {
       return;
     }
     pass('模型中心卡片计数来自后端 counts');
-  }).catch((e) => fail('模型中心卡片检查异常: ' + e.message));
+  }).catch((e) => fail('模型中心卡片检查异常: ' + e.message)).finally(() => { sandbox.managementFetch = origFetch2; });
 } catch (e) {
   fail('模型中心卡片检查: ' + e.message);
 }
@@ -241,7 +243,47 @@ try {
   fail('积分账户使用率进度条检查: ' + e.message);
 }
 
-Promise.all([detailPending, modelPending, creditsPending]).finally(() => {
+// 8) 积分流水必须随积分轮询（credit_history 字段）刷新进账号对象，不能只在
+//    初次 /accounts 加载时写死。
+let historyPending = null;
+try {
+  const payload = { server_date: '2026-12-18', items: [{
+    auth_index: 'idx1',
+    remain: 700, used: 300, size: 1000, remain_percent: 70, usedPercent: 30,
+    updated_at: '2026-12-18 22:00:00', packages: [],
+    ui: { remain_percent: 70, used_percent: 30 },
+    today_consumed: 300,
+    credit_history: [
+      { time: '2026-12-18 20:00:00', type: 'snapshot', amount: 0, balance: 1000, used: 0, note: '初始余额' },
+      { time: '2026-12-18 22:00:00', type: 'consume', amount: -300, balance: 700, used: 300, note: '积分消耗' }
+    ]
+  }] };
+  const origFetch3 = sandbox.managementFetch;
+  vm.runInContext('managementFetch = async () => ({ ok: true, json: async () => __cred })', Object.assign(sandbox, { __cred: payload }));
+  // load the credit-poll section (it lives after the hydrateFromManagement cut)
+  // into the sandbox so syncAccountCredits can be exercised directly.
+  const creditStart = script.indexOf('let creditSyncInFlight = false;');
+  const creditEnd = script.indexOf('async function hydrateAutoClaim()');
+  if (creditStart < 0 || creditEnd < 0) throw new Error('credit poll section not found');
+  vm.runInContext(script.slice(creditStart, creditEnd), sandbox);
+  const runHistoryAudit = () => {
+    vm.runInContext('managementFetch = async () => ({ ok: true, json: async () => __cred })', Object.assign(sandbox, { __cred: payload }));
+    return vm.runInContext('syncAccountCredits()', sandbox).then(() => {
+    const acc = vm.runInContext('accounts.find(a => a.id === "idx1")', sandbox);
+    const h = (acc && acc.creditHistory) || [];
+    if (h.length !== 2 || h[1].type !== 'consume') {
+      fail('积分流水未随轮询刷新: ' + JSON.stringify(h));
+    } else {
+      pass('积分流水随轮询刷新');
+    }
+    }).catch((e) => fail('积分流水刷新检查异常: ' + e.message)).finally(() => { sandbox.managementFetch = origFetch3; });
+  };
+  historyPending = { run: runHistoryAudit };
+} catch (e) {
+  fail('积分流水刷新检查: ' + e.message);
+}
+
+Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });
