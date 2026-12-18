@@ -8,6 +8,7 @@ package core
 
 import (
 	"math"
+	"sync"
 	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
@@ -244,6 +245,8 @@ type SessionAwareCore interface {
 
 // Dispatch returns the Core for a provider (switch, not registry — only 3).
 func Dispatch(p Provider) Core {
+	coreRegistryMu.RLock()
+	defer coreRegistryMu.RUnlock()
 	switch p {
 	case ProviderCodeArts:
 		return codeArtsCore
@@ -256,15 +259,20 @@ func Dispatch(p Provider) Core {
 	}
 }
 
-// coreImpls are wired by each core package's init (set via Register).
+// coreImpls are wired by each core package's init (set via Register). Guarded
+// by coreRegistryMu because background refresh goroutines call Dispatch while
+// tests (and plugin reload) may Register a different implementation.
 var (
-	wbIntlCore   Core
-	wbCNCore     Core
-	codeArtsCore Core
+	coreRegistryMu sync.RWMutex
+	wbIntlCore     Core
+	wbCNCore       Core
+	codeArtsCore   Core
 )
 
 // Register is called by each core implementation's init().
 func Register(p Provider, c Core) {
+	coreRegistryMu.Lock()
+	defer coreRegistryMu.Unlock()
 	switch p {
 	case ProviderWBIntl:
 		wbIntlCore = c
