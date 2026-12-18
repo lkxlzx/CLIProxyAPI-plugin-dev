@@ -3,6 +3,8 @@ package wb_cn
 // usage_test.go: fixtures are the real usage blocks captured 2026-12-08.
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
 )
 
@@ -84,6 +86,113 @@ func TestExtractUsageFromSSENone(t *testing.T) {
 	body := "data: {\"id\":\"a\",\"choices\":[],\"usage\":null}\n\ndata: [DONE]\n\n"
 	if _, err := ExtractUsageFromSSE([]byte(body)); err == nil {
 		t.Error("expected an error when no usage block exists")
+	}
+}
+
+func TestUsageOptionalWireFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		present      bool
+		thinking     int
+		credit       float64
+	}{
+		{"missing", ``, false, 0, 0},
+		{"explicit zero", `,"completion_thinking_tokens":0,"original_credit":0`, true, 0, 0},
+		{"independent nonzero", `,"completion_thinking_tokens":7,"original_credit":1.23456789`, true, 7, 1.23456789},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := `{"prompt_tokens":20,"completion_tokens":8,"credit":0.25,"completion_tokens_details":{"reasoning_tokens":3}` + tc.fields + `}`
+			for _, input := range []string{wire, `{"usage":` + wire + `}`} {
+				u, err := ParseUsage([]byte(input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (u.CompletionThinkingTokens != nil) != tc.present || (u.OriginalCredit != nil) != tc.present {
+					t.Fatalf("presence lost: %+v", u)
+				}
+				if tc.present && (*u.CompletionThinkingTokens != tc.thinking || *u.OriginalCredit != tc.credit) {
+					t.Fatalf("values lost: %+v", u)
+				}
+				if u.ReasoningTokens != 3 || u.Credit != 0.25 {
+					t.Fatalf("flat fields changed: %+v", u)
+				}
+				encoded, err := json.Marshal(u)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(encoded, &fields); err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range []string{"completion_thinking_tokens", "original_credit"} {
+					if _, ok := fields[key]; ok != tc.present {
+						t.Fatalf("%s marshal presence=%v want %v", key, ok, tc.present)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestUsageNestedDetailsRawFidelity(t *testing.T) {
+	prompt := `{ "cached_tokens": 11, "accepted_prediction_tokens": 2, "rejected_prediction_tokens": 4, "audio_tokens": 5, "reasoning_tokens": 6, "future": {"precise":9007199254740993,"nil":null} }`
+	completion := `{ "reasoning_tokens": 3, "cached_tokens": 7, "accepted_prediction_tokens": 8, "rejected_prediction_tokens": 9, "audio_tokens": 10, "future": [true, "kept"] }`
+	wire := `{"prompt_cache_hit_tokens":12,"prompt_cache_miss_tokens":13,"cache_read_input_tokens":14,"cache_creation_input_tokens":15,"prompt_cache_write_tokens":16,"prompt_tokens_details":` + prompt + `,"completion_tokens_details":` + completion + `}`
+	u, err := ParseUsage([]byte(wire))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(u.PromptTokensDetails) != prompt || string(u.CompletionTokensDetails) != completion {
+		t.Fatal("raw nested JSON changed")
+	}
+	if u.PromptCachedTokens != 11 || u.ReasoningTokens != 3 || u.PromptCacheHitTokens != 12 || u.PromptCacheMissTokens != 13 || u.CacheReadInputTokens != 14 || u.CacheCreationTokens != 15 || u.PromptCacheWriteTokens != 16 {
+		t.Fatalf("flat compatibility lost: %+v", u)
+	}
+	out, err := json.Marshal(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(out, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for key, expected := range map[string]string{"prompt_tokens_details": prompt, "completion_tokens_details": completion} {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, []byte(expected)); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(fields[key], compact.Bytes()) {
+			t.Fatalf("%s round trip lost fields: %s", key, fields[key])
+		}
+	}
+}
+
+func TestUsageDetailPresence(t *testing.T) {
+	for _, value := range []string{"", "null", "{}"} {
+		wire := `{}`
+		if value != "" {
+			wire = `{"prompt_tokens_details":` + value + `,"completion_tokens_details":` + value + `}`
+		}
+		u, err := ParseUsage([]byte(wire))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(u.PromptTokensDetails) != value || string(u.CompletionTokensDetails) != value {
+			t.Fatalf("details presence lost for %q", value)
+		}
+	}
+}
+
+func TestExtractUsageMultilineLast(t *testing.T) {
+	body := ": ping\r\nevent: message\r\ndata: {\"usage\":{\"credit\":9}}\r\n\r\n" +
+		"data: {\"choices\":[],\r\ndata: \"usage\":{\"credit\":0,\"original_credit\":0,\r\ndata: \"completion_thinking_tokens\":0,\"prompt_tokens_details\":{\"cached_tokens\":17,\"future\":true}}}\r\n\r\n" +
+		"data: {\"usage\":null}\n\ndata: [DONE]\n\n"
+	u, err := ExtractUsageFromSSE([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Credit != 0 || u.OriginalCredit == nil || *u.OriginalCredit != 0 || u.CompletionThinkingTokens == nil || *u.CompletionThinkingTokens != 0 || u.PromptCachedTokens != 17 || !bytes.Contains(u.PromptTokensDetails, []byte(`"future":true`)) {
+		t.Fatalf("last multiline usage lost: %+v", u)
 	}
 }
 

@@ -1,0 +1,3909 @@
+{
+  "source_rows": {
+    "wb": 1682,
+    "live": 188
+  },
+  "matched_rows": 385,
+  "fixtures": [
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/billing/meter/checkin-activity-status",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.12.3 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "content-length": "2",
+        "accept-encoding": "gzip, compress, deflate, br",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": "{}",
+      "captured_body_bytes": 2,
+      "plugin_report": false,
+      "sources": [
+        "wb:8",
+        "wb:19",
+        "wb:49",
+        "wb:56",
+        "wb:80",
+        "wb:91",
+        "wb:94",
+        "wb:98",
+        "wb:106",
+        "wb:112",
+        "wb:128",
+        "wb:170",
+        "wb:188",
+        "wb:268",
+        "wb:303",
+        "wb:332",
+        "wb:373",
+        "wb:401",
+        "wb:405",
+        "wb:423",
+        "wb:431",
+        "wb:443",
+        "wb:483",
+        "wb:530",
+        "wb:544",
+        "wb:546",
+        "wb:554",
+        "wb:594",
+        "wb:648",
+        "wb:657",
+        "wb:669",
+        "wb:686",
+        "wb:710",
+        "wb:715",
+        "wb:728",
+        "wb:737",
+        "wb:797",
+        "wb:851",
+        "wb:883",
+        "wb:1056",
+        "wb:1111",
+        "wb:1157",
+        "wb:1166",
+        "wb:1178",
+        "wb:1192",
+        "wb:1215",
+        "wb:1298",
+        "wb:1302",
+        "wb:1310",
+        "wb:1323",
+        "wb:1491",
+        "wb:1508",
+        "wb:1521",
+        "wb:1657",
+        "live:64",
+        "live:115",
+        "live:150",
+        "live:162",
+        "live:168",
+        "live:184"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "1540",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1540,
+      "plugin_report": true,
+      "sources": [
+        "wb:26"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6486",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6486,
+      "plugin_report": true,
+      "sources": [
+        "wb:30",
+        "wb:511"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "3855",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3855,
+      "plugin_report": true,
+      "sources": [
+        "wb:31"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "1076",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1076,
+      "plugin_report": true,
+      "sources": [
+        "wb:39",
+        "wb:535"
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://www.workbuddy.cn/v2/activity/growth/buddy/info",
+      "headers": {
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive",
+        "accept": "application/json",
+        "authorization": "<dynamic>",
+        "content-type": "application/json",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "accept-language": "*",
+        "sec-fetch-mode": "cors",
+        "user-agent": "node",
+        "accept-encoding": "br, gzip, deflate",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy"
+      },
+      "body": null,
+      "captured_body_bytes": 0,
+      "plugin_report": false,
+      "sources": [
+        "wb:72",
+        "wb:73",
+        "wb:122",
+        "wb:123",
+        "wb:199",
+        "wb:200",
+        "wb:335",
+        "wb:336",
+        "wb:416",
+        "wb:417",
+        "wb:479",
+        "wb:480",
+        "wb:560",
+        "wb:601",
+        "wb:654",
+        "wb:711",
+        "wb:725",
+        "wb:743",
+        "wb:766",
+        "wb:880",
+        "wb:978",
+        "wb:1031",
+        "wb:1106",
+        "wb:1136",
+        "wb:1163",
+        "wb:1184",
+        "wb:1187",
+        "wb:1198",
+        "wb:1214",
+        "wb:1227",
+        "wb:1246",
+        "wb:1250",
+        "wb:1254",
+        "wb:1260",
+        "wb:1264",
+        "wb:1269",
+        "wb:1284",
+        "wb:1290",
+        "wb:1307",
+        "wb:1321",
+        "wb:1331",
+        "wb:1338",
+        "wb:1356",
+        "wb:1360",
+        "wb:1363",
+        "wb:1369",
+        "wb:1375",
+        "wb:1379",
+        "wb:1396",
+        "wb:1404",
+        "wb:1409",
+        "wb:1413",
+        "wb:1417",
+        "wb:1423",
+        "wb:1440",
+        "wb:1444",
+        "wb:1447",
+        "wb:1453",
+        "wb:1459",
+        "wb:1463",
+        "wb:1480",
+        "wb:1487",
+        "wb:1502",
+        "wb:1542",
+        "wb:1546",
+        "wb:1553",
+        "wb:1569",
+        "wb:1573",
+        "wb:1577",
+        "wb:1585",
+        "wb:1589",
+        "wb:1592",
+        "wb:1610",
+        "wb:1619",
+        "wb:1624",
+        "wb:1627",
+        "wb:1631",
+        "wb:1638",
+        "wb:1663",
+        "wb:1667",
+        "wb:1671",
+        "wb:1678",
+        "wb:1681",
+        "live:25",
+        "live:26"
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://www.workbuddy.cn/v3/config",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "authorization": "<dynamic>",
+        "x-product": "SaaS",
+        "x-requested-with": "XMLHttpRequest",
+        "connection": "close",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "host": "www.workbuddy.cn"
+      },
+      "body": null,
+      "captured_body_bytes": 0,
+      "plugin_report": false,
+      "sources": [
+        "wb:136",
+        "wb:449",
+        "wb:741",
+        "wb:1089"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "1082",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1082,
+      "plugin_report": true,
+      "sources": [
+        "wb:140",
+        "wb:462",
+        "wb:625",
+        "wb:828"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "1649",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1649,
+      "plugin_report": true,
+      "sources": [
+        "wb:155"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6412",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6412,
+      "plugin_report": true,
+      "sources": [
+        "wb:160",
+        "wb:517"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "1777",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1777,
+      "plugin_report": true,
+      "sources": [
+        "wb:161"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "1579",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1579,
+      "plugin_report": true,
+      "sources": [
+        "wb:162"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "4866",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4866,
+      "plugin_report": true,
+      "sources": [
+        "wb:164"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6518",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6518,
+      "plugin_report": true,
+      "sources": [
+        "wb:165"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3113",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3113,
+      "plugin_report": true,
+      "sources": [
+        "wb:168",
+        "wb:223",
+        "wb:226"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "22565",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 22565,
+      "plugin_report": true,
+      "sources": [
+        "wb:181"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "4872",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4872,
+      "plugin_report": true,
+      "sources": [
+        "wb:203"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "19062",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 19062,
+      "plugin_report": true,
+      "sources": [
+        "wb:206"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3112",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3112,
+      "plugin_report": true,
+      "sources": [
+        "wb:208"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "36336",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 36336,
+      "plugin_report": true,
+      "sources": [
+        "wb:211"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3114",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3114,
+      "plugin_report": true,
+      "sources": [
+        "wb:213"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "4876",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4876,
+      "plugin_report": true,
+      "sources": [
+        "wb:214"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "12723",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 12723,
+      "plugin_report": true,
+      "sources": [
+        "wb:217"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6341",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6341,
+      "plugin_report": true,
+      "sources": [
+        "wb:220"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6340",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6340,
+      "plugin_report": true,
+      "sources": [
+        "wb:221"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3230",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3230,
+      "plugin_report": true,
+      "sources": [
+        "wb:224",
+        "wb:227",
+        "wb:248",
+        "wb:253",
+        "wb:258",
+        "wb:284",
+        "wb:337"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "12730",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 12730,
+      "plugin_report": true,
+      "sources": [
+        "wb:231"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6345",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6345,
+      "plugin_report": true,
+      "sources": [
+        "wb:233",
+        "wb:235",
+        "wb:237",
+        "wb:239",
+        "wb:245",
+        "wb:250",
+        "wb:255",
+        "wb:275",
+        "wb:279"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6388",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6388,
+      "plugin_report": true,
+      "sources": [
+        "wb:241",
+        "wb:260"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8081",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8081,
+      "plugin_report": true,
+      "sources": [
+        "wb:243"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3116",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3116,
+      "plugin_report": true,
+      "sources": [
+        "wb:247",
+        "wb:252",
+        "wb:257",
+        "wb:283"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8080",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8080,
+      "plugin_report": true,
+      "sources": [
+        "wb:262"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6389",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6389,
+      "plugin_report": true,
+      "sources": [
+        "wb:264",
+        "wb:266"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "9825",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 9825,
+      "plugin_report": true,
+      "sources": [
+        "wb:277"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6344",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6344,
+      "plugin_report": true,
+      "sources": [
+        "wb:281",
+        "wb:300"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3115",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3115,
+      "plugin_report": true,
+      "sources": [
+        "wb:286",
+        "wb:329"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3236",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3236,
+      "plugin_report": true,
+      "sources": [
+        "wb:287"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6349",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6349,
+      "plugin_report": true,
+      "sources": [
+        "wb:289",
+        "wb:298",
+        "wb:340",
+        "wb:852"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6348",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6348,
+      "plugin_report": true,
+      "sources": [
+        "wb:292",
+        "wb:294",
+        "wb:296",
+        "wb:841",
+        "wb:843"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8816",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8816,
+      "plugin_report": true,
+      "sources": [
+        "wb:327"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6386",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6386,
+      "plugin_report": true,
+      "sources": [
+        "wb:342"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8810",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8810,
+      "plugin_report": true,
+      "sources": [
+        "wb:344"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "7813",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 7813,
+      "plugin_report": true,
+      "sources": [
+        "wb:346"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3109",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3109,
+      "plugin_report": true,
+      "sources": [
+        "wb:353"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "1560",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1560,
+      "plugin_report": true,
+      "sources": [
+        "wb:384"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "4934",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4934,
+      "plugin_report": true,
+      "sources": [
+        "wb:386"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "1598",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1598,
+      "plugin_report": true,
+      "sources": [
+        "wb:469"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "9892",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 9892,
+      "plugin_report": true,
+      "sources": [
+        "wb:473"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6456",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6456,
+      "plugin_report": true,
+      "sources": [
+        "wb:478",
+        "wb:492"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6413",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6413,
+      "plugin_report": true,
+      "sources": [
+        "wb:498"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6484",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6484,
+      "plugin_report": true,
+      "sources": [
+        "wb:500"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6485",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6485,
+      "plugin_report": true,
+      "sources": [
+        "wb:502"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "12822",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 12822,
+      "plugin_report": true,
+      "sources": [
+        "wb:505"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6418",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6418,
+      "plugin_report": true,
+      "sources": [
+        "wb:507"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8146",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8146,
+      "plugin_report": true,
+      "sources": [
+        "wb:509"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8897",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8897,
+      "plugin_report": true,
+      "sources": [
+        "wb:513"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8888",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8888,
+      "plugin_report": true,
+      "sources": [
+        "wb:515"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8893",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8893,
+      "plugin_report": true,
+      "sources": [
+        "wb:519"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "7821",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 7821,
+      "plugin_report": true,
+      "sources": [
+        "wb:521"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "4721",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4721,
+      "plugin_report": true,
+      "sources": [
+        "wb:525",
+        "wb:1129"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "3859",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3859,
+      "plugin_report": true,
+      "sources": [
+        "wb:526"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/billing/meter/daily-checkin",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.12.3 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "content-length": "2",
+        "accept-encoding": "gzip, compress, deflate, br",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": "{}",
+      "captured_body_bytes": 2,
+      "plugin_report": false,
+      "sources": [
+        "wb:545"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/billing/meter/get-user-resource-summary",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "accept-language": "zh",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "axios/1.16.1",
+        "content-length": "2",
+        "accept-encoding": "gzip, compress, deflate, br",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": "{}",
+      "captured_body_bytes": 2,
+      "plugin_report": false,
+      "sources": [
+        "wb:547",
+        "live:40",
+        "live:164",
+        "live:169"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/billing/meter/get-user-resource-free-packages",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "accept-language": "zh",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "axios/1.16.1",
+        "content-length": "459",
+        "accept-encoding": "gzip, compress, deflate, br",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": "{\"PageNumber\":1,\"PageSize\":200,\"PackageCodes\":[\"TCACA_code_001_PqouKr6QWV\",\"TCACA_code_008_cfWoLwvjU4\",\"TCACA_code_035_ArVxJcGDsm\",\"TCACA_code_006_DbXS0lrypC\",\"TCACA_code_039_KRcQj7wUat\",\"TCACA_code_040_mi9rCYg46x\",\"TCACA_code_007_nzdH5h4Nl0\",\"TCACA_code_028_NtpWi0jzXs\",\"TCACA_code_037_WxOD3MpI2o\",\"TCACA_code_029_6wCGEWquYy\",\"TCACA_code_030_BjSt89qTvr\"],\"Status\":[0,3],\"SlicePeriodStartTime\":\"2026-12-10 00:00:00\",\"SlicePeriodEndTime\":\"2026-12-10 23:59:59\"}",
+      "captured_body_bytes": 459,
+      "plugin_report": false,
+      "sources": [
+        "wb:548",
+        "live:39",
+        "live:165",
+        "live:171"
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://www.workbuddy.cn/api/v1/artifact-recommend/v1/home/queries?mode=working&lang=zh",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 0,
+      "plugin_report": false,
+      "sources": [
+        "wb:559",
+        "wb:742",
+        "live:63"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "9358",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 9358,
+      "plugin_report": true,
+      "sources": [
+        "wb:564"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "5904",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 5904,
+      "plugin_report": true,
+      "sources": [
+        "wb:581"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "1949",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1949,
+      "plugin_report": true,
+      "sources": [
+        "wb:583"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "1953",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1953,
+      "plugin_report": true,
+      "sources": [
+        "wb:589",
+        "wb:776"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "998",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 998,
+      "plugin_report": true,
+      "sources": [
+        "wb:599"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "1537",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1537,
+      "plugin_report": true,
+      "sources": [
+        "wb:618",
+        "wb:627",
+        "wb:783"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6476",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6476,
+      "plugin_report": true,
+      "sources": [
+        "wb:621"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "6350",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6350,
+      "plugin_report": true,
+      "sources": [
+        "wb:622"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "28519",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 28519,
+      "plugin_report": true,
+      "sources": [
+        "wb:631"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "15802",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 15802,
+      "plugin_report": true,
+      "sources": [
+        "wb:635"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "4712",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4712,
+      "plugin_report": true,
+      "sources": [
+        "wb:639"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "4927",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4927,
+      "plugin_report": true,
+      "sources": [
+        "wb:641"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "9380",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 9380,
+      "plugin_report": true,
+      "sources": [
+        "wb:748"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "11562",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 11562,
+      "plugin_report": true,
+      "sources": [
+        "wb:787"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8008",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8008,
+      "plugin_report": true,
+      "sources": [
+        "wb:789"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8051",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8051,
+      "plugin_report": true,
+      "sources": [
+        "wb:791"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3149",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3149,
+      "plugin_report": true,
+      "sources": [
+        "wb:793",
+        "wb:858",
+        "wb:914"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "1970",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1970,
+      "plugin_report": true,
+      "sources": [
+        "wb:826",
+        "wb:1028",
+        "wb:1153"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "1538",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1538,
+      "plugin_report": true,
+      "sources": [
+        "wb:829"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "895",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 895,
+      "plugin_report": true,
+      "sources": [
+        "wb:830",
+        "wb:834",
+        "wb:871",
+        "wb:879",
+        "wb:898",
+        "wb:957",
+        "wb:1053",
+        "wb:1091",
+        "wb:1100"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8117",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8117,
+      "plugin_report": true,
+      "sources": [
+        "wb:835"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "20829",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 20829,
+      "plugin_report": true,
+      "sources": [
+        "wb:839"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "14359",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 14359,
+      "plugin_report": true,
+      "sources": [
+        "wb:848"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "4864",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4864,
+      "plugin_report": true,
+      "sources": [
+        "wb:868",
+        "wb:930"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8012",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8012,
+      "plugin_report": true,
+      "sources": [
+        "wb:869"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "12872",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 12872,
+      "plugin_report": true,
+      "sources": [
+        "wb:875"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "19171",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 19171,
+      "plugin_report": true,
+      "sources": [
+        "wb:878"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6351",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6351,
+      "plugin_report": true,
+      "sources": [
+        "wb:892",
+        "wb:899",
+        "wb:912",
+        "wb:968",
+        "wb:982",
+        "wb:1049"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "1789",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1789,
+      "plugin_report": true,
+      "sources": [
+        "wb:895"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "12756",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 12756,
+      "plugin_report": true,
+      "sources": [
+        "wb:896"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6350",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6350,
+      "plugin_report": true,
+      "sources": [
+        "wb:901",
+        "wb:964",
+        "wb:1041"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "11210",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 11210,
+      "plugin_report": true,
+      "sources": [
+        "wb:904"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "14400",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 14400,
+      "plugin_report": true,
+      "sources": [
+        "wb:907"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "14357",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 14357,
+      "plugin_report": true,
+      "sources": [
+        "wb:911"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "4860",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4860,
+      "plugin_report": true,
+      "sources": [
+        "wb:916"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6393",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6393,
+      "plugin_report": true,
+      "sources": [
+        "wb:917"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3151",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3151,
+      "plugin_report": true,
+      "sources": [
+        "wb:919",
+        "wb:984"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "4922",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4922,
+      "plugin_report": true,
+      "sources": [
+        "wb:921"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "1779",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1779,
+      "plugin_report": true,
+      "sources": [
+        "wb:925"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "12773",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 12773,
+      "plugin_report": true,
+      "sources": [
+        "wb:926"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3150",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3150,
+      "plugin_report": true,
+      "sources": [
+        "wb:929",
+        "wb:973"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8057",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8057,
+      "plugin_report": true,
+      "sources": [
+        "wb:949",
+        "wb:959"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "4048",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4048,
+      "plugin_report": true,
+      "sources": [
+        "wb:950"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8013",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8013,
+      "plugin_report": true,
+      "sources": [
+        "wb:952",
+        "wb:961",
+        "wb:966"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8083",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8083,
+      "plugin_report": true,
+      "sources": [
+        "wb:954"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8101",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8101,
+      "plugin_report": true,
+      "sources": [
+        "wb:956"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6395",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6395,
+      "plugin_report": true,
+      "sources": [
+        "wb:970"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "4865",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4865,
+      "plugin_report": true,
+      "sources": [
+        "wb:974"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6410",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6410,
+      "plugin_report": true,
+      "sources": [
+        "wb:977"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6352",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6352,
+      "plugin_report": true,
+      "sources": [
+        "wb:980"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "4909",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4909,
+      "plugin_report": true,
+      "sources": [
+        "wb:987"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6355",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6355,
+      "plugin_report": true,
+      "sources": [
+        "wb:989",
+        "wb:999",
+        "wb:1075",
+        "wb:1107"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3152",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3152,
+      "plugin_report": true,
+      "sources": [
+        "wb:991",
+        "wb:1082"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "3203",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3203,
+      "plugin_report": true,
+      "sources": [
+        "wb:992",
+        "wb:1098"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8016",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8016,
+      "plugin_report": true,
+      "sources": [
+        "wb:997"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6354",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6354,
+      "plugin_report": true,
+      "sources": [
+        "wb:1001",
+        "wb:1004",
+        "wb:1006",
+        "wb:1010",
+        "wb:1029",
+        "wb:1077",
+        "wb:1102",
+        "wb:1109"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "4582",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4582,
+      "plugin_report": true,
+      "sources": [
+        "wb:1034"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "7892",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 7892,
+      "plugin_report": true,
+      "sources": [
+        "wb:1035"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "17886",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 17886,
+      "plugin_report": true,
+      "sources": [
+        "wb:1039"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6301",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6301,
+      "plugin_report": true,
+      "sources": [
+        "wb:1044"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "9728",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 9728,
+      "plugin_report": true,
+      "sources": [
+        "wb:1047"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "38113",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 38113,
+      "plugin_report": true,
+      "sources": [
+        "wb:1062"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "12704",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 12704,
+      "plugin_report": true,
+      "sources": [
+        "wb:1065"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "14367",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 14367,
+      "plugin_report": true,
+      "sources": [
+        "wb:1080"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6353",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6353,
+      "plugin_report": true,
+      "sources": [
+        "wb:1085",
+        "wb:1088"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "4719",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4719,
+      "plugin_report": true,
+      "sources": [
+        "wb:1095"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "4929",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 4929,
+      "plugin_report": true,
+      "sources": [
+        "wb:1096"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "6398",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6398,
+      "plugin_report": true,
+      "sources": [
+        "wb:1104"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8839",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8839,
+      "plugin_report": true,
+      "sources": [
+        "wb:1119"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "10493",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 10493,
+      "plugin_report": true,
+      "sources": [
+        "wb:1121"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "8832",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 8832,
+      "plugin_report": true,
+      "sources": [
+        "wb:1123"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "content-length": "7805",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 7805,
+      "plugin_report": true,
+      "sources": [
+        "wb:1125"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "6370",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 6370,
+      "plugin_report": true,
+      "sources": [
+        "wb:1130"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "content-length": "812",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 812,
+      "plugin_report": true,
+      "sources": [
+        "wb:1171"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "content-length": "1578",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 1578,
+      "plugin_report": true,
+      "sources": [
+        "live:4"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/plugin/auth/token/refresh",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json",
+        "x-domain": "www.workbuddy.cn",
+        "x-refresh-token": "<dynamic>",
+        "x-auth-refresh-source": "plugin",
+        "x-request-id": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "content-length": "2",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": "{}",
+      "captured_body_bytes": 2,
+      "plugin_report": false,
+      "sources": [
+        "live:6"
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://www.workbuddy.cn/v3/config",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "authorization": "<dynamic>",
+        "x-product": "SaaS",
+        "x-requested-with": "XMLHttpRequest",
+        "connection": "close",
+        "x-request-id": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "host": "www.workbuddy.cn"
+      },
+      "body": null,
+      "captured_body_bytes": 0,
+      "plugin_report": false,
+      "sources": [
+        "live:7"
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://www.workbuddy.cn/v2/user/cloudagent/entitlement",
+      "headers": {
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive",
+        "content-type": "application/json",
+        "accept": "application/json",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "accept-language": "*",
+        "sec-fetch-mode": "cors",
+        "user-agent": "node",
+        "accept-encoding": "br, gzip, deflate",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy"
+      },
+      "body": null,
+      "captured_body_bytes": 0,
+      "plugin_report": false,
+      "sources": [
+        "live:61"
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://www.workbuddy.cn/api/v1/artifact-recommend/v1/home/scenes?target=local&locale=zh-CN&client=desktop&version=5.12.3",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 0,
+      "plugin_report": false,
+      "sources": [
+        "live:66"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "3396",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 3396,
+      "plugin_report": true,
+      "sources": [
+        "live:72"
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "https://www.workbuddy.cn/v2/activity/ambassador/status",
+      "headers": {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "axios/1.16.1",
+        "accept-encoding": "gzip, compress, deflate, br",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 0,
+      "plugin_report": false,
+      "sources": [
+        "live:92"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "881",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 881,
+      "plugin_report": true,
+      "sources": [
+        "live:99"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "2959",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 2959,
+      "plugin_report": true,
+      "sources": [
+        "live:100"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-product": "SaaS",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "content-length": "811",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 811,
+      "plugin_report": true,
+      "sources": [
+        "live:161"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/plugin/auth/token/refresh",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json",
+        "x-domain": "www.workbuddy.cn",
+        "x-refresh-token": "<dynamic>",
+        "x-auth-refresh-source": "plugin",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "content-length": "2",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": "{}",
+      "captured_body_bytes": 2,
+      "plugin_report": false,
+      "sources": [
+        "live:163"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "927",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 927,
+      "plugin_report": true,
+      "sources": [
+        "live:175"
+      ]
+    },
+    {
+      "method": "POST",
+      "url": "https://www.workbuddy.cn/v2/report",
+      "headers": {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json;charset=UTF-8",
+        "x-request-id": "<dynamic>",
+        "x-device-token": "<dynamic>",
+        "x-client-version": "5.12.3",
+        "x-client-platform": "windows",
+        "x-client-product": "WorkBuddy",
+        "user-agent": "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0",
+        "x-product": "SaaS",
+        "authorization": "<dynamic>",
+        "x-user-id": "<dynamic>",
+        "x-domain": "www.workbuddy.cn",
+        "content-length": "786",
+        "host": "www.workbuddy.cn",
+        "connection": "keep-alive"
+      },
+      "body": null,
+      "captured_body_bytes": 786,
+      "plugin_report": true,
+      "sources": [
+        "live:181"
+      ]
+    }
+  ]
+}

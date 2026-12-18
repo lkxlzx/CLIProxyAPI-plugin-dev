@@ -228,8 +228,8 @@ func wbSyntheticDeviceToken(seed string) string {
 	// offset 3 reproduces both fields at once, exactly like the real payload.
 	// The stamp sits wbTokenDriftSeconds past the window start, matching the
 	// observed 100–120 s minting lag.
-	ms := uint64((time.Now().Unix()/wbTokenWindowSeconds*wbTokenWindowSeconds+
-		wbTokenDriftSeconds(windowSeed))*1000)
+	ms := uint64((time.Now().Unix()/wbTokenWindowSeconds*wbTokenWindowSeconds +
+		wbTokenDriftSeconds(windowSeed)) * 1000)
 	for i := 0; i < 6; i++ {
 		seg0[3+i] = byte(ms >> (8 * (5 - i)))
 	}
@@ -292,6 +292,9 @@ func wbDesktopPurpose(model string) string {
 // <session>…</session> user message, while a real turn is >100KB and carries
 // the system-reminder / memory-context preamble.
 func idePurpose(body map[string]any) string {
+	if purpose := shared.Str(cnIDEControls(body)["purpose"]); purpose == "conversation" || purpose == "conversation_topic" {
+		return purpose
+	}
 	msgs, _ := body["messages"].([]any)
 	// A title request has exactly one system + one user message.
 	if len(msgs) != 2 {
@@ -301,19 +304,7 @@ func idePurpose(body map[string]any) string {
 	if user == nil || !strings.EqualFold(shared.Str(user["role"]), "user") {
 		return "conversation"
 	}
-	var text string
-	switch c := user["content"].(type) {
-	case string:
-		text = c
-	case []any:
-		for _, part := range c {
-			p, _ := part.(map[string]any)
-			if p != nil && strings.EqualFold(shared.Str(p["type"]), "text") {
-				text = shared.Str(p["text"])
-			}
-		}
-	}
-	if strings.HasPrefix(strings.TrimSpace(text), "<session>") {
+	if strings.HasPrefix(strings.TrimSpace(cnIDEText(user)), "<session>") {
 		return "conversation_topic"
 	}
 	return "conversation"
@@ -520,27 +511,37 @@ func applyWBDesktopStainless(h http.Header) {
 //	per interaction:  X-Conversation-Request-Id, X-Root-Request-Id,
 //	                  X-Trace-Id/X-B3-TraceId, X-B3-ParentSpanId, baggage
 //	per request:      X-Conversation-Message-Id/X-Request-Id, X-B3-SpanId
-func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conversationID, traceKey, purpose string) http.Header {
+func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conversationID, traceKey, purpose string, ideRequest ...cnIDERequest) http.Header {
 	h := http.Header{}
-	if conversationID == "" {
-		// A new conversation gets a UUIDv7 (see buildChatBodyWithModels).
-		conversationID = wbUUIDv7()
+	product := normalizeProduct(t.Product)
+	var conversationRequestID, trace, parent string
+	messageID := ""
+	if product == prodIDE && len(ideRequest) != 0 {
+		r := ideRequest[0]
+		conversationID, conversationRequestID, messageID = r.conversation, r.interaction, r.message
+		trace, parent, purpose = r.trace, r.parent, r.purpose
+	} else {
+		if conversationID == "" {
+			conversationID = wbUUIDv7()
+		}
+		messageID = wbMessageID()
+		if traceKey == "" {
+			traceKey = wbMessageID()
+		}
+		if product == prodIDE {
+			traceKey = strings.Join([]string{string(acc.Provider), acc.UID, acc.Domain, product, conversationID, traceKey}, "\x00")
+		}
+		conversationRequestID, trace, parent = wbInteractionIDs(traceKey)
 	}
-	messageID := wbMessageID()
-	// x-conversation-request-id is per INTERACTION. It is cached together with
-	// trace/parent so all three stay fixed across one prompt's tool loop; the
-	// key is the interaction identity the caller forwarded (see specChat).
-	if traceKey == "" {
-		traceKey = wbMessageID()
+	if product == prodIDE && purpose == "" {
+		purpose = "conversation"
 	}
-	conversationRequestID, trace, parent := wbInteractionIDs(traceKey)
 	uid := strings.TrimSpace(acc.UID)
 	if uid == "" {
 		uid = "anonymous"
 	}
 	enterpriseID := strings.TrimSpace(t.EnterpriseID)
 	token := strings.TrimSpace(t.AccessToken)
-	product := normalizeProduct(t.Product)
 	_, endpointXDomain := chatEndpoint(product)
 	// X-Domain must be the CHAT host, not the login host. acc.Domain holds the
 	// realm/login domain (www.codebuddy.cn) because that is where the OAuth
@@ -616,9 +617,13 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		h.Set("User-Agent", ideUAComplete)
 		h.Set("X-Agent-Core", "agent-cli")
 		h.Set("X-Agent-Intent", "craft")
-		h.Set("X-Agent-Purpose", "conversation")
+		h.Set("X-Agent-Purpose", purpose)
 		h.Set("X-Agent-Runtime", "other")
-		h.Set("X-Agent-Type", "main")
+		if purpose == "conversation_topic" {
+			h.Set("X-Agent-Type", "auxiliary")
+		} else {
+			h.Set("X-Agent-Type", "main")
+		}
 		h.Set("X-Auth-Method", "bearer")
 		h.Set("X-Private-Data", "true")
 		h.Set("X-IDE-Type", ideIDEType)
@@ -648,7 +653,7 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 				h.Set("X-Device-Token-Error", "sdk_not_initialized")
 			}
 		}
-		applyIDETrace(h, conversationID, conversationRequestID)
+		applyIDETracePair(h, conversationID, conversationRequestID, ideTracePair{trace: trace, parent: parent})
 		applyIDEStainless(h)
 		_ = model // model travels in the body only on this path
 
@@ -686,7 +691,14 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 		h.Set("X-Agent-Intent", "craft")
 		h.Set("X-Agent-Purpose", purpose)
 		h.Set("X-Agent-Runtime", "local-agent")
-		h.Set("X-Agent-Type", "main")
+		// Title generation runs as an auxiliary agent; every captured main turn
+		// reports "main" (CN-WB 2026-12-10: conversation 168x main, topic 2x
+		// auxiliary).
+		if strings.EqualFold(purpose, "conversation_topic") {
+			h.Set("X-Agent-Type", "auxiliary")
+		} else {
+			h.Set("X-Agent-Type", "main")
+		}
 		h.Set("X-Auth-Method", "bearer")
 		h.Set("X-Client-Version", desktopVersionCN())
 		h.Set("X-Client-Platform", wbClientPlatform)
@@ -740,7 +752,11 @@ func chatHeaders(acc *core.Account, t credTokens, id core.Identity, model, conve
 func applyIDETrace(h http.Header, conversationID, conversationRequestID string) {
 	// trace+parent are per USER INTERACTION (keyed on conversationRequestID),
 	// span is per request. See ideInteractionTrace for the capture evidence.
-	e := ideInteractionTrace(conversationRequestID)
+	e := ideInteractionTrace(conversationID + "\x00" + conversationRequestID)
+	applyIDETracePair(h, conversationID, conversationRequestID, e)
+}
+
+func applyIDETracePair(h http.Header, conversationID, conversationRequestID string, e ideTracePair) {
 	span := wbRandomHex(8)
 	h.Set("X-Trace-ID", e.trace)
 	h.Set("X-B3-TraceId", e.trace)

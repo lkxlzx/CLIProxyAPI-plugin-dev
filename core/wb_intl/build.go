@@ -69,6 +69,25 @@ func buildChatBodyWithModels(payload []byte, model, product string, models []cor
 	// 	delete(in, "previous_response_id")
 	// 	in["cache_retention"] = "long"
 	// }
+	// WorkBuddy desktop harness knobs. The 2026-12-10 INTL capture shows every
+	// main-conversation request carrying these fixed values (87/87):
+	//   cache_retention "long", reasoning_summary "auto",
+	//   verbosity "high", temperature 1
+	// Only fill when absent so a caller that already set them wins.
+	if normalizeProduct(product) == prodWorkBuddy {
+		if _, ok := in["cache_retention"]; !ok {
+			in["cache_retention"] = "long"
+		}
+		if _, ok := in["reasoning_summary"]; !ok {
+			in["reasoning_summary"] = "auto"
+		}
+		if _, ok := in["verbosity"]; !ok {
+			in["verbosity"] = "high"
+		}
+		if _, ok := in["temperature"]; !ok {
+			in["temperature"] = 1
+		}
+	}
 	// Per-model parameter pass (IDE only; see modelparams.go).
 	applyModelParams(in, models, product)
 	convID := "conv-" + shared.RandomHex(12)
@@ -126,6 +145,18 @@ func parseBillingCredits(raw []byte) (*core.CreditSnapshot, error) {
 }
 
 func packageCreditValues(a map[string]any) (remain, used, size float64) {
+	if shared.ToInt(a["CapacityType"]) == 4 {
+		if det := firstSliceDetail(a); det != nil {
+			size = preciseOr(det, "SlicePeriodCapacitySizePrecise", "SlicePeriodCapacitySize")
+			remain = preciseOr(det, "SlicePeriodCapacityRemainPrecise", "SlicePeriodCapacityRemain")
+			if size > remain {
+				used = size - remain
+			}
+			if size > 0 || remain > 0 {
+				return remain, used, size
+			}
+		}
+	}
 	// Prefer Cycle* series if any nonzero.
 	cr := shared.ToFloat(a["CycleCapacityRemain"])
 	cu := shared.ToFloat(a["CycleCapacityUsed"])

@@ -33,6 +33,10 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
+// cnEffortNone disables thinking. It is not a supportedEfforts level; the
+// catalogue gates it with reasoning.canDisableThinking instead.
+const cnEffortNone = "none"
+
 // findModel returns the catalogue entry for a model id, case-insensitively.
 func findModel(models []core.ModelInfo, model string) *core.ModelInfo {
 	key := strings.ToLower(strings.TrimSpace(model))
@@ -85,6 +89,14 @@ func resolveEffort(mi *core.ModelInfo, caller string, has bool) (string, bool) {
 	if mi == nil {
 		// Unknown model: pass through whatever the caller sent.
 		return caller, has && caller != ""
+	}
+	// "none" disables thinking. It is not a supportedEfforts level — the
+	// catalogue gates it with reasoning.canDisableThinking — so the menu check
+	// below would reject it and promote the caller to the default level. The CN
+	// capture sends "none" on every title-generation call (2/2) and never on a
+	// real turn, so honour it verbatim.
+	if has && caller == cnEffortNone {
+		return cnEffortNone, true
 	}
 
 	// Shape (b): fixed effort, no menu. The upstream expects exactly this value.
@@ -149,15 +161,32 @@ func containsEffort(list []string, want string) bool {
 
 // applyModelParams runs the per-model parameter pass for a chat body.
 //
-// Only the CodeBuddy CN IDE identity gets this treatment. Live capture of
-// WorkBuddy 5.12.3 (24 headers, 2026-12-07) shows its body carries NEITHER
-// max_tokens-from-catalogue NOR an injected reasoning_effort: WorkBuddy instead
-// removes unsupported fields downstream (SdkFieldCleanupRule deletes verbosity /
-// reasoning_summary, ReasoningEffortSupportRule deletes reasoning_effort when the
-// model cannot honour it). Injecting catalogue defaults for the wb identity
-// would be a fingerprint divergence, so wb is left exactly as the caller sent it.
+// Both CN outlets resolve these from the catalogue. The 2026-12-10 WorkBuddy
+// desktop capture supersedes the earlier 2026-12-07 note (which was based on a
+// 24-header sample): it shows reasoning_effort on 170/170 requests and
+// max_tokens on 168/170 (deepseek-v4.1-flash sends 128000, exactly the
+// catalogue's maxOutputTokens). The CodeBuddy IDE capture agrees (181/181).
+// Leaving the desktop body untouched would therefore be the divergence, not
+// injecting the catalogue values.
 func applyModelParams(body map[string]any, models []core.ModelInfo, product string) {
-	if normalizeProduct(product) != prodIDE {
+	purpose := ""
+	if normalizeProduct(product) == prodIDE {
+		purpose = idePurpose(body)
+	}
+	applyModelParamsForPurpose(body, models, product, purpose)
+}
+
+func applyModelParamsForPurpose(body map[string]any, models []core.ModelInfo, product, purpose string) {
+	if normalizeProduct(product) == prodIDE && purpose == "conversation_topic" {
+		// Auxiliary title calls use the same model as main, but no generation
+		// budget, verbosity, sampling or tool envelope from main/catalogue.
+		for _, key := range []string{"verbosity", "temperature", "max_tokens", "max_completion_tokens", "tools", "tool_choice", "parallel_tool_calls"} {
+			delete(body, key)
+		}
+		body["reasoning_effort"] = cnEffortNone
+		return
+	}
+	if normalizeProduct(product) != prodIDE && normalizeProduct(product) != prodWorkBuddy {
 		return
 	}
 	mi := findModel(models, shared.Str(body["model"]))
@@ -166,5 +195,12 @@ func applyModelParams(body map[string]any, models []core.ModelInfo, product stri
 		return
 	}
 	clampOutputTokens(body, mi)
+	if normalizeProduct(product) == prodWorkBuddy &&
+		strings.EqualFold(shared.Str(body["reasoning_effort"]), cnEffortNone) &&
+		!strings.EqualFold(wbDesktopPurpose(shared.Str(body["model"])), "conversation_topic") {
+		if canDisable, known := cnCanDisableThinking(mi.ID); known && !canDisable {
+			delete(body, "reasoning_effort")
+		}
+	}
 	applyReasoningEffort(body, mi)
 }

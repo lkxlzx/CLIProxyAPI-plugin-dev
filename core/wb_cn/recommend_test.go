@@ -22,7 +22,7 @@ func TestRecommendSpecs(t *testing.T) {
 			}
 			return s.Method, s.URL, nil
 		}},
-		{"queries", "/api/v1/artifact-recommend/v1/home/queries", func() (string, string, error) {
+		{"queries", "/api/v1/artifact-recommend/v1/home/queries?mode=working&lang=zh", func() (string, string, error) {
 			s, err := (Core{}).RecommendQueriesSpec(acc)
 			if err != nil {
 				return "", "", err
@@ -38,8 +38,8 @@ func TestRecommendSpecs(t *testing.T) {
 			if m != "GET" {
 				t.Errorf("method = %s, want GET", m)
 			}
-			if !strings.HasSuffix(u, tc.suffix) {
-				t.Errorf("url = %s, want suffix %s", u, tc.suffix)
+			if !strings.HasPrefix(u, "https://www.workbuddy.cn"+tc.suffix) {
+				t.Errorf("url = %s, want prefix %s", u, tc.suffix)
 			}
 		})
 	}

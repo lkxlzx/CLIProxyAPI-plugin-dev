@@ -1,6 +1,7 @@
 package wb_cn
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"testing"
@@ -29,9 +30,9 @@ func testCatalogue() []core.ModelInfo {
 // The observable upstream values per model must track the catalogue.
 func TestModelParamsTrackCatalogue(t *testing.T) {
 	cases := []struct {
-		model    string
-		wantMax  int
-		wantEff  string
+		model   string
+		wantMax int
+		wantEff string
 	}{
 		{"deepseek-v4.1-flash", 128000, "high"},
 		{"kimi-k3-2", 32000, "medium"},
@@ -63,6 +64,17 @@ func TestReasoningEffortKeptWhenAccepted(t *testing.T) {
 		if body["reasoning_effort"] != lvl {
 			t.Errorf("caller chose %q, got %v (must not be overwritten by the default)", lvl, body["reasoning_effort"])
 		}
+	}
+}
+
+// "none" disables thinking and is gated by reasoning.canDisableThinking, not by
+// supportedEfforts, so it must survive verbatim instead of snapping to the
+// default level. The CN capture sends "none" on every title-generation call.
+func TestReasoningEffortNonePassesThrough(t *testing.T) {
+	body := map[string]any{"model": "deepseek-v4.1-flash", "reasoning_effort": "none"}
+	applyReasoningEffort(body, findModel(testCatalogue(), "deepseek-v4.1-flash"))
+	if body["reasoning_effort"] != "none" {
+		t.Errorf("reasoning_effort = %v, want none (must not be promoted to the default)", body["reasoning_effort"])
 	}
 }
 
@@ -152,26 +164,27 @@ func TestBuildChatBodyAppliesModelParams(t *testing.T) {
 }
 
 // WorkBuddy (wb) must never have catalogue values injected: its captured body
-// carries no reasoning_effort and no catalogue-derived max_tokens.
-func TestWBIdentityNotRewritten(t *testing.T) {
+// gets the same catalogue pass as the IDE (2026-12-10 capture supersedes the
+// earlier 24-header sample).
+func TestWBIdentityGetsCataloguePass(t *testing.T) {
 	body := map[string]any{
 		"model":      "deepseek-v4.1-flash",
 		"max_tokens": 128000,
 		"messages":   []any{map[string]any{"role": "user", "content": "hi"}},
 	}
 	applyModelParams(body, testCatalogue(), "workbuddy")
-	if _, has := body["reasoning_effort"]; has {
-		t.Errorf("wb must not receive reasoning_effort, got %v", body["reasoning_effort"])
+	if _, has := body["reasoning_effort"]; !has {
+		t.Error("wb must receive a catalogue reasoning_effort")
 	}
 	if body["max_tokens"] != 128000 {
-		t.Errorf("wb max_tokens must be untouched, got %v", body["max_tokens"])
+		t.Errorf("wb max_tokens must stay at the catalogue cap, got %v", body["max_tokens"])
 	}
 
-	// Caller-supplied effort also survives untouched for wb (no validation).
+	// An effort the model does not support snaps to the catalogue default.
 	body2 := map[string]any{"model": "kimi-k3-2", "reasoning_effort": "max"}
 	applyModelParams(body2, testCatalogue(), "workbuddy")
-	if body2["reasoning_effort"] != "max" {
-		t.Errorf("wb caller effort must pass through, got %v", body2["reasoning_effort"])
+	if body2["reasoning_effort"] != "medium" {
+		t.Errorf("wb unsupported effort must snap to the catalogue, got %v", body2["reasoning_effort"])
 	}
 }
 
@@ -181,6 +194,86 @@ func TestIDEIdentityGetsCataloguePass(t *testing.T) {
 	applyModelParams(body, testCatalogue(), "ide")
 	if body["max_tokens"] != 32000 {
 		t.Errorf("ide max_tokens=%v want 32000", body["max_tokens"])
+	}
+}
+
+// The IDE main path keeps the catalogue pass while topic calls omit the main
+// parameter/tool envelope even when the caller supplied one.
+func TestCNIDEParameterPurposeGate(t *testing.T) {
+	for _, topic := range []bool{false, true} {
+		t.Run(fmt.Sprintf("topic=%t", topic), func(t *testing.T) {
+			messages := []any{cnMsg("system", "title or main"), cnMsg("user", "hello")}
+			if topic {
+				messages[1] = cnMsg("user", "<session>hello</session>")
+			}
+			payload := map[string]any{
+				"messages": messages, "model": "kimi-k3-2",
+				"verbosity": "high", "temperature": 0.75,
+				"max_completion_tokens": 128000, "reasoning_effort": "none",
+				"tools":       []any{map[string]any{"type": "function", "function": map[string]any{"name": "read"}}},
+				"tool_choice": "auto", "parallel_tool_calls": true,
+				"stream_options": map[string]any{"include_usage": false, "extension": true},
+			}
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _, purpose, err := buildChatBodyWithPurpose(raw, "kimi-k3-2", "ide", testCatalogue())
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPurpose := "conversation"
+			if topic {
+				wantPurpose = "conversation_topic"
+			}
+			if purpose != wantPurpose {
+				t.Fatalf("purpose=%s want %s", purpose, wantPurpose)
+			}
+			if body["cache_retention"] != "long" || body["reasoning_summary"] != "auto" || body["stream"] != true {
+				t.Error("IDE common cache/reasoning/stream parameters changed")
+			}
+			options, _ := body["stream_options"].(map[string]any)
+			if options["include_usage"] != true || options["extension"] != true {
+				t.Error("IDE must include usage and retain other stream options")
+			}
+			if topic {
+				for _, key := range []string{"verbosity", "temperature", "max_tokens", "max_completion_tokens", "tools", "tool_choice", "parallel_tool_calls"} {
+					if _, exists := body[key]; exists {
+						t.Errorf("topic retained %s", key)
+					}
+				}
+				if body["reasoning_effort"] != "none" {
+					t.Error("topic reasoning effort was overwritten by catalogue")
+				}
+			} else {
+				if body["max_tokens"] != 32000 || body["verbosity"] != "high" || body["temperature"] != 0.75 || body["tools"] == nil {
+					t.Error("main lost its catalogue budget or caller parameter/tools")
+				}
+			}
+		})
+	}
+}
+
+func TestCNIDEPurposeControlsReachBodyHeadersAndHarness(t *testing.T) {
+	acc := cnIDEAccount()
+	p := cnIDEPayload(cnMsg("user", "title without session wrapper"))
+	p["verbosity"], p["max_tokens"] = "high", 128000
+	p["metadata"] = map[string]any{"codebuddy": map[string]any{"purpose": "conversation_topic"}}
+	h, body := cnIDEChat(t, acc, t.Name(), p)
+	if h.Get("X-Agent-Purpose") != "conversation_topic" || h.Get("X-Agent-Type") != "auxiliary" || h.Get("X-Root-Request-ID") != "" {
+		t.Fatal("explicit purpose did not reach headers")
+	}
+	if _, exists := body["verbosity"]; exists {
+		t.Error("explicit topic retained verbosity")
+	}
+	if _, exists := body["max_tokens"]; exists {
+		t.Error("explicit topic retained max_tokens")
+	}
+	if _, exists := cnHarnessMeta(t, body)["stepIndex"]; exists {
+		t.Error("explicit topic advanced main harness")
+	}
+	if _, exists := body["metadata"]; exists {
+		t.Error("purpose control leaked upstream")
 	}
 }
 

@@ -65,7 +65,10 @@ func (Core) ReportActivitySpec(acc *core.Account) (*engine.RequestSpec, error) {
 		AgentName: "default", AgentType: "conversation", UserID: acc.UID,
 	}
 	payload, _ := json.Marshal([]intlChatEvent{ev})
-	h := billingHeaders(acc, t)
+	// chat_request_send is the client's chat telemetry event; the capture shows
+	// this family going out on the anonymous /v2/report profile (no
+	// Authorization / X-User-Id / X-Domain / device token).
+	h := reportHeaders(acc, t, false)
 	return &engine.RequestSpec{
 		Method: "POST", URL: billingBase + billingReportPath, Headers: h, Body: payload,
 		ProxyURL: acc.ProxyURL, BucketKey: intlBucketKey(acc),

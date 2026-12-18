@@ -4,8 +4,8 @@ package wb_cn
 // 2026-12-08 / 2026-12-09 captures. See WorkBuddy-动态ID算法逆向报告.md.
 
 import (
-	"fmt"
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -53,9 +53,11 @@ func TestRequestIDChangesEveryTurn(t *testing.T) {
 	}
 }
 
-// TestNewConversationIsUUIDv7 covers the observed v7 conversation ids: a client
-// that starts a fresh chat stamps the creation time into the id.
-func TestNewConversationIsUUIDv7(t *testing.T) {
+// TestNewConversationIsUUIDv4 pins the desktop main conversation shape: 169
+// captured main requests reuse UUIDv4 conversation ids, while only the one-shot
+// title calls use a v7 id. A body-level conversation_id is a host control, not a
+// wire conversation.
+func TestNewConversationIsUUIDv4(t *testing.T) {
 	acc := caAcc()
 	body := []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`)
 	spec, err := (Core{}).SpecChat(acc, body, "deepseek-v4.1-flash", true)
@@ -67,8 +69,11 @@ func TestNewConversationIsUUIDv7(t *testing.T) {
 	if len(plain) != 32 {
 		t.Fatalf("conversation id = %q, want a dashed uuid", id)
 	}
-	if plain[12] != '7' {
-		t.Errorf("conversation id version = %c, want 7 (new chats are UUIDv7)", plain[12])
+	if plain[12] != '4' {
+		t.Errorf("conversation id version = %c, want 4 (desktop main conversations)", plain[12])
+	}
+	if v := spec.Headers.Get("X-Conversation-Request-Id"); len(v) != 32 || v[12] != '7' {
+		t.Errorf("conversation-request-id = %q, want a 32-hex UUIDv7", v)
 	}
 }
 

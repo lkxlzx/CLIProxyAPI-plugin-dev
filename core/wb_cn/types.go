@@ -2,10 +2,10 @@ package wb_cn
 
 // WorkBuddy 国内版 core — fully independent (own endpoints, UA, headers, parse).
 const (
-	realmBaseURL   = "https://copilot.tencent.com" // realm login/config base
-	chatXDomain    = "www.workbuddy.cn"            // chat X-Domain for CN workbuddy product
-	chatBaseURL    = "https://www.workbuddy.cn"    // chat POST base (CN workbuddy product)
-	billingBase    = "https://www.codebuddy.cn"    // billing/report base for CN
+	realmBaseURL = "https://copilot.tencent.com" // realm login/config base
+	chatXDomain  = "www.workbuddy.cn"            // chat X-Domain for CN workbuddy product
+	chatBaseURL  = "https://www.workbuddy.cn"    // chat POST base (CN workbuddy product)
+	billingBase  = "https://www.codebuddy.cn"    // billing/report base for CN
 	// Live capture 2026-12-07 (WorkBuddy desktop 5.12.3): the UA repeats the
 	// product token twice by design — that duplication is itself a fingerprint.
 	desktopUA      = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"

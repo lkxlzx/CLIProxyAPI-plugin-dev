@@ -113,21 +113,33 @@ func tokensOf(acc *core.Account) (credTokens, error) {
 	return t, nil
 }
 
-// BuildIdentity derives per-account stable identity (intl — no device token).
+// BuildIdentity derives per-account stable identity; chat headers add the
+// imported or deterministic device-token envelope when INTL sends it.
 func (Core) BuildIdentity(acc *core.Account) (core.Identity, error) {
+	var t credTokens
+	b, _ := json.Marshal(acc.Opaque)
+	_ = json.Unmarshal(b, &t)
 	hostBase := shared.StableUUID("workbuddy-host")
 	if hb, ok := acc.Opaque["hostBase"].(string); ok && hb != "" {
 		hostBase = hb
 	}
 	return core.Identity{
-		UserAgent: desktopUA,
-		MachineID: shared.StableUUID(hostBase, "machine", "workbuddy", acc.UID),
-		SessionID: shared.StableUUID(hostBase, "session", "workbuddy", acc.UID),
-		// Intl does not send a device token.
+		UserAgent:   desktopUA,
+		MachineID:   shared.StableUUID(hostBase, "machine", "workbuddy", acc.UID),
+		SessionID:   shared.StableUUID(hostBase, "session", "workbuddy", acc.UID),
+		DeviceToken: wbDeviceToken(acc, t),
 	}, nil
 }
 
-func (Core) SpecChat(acc *core.Account, body []byte, model string, stream bool) (*engine.RequestSpec, error) {
+func (c Core) SpecChat(acc *core.Account, body []byte, model string, stream bool) (*engine.RequestSpec, error) {
+	return c.specChat(acc, body, model, stream, "")
+}
+
+func (c Core) SpecChatWithSession(acc *core.Account, body []byte, model string, stream bool, sessionID string) (*engine.RequestSpec, error) {
+	return c.specChat(acc, body, model, stream, sessionID)
+}
+
+func (Core) specChat(acc *core.Account, body []byte, model string, stream bool, sessionID string) (*engine.RequestSpec, error) {
 	t, err := tokensOf(acc)
 	if err != nil {
 		return nil, err
@@ -138,13 +150,28 @@ func (Core) SpecChat(acc *core.Account, body []byte, model string, stream bool) 
 	if err != nil {
 		return nil, err
 	}
+	var h http.Header
+	if normalizeProduct(product) == prodIDE {
+		h = chatHeaders(acc, t, id, model, convID)
+	} else {
+		purpose := intlDesktopPurpose(chatBody)
+		interaction := intlChatInteraction(acc, product, body, sessionID, purpose)
+		// harnessMetadata must be part of the body before compression, and it
+		// carries this interaction's stepIndex/contextWindowId/previous id.
+		applyHarnessExtraVars(chatBody, interaction, purpose)
+		// growthEvent rides along only on the first request of a new user turn.
+		applyGrowthEvent(chatBody, interaction, purpose, model, acc.Models)
+		h = chatHeadersWithContext(acc, t, id, model, interaction.conversationID, purpose, interaction)
+		// Remember this request's message id so the next continuation can echo it
+		// as harnessMetadata.previous.conversationMessageId.
+		intlRecordMessage(acc, product, body, sessionID, purpose, h.Get("X-Conversation-Message-ID"))
+	}
+	h.Set("Content-Encoding", "gzip")
 	raw, _ := json.Marshal(chatBody)
 	gz, gerr := gzipBytes(raw)
 	if gerr != nil {
 		return nil, gerr
 	}
-	h := chatHeaders(acc, t, id, model, convID)
-	h.Set("Content-Encoding", "gzip")
 	baseURL, _ := chatEndpoint(product)
 	return &engine.RequestSpec{
 		Method: "POST", URL: baseURL + pathChat, Headers: h,
@@ -171,12 +198,7 @@ func (Core) SpecCredits(acc *core.Account) (*engine.RequestSpec, error) {
 	if err != nil {
 		return nil, err
 	}
-	payload := map[string]any{"PageNumber": 1, "PageSize": 100, "ProductCode": "p_tcaca", "Status": []int{0, 3}}
-	body, _ := json.Marshal(payload)
-	return &engine.RequestSpec{
-		Method: "POST", URL: billingBase + pathBillingUse, Headers: billingHeaders(acc, t),
-		Body: body, ProxyURL: acc.ProxyURL, BucketKey: "workbuddy|" + acc.UID,
-	}, nil
+	return summaryCreditsSpec(acc, t), nil
 }
 
 func (Core) SpecAccountInfo(acc *core.Account) (*engine.RequestSpec, error) {
@@ -189,19 +211,22 @@ func (Core) SpecModels(acc *core.Account) (*engine.RequestSpec, error) {
 		return nil, err
 	}
 	return &engine.RequestSpec{
-		Method: "GET", URL: realmBaseURL + pathConfig, Headers: configHeaders(t, acc.UID),
+		Method: "GET", URL: realmBaseURL + pathConfig, Headers: configHeaders(acc, t),
 		ProxyURL: acc.ProxyURL, BucketKey: "workbuddy|" + acc.UID,
 	}, nil
 }
 
-func (Core) ParseCredits(raw []byte) (*core.CreditSnapshot, error) { return parseBillingCredits(raw) }
+func (Core) ParseCredits(raw []byte) (*core.CreditSnapshot, error) { return parseSummaryCredits(raw) }
 
 func (Core) ParseAccountInfo(raw []byte) (*core.AccountInfo, error) {
-	snap, err := parseBillingCredits(raw)
+	snap, err := parseSummaryCredits(raw)
 	if err != nil {
 		return nil, err
 	}
-	return &core.AccountInfo{Domain: realmDomain, Platform: "WorkBuddy", Credits: snap}, nil
+	return &core.AccountInfo{
+		Domain: realmDomain, Platform: "WorkBuddy", Credits: snap,
+		Package: snap.PlanName, PlanPaid: snap.PlanPaid,
+	}, nil
 }
 
 func (Core) ParseModels(raw []byte) ([]core.ModelInfo, error) { return parseRemoteConfig(raw) }
@@ -218,12 +243,7 @@ func (Core) RefreshToken(acc *core.Account) error {
 	if t.RefreshToken == "" {
 		return fmt.Errorf("no refresh token")
 	}
-	id, _ := (Core{}).BuildIdentity(acc)
-	h := chatHeaders(acc, t, id, "", "")
-	h.Set("X-Refresh-Token", t.RefreshToken)
-	h.Set("X-Auth-Refresh-Source", "plugin")
-	h.Set("X-CodeBuddy-Request", "1")
-	h.Set("Accept-Language", acceptLanguage)
+	h := refreshHeaders(acc, t)
 
 	base := refreshBase(acc, t)
 	req, err := http.NewRequest("POST", base+pathAuthRefresh, strings.NewReader("{}"))

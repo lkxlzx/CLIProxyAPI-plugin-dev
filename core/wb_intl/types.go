@@ -1,24 +1,30 @@
 package wb_intl
 
 // WorkBuddy 国际版 core — fully independent (own endpoints, UA, headers, parse).
-// Differs from wb_cn: intl UA version 5.9.4, X-Domain www.workbuddy.ai,
-// never sends X-Device-Token, X-Private-Data=true, no caller_method.
+// Desktop model profile verified against the 2026-12-10 INTL capture.
+// X-Private-Data=true and X-Client-Product=workbuddy-ai are region-specific.
 const (
 	realmBaseURL   = "https://www.workbuddy.ai"
 	chatXDomain    = "www.workbuddy.ai"
 	chatBaseURL    = "https://www.workbuddy.ai"
 	billingBase    = "https://www.workbuddy.ai"
-	desktopUA      = "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0"
-	realmUA        = "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0"
+	desktopUA      = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
+	realmUA        = "workbuddy-ai/5.12.3 workbuddy-ai/5.12.3 CLI/2.181.0"
 	ideVersion     = "5.9.4"
 	productName    = "workbuddy"
 	realmDomain    = "www.workbuddy.ai"
 	acceptLanguage = "en-US"
 
-	openAISDKPackageVersion = "6.25.0"
+	openAISDKPackageVersion = "7.39.0"
 	openAISDKRuntimeVersion = "v22.21.1"
 
-	desktopClientVersionIntl = "5.9.4"
+	desktopClientVersionIntl = "5.12.3"
+
+	// billingUA is the axios default UA the desktop client uses on the credit
+	// routes; it is NOT the agent string used on the model route.
+	billingUA = "axios/1.16.1"
+	// intlAcceptLanguage is what the credit routes send (Chinese desktop client).
+	intlAcceptLanguage = "zh"
 )
 
 const (

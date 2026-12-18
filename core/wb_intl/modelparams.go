@@ -21,6 +21,10 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
+// effortNone disables thinking. It is not a supportedEfforts level; the
+// catalogue gates it with reasoning.canDisableThinking instead.
+const effortNone = "none"
+
 // findModel returns the catalogue entry for a model id, case-insensitively.
 func findModel(models []core.ModelInfo, model string) *core.ModelInfo {
 	key := strings.ToLower(strings.TrimSpace(model))
@@ -65,6 +69,14 @@ func clampOutputTokens(body map[string]any, mi *core.ModelInfo) bool {
 func resolveEffort(mi *core.ModelInfo, caller string, has bool) (string, bool) {
 	if mi == nil {
 		return caller, has && caller != ""
+	}
+	// "none" disables thinking. It is NOT a level in supportedEfforts — the
+	// catalogue expresses it separately (reasoning.canDisableThinking) — so the
+	// menu check below would reject it and silently promote the caller to the
+	// default level. The 2026-12-10 INTL capture shows every title-generation
+	// call sending "none" while every real turn sends high/max, so honour it.
+	if has && caller == effortNone {
+		return effortNone, true
 	}
 	// Fixed effort: no menu, upstream expects exactly this value.
 	if mi.FixedEffort != "" && len(mi.ReasoningEfforts) == 0 {

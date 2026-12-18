@@ -11,8 +11,13 @@ package wb_cn
 // this file adds a typed view so the panel can show cost per turn.
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 // TokenUsage is the token half of the usage block.
@@ -46,6 +51,15 @@ type Usage struct {
 	// Quota is the remaining allowance when the server reports it; nil on
 	// personal plans (the panel falls back to /billing/meter/*).
 	Quota *float64 `json:"quota"`
+
+	// Optional wire values: pointers distinguish an absent field from explicit 0.
+	// Thinking tokens are independent of completion_tokens_details.reasoning_tokens.
+	CompletionThinkingTokens *int     `json:"completion_thinking_tokens,omitempty"`
+	OriginalCredit           *float64 `json:"original_credit,omitempty"`
+	// Preserve all detail fields (including unknown future fields) in their wire
+	// shape, alongside the existing flat cached/reasoning convenience fields.
+	PromptTokensDetails     json.RawMessage `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails json.RawMessage `json:"completion_tokens_details,omitempty"`
 }
 
 // IsFree reports whether this turn was not charged.
@@ -76,12 +90,10 @@ type rawUsage struct {
 	CacheCreationTokens    int `json:"cache_creation_input_tokens"`
 	PromptCacheWriteTokens int `json:"prompt_cache_write_tokens"`
 
-	PromptTokensDetails struct {
-		CachedTokens int `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
-	CompletionTokensDetails struct {
-		ReasoningTokens int `json:"reasoning_tokens"`
-	} `json:"completion_tokens_details"`
+	CompletionThinkingTokens *int            `json:"completion_thinking_tokens"`
+	OriginalCredit           *float64        `json:"original_credit"`
+	PromptTokensDetails      json.RawMessage `json:"prompt_tokens_details"`
+	CompletionTokensDetails  json.RawMessage `json:"completion_tokens_details"`
 }
 
 // ParseUsage decodes a usage object (either a bare usage block or a full chunk
@@ -98,6 +110,22 @@ func ParseUsage(raw []byte) (*Usage, error) {
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return nil, fmt.Errorf("usage not JSON: %w", err)
 	}
+	var promptDetails struct {
+		CachedTokens int `json:"cached_tokens"`
+	}
+	var completionDetails struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	}
+	if len(r.PromptTokensDetails) > 0 {
+		if err := json.Unmarshal(r.PromptTokensDetails, &promptDetails); err != nil {
+			return nil, fmt.Errorf("usage prompt details: %w", err)
+		}
+	}
+	if len(r.CompletionTokensDetails) > 0 {
+		if err := json.Unmarshal(r.CompletionTokensDetails, &completionDetails); err != nil {
+			return nil, fmt.Errorf("usage completion details: %w", err)
+		}
+	}
 	return &Usage{
 		TokenUsage: TokenUsage{
 			PromptTokens: r.PromptTokens, CompletionTokens: r.CompletionTokens,
@@ -109,11 +137,15 @@ func ParseUsage(raw []byte) (*Usage, error) {
 			CacheReadInputTokens:   r.CacheReadInputTokens,
 			CacheCreationTokens:    r.CacheCreationTokens,
 			PromptCacheWriteTokens: r.PromptCacheWriteTokens,
-			PromptCachedTokens:     r.PromptTokensDetails.CachedTokens,
-			ReasoningTokens:        r.CompletionTokensDetails.ReasoningTokens,
+			PromptCachedTokens:     promptDetails.CachedTokens,
+			ReasoningTokens:        completionDetails.ReasoningTokens,
 		},
-		Credit: r.Credit,
-		Quota:  r.Quota,
+		Credit:                   r.Credit,
+		Quota:                    r.Quota,
+		CompletionThinkingTokens: r.CompletionThinkingTokens,
+		OriginalCredit:           r.OriginalCredit,
+		PromptTokensDetails:      r.PromptTokensDetails,
+		CompletionTokensDetails:  r.CompletionTokensDetails,
 	}, nil
 }
 
@@ -122,9 +154,16 @@ func ParseUsage(raw []byte) (*Usage, error) {
 // is set by buildChatBody), so scanning for the last occurrence is correct.
 func ExtractUsageFromSSE(body []byte) (*Usage, error) {
 	var last []byte
-	for _, line := range splitLines(body) {
-		line = trimPrefixData(line)
-		if len(line) == 0 {
+	r := bufio.NewReader(bytes.NewReader(body))
+	for {
+		line, err := shared.SSEDecoder(r)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("usage SSE: %w", err)
+		}
+		if len(line) == 0 || shared.IsDonePayload(line) {
 			continue
 		}
 		var probe struct {
@@ -141,39 +180,4 @@ func ExtractUsageFromSSE(body []byte) (*Usage, error) {
 		return nil, fmt.Errorf("no usage block in SSE body")
 	}
 	return ParseUsage(last)
-}
-
-// --- small helpers (avoid pulling in bufio/bytes just for this) ---
-
-func splitLines(b []byte) [][]byte {
-	var out [][]byte
-	start := 0
-	for i := 0; i < len(b); i++ {
-		if b[i] == '\n' {
-			out = append(out, b[start:i])
-			start = i + 1
-		}
-	}
-	if start < len(b) {
-		out = append(out, b[start:])
-	}
-	return out
-}
-
-func trimPrefixData(b []byte) []byte {
-	// strip trailing \r
-	for len(b) > 0 && (b[len(b)-1] == '\r' || b[len(b)-1] == ' ') {
-		b = b[:len(b)-1]
-	}
-	// strip leading spaces
-	for len(b) > 0 && b[0] == ' ' {
-		b = b[1:]
-	}
-	if len(b) >= 5 && string(b[:5]) == "data:" {
-		b = b[5:]
-		for len(b) > 0 && b[0] == ' ' {
-			b = b[1:]
-		}
-	}
-	return b
 }

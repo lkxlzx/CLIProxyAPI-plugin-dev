@@ -7,6 +7,7 @@ package wb_cn
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -39,27 +40,40 @@ func TestSummaryPackageCodes(t *testing.T) {
 func TestPackageSpecUsesGivenCodes(t *testing.T) {
 	acc := caAcc()
 	c := Core{}
+	desktop := credTokens{AccessToken: "t", Product: prodWorkBuddy}
 
 	custom := []string{"TCACA_code_007_nzdH5h4Nl0", "TCACA_code_030_BjSt89qTvr"}
-	spec := creditsSpecWithCodes(acc, credTokens{AccessToken: "t"}, creditsFreePath, nil, custom)
+	spec := creditsSpecWithCodes(acc, desktop, creditsFreePath, nil, custom)
 	var body struct {
 		PackageCodes []string `json:"PackageCodes"`
 	}
 	if err := json.Unmarshal(spec.Body, &body); err != nil {
 		t.Fatalf("body: %v", err)
 	}
-	if len(body.PackageCodes) != 2 || body.PackageCodes[0] != custom[0] {
-		t.Errorf("PackageCodes = %v, want %v", body.PackageCodes, custom)
+	// The desktop free request always carries the captured eleven-code list; the
+	// summary-derived list must not narrow it.
+	if !reflect.DeepEqual(body.PackageCodes, wbDesktopFreePackageCodes) {
+		t.Errorf("desktop PackageCodes = %v, want %v", body.PackageCodes, wbDesktopFreePackageCodes)
 	}
 
-	// Empty -> fall back to the built-in list (server rejects a missing array).
-	spec2 := creditsSpecWithCodes(acc, credTokens{AccessToken: "t"}, creditsFreePath, nil, nil)
+	// Non-desktop package queries still honour the caller's list, and an empty
+	// list falls back to the built-in one (the server rejects a missing array).
+	ide := credTokens{AccessToken: "t", Product: prodIDE}
+	spec2 := creditsSpecWithCodes(acc, ide, creditsFreePath, nil, custom)
 	var body2 struct {
 		PackageCodes []string `json:"PackageCodes"`
 	}
 	json.Unmarshal(spec2.Body, &body2)
-	if len(body2.PackageCodes) != len(creditPackageCodes) {
-		t.Errorf("fallback codes = %d, want %d", len(body2.PackageCodes), len(creditPackageCodes))
+	if !reflect.DeepEqual(body2.PackageCodes, custom) {
+		t.Errorf("IDE PackageCodes = %v, want %v", body2.PackageCodes, custom)
+	}
+	spec3 := creditsSpecWithCodes(acc, ide, creditsFreePath, nil, nil)
+	var body3 struct {
+		PackageCodes []string `json:"PackageCodes"`
+	}
+	json.Unmarshal(spec3.Body, &body3)
+	if len(body3.PackageCodes) != len(creditPackageCodes) {
+		t.Errorf("fallback codes = %d, want %d", len(body3.PackageCodes), len(creditPackageCodes))
 	}
 	_ = c
 }

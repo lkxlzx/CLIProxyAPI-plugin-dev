@@ -89,8 +89,18 @@ func activitySpec(acc *core.Account, t credTokens, method, path string, extra ma
 	}
 	// Department full name is sent when the credential carries it; the client
 	// includes it on growth calls so the server can scope enterprise activities.
-	if dept := departmentInfo(acc); dept != "" {
+	if dept := departmentInfo(acc); dept != "" && !(normalizeProduct(t.Product) == prodWorkBuddy && (path == growthBuddyInfoPath || path == ambassadorStatusPath)) {
 		h.Set("X-Department-Info", dept)
+	}
+	// Only these two activity paths have desktop transport evidence in the
+	// captures. Other activity and legacy growth routes keep the web profile.
+	if normalizeProduct(t.Product) == prodWorkBuddy {
+		switch path {
+		case growthBuddyInfoPath:
+			h = wbDesktopNodeHeaders(acc, t)
+		case ambassadorStatusPath:
+			h = wbDesktopAxiosHeaders(acc, t)
+		}
 	}
 	return &engine.RequestSpec{
 		Method: method, URL: chatBaseURL + path, Headers: h, Body: body,

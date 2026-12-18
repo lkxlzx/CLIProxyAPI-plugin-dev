@@ -490,6 +490,10 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				it["used"] = cr.Used
 				it["size"] = cr.Size
 				it["remain_percent"] = cr.Percent
+				// usedPercent drives the 额度 column's percentage + progress bar.
+				// Omitting it let the poll backfill remain/used/size while the bar
+				// stayed stuck at 0.0% until a full /accounts reload.
+				it["usedPercent"] = cr.UsedPercent
 				it["updated_at"] = cr.Updated
 				it["packages"] = cr.Packages
 				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))

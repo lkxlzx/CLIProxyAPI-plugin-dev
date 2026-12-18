@@ -48,8 +48,11 @@ func cloudAgentSpec(acc *core.Account, path string) (*engine.RequestSpec, error)
 	h.Set("X-IDE-Type", "WorkBuddy")
 	h.Set("X-IDE-Name", "WorkBuddy")
 	h.Set("X-IDE-Version", desktopVersionCN())
-	if dept := departmentInfo(acc); dept != "" {
+	if dept := departmentInfo(acc); dept != "" && !(normalizeProduct(t.Product) == prodWorkBuddy && path == cloudAgentEntitlePath) {
 		h.Set("X-Department-Info", dept)
+	}
+	if normalizeProduct(t.Product) == prodWorkBuddy && path == cloudAgentEntitlePath {
+		h = wbDesktopNodeHeaders(acc, t)
 	}
 	return &engine.RequestSpec{
 		Method: "GET", URL: chatBaseURL + path, Headers: h,

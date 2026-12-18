@@ -551,6 +551,7 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
 .mini-bar { width: 110px; height: 5px; border-radius: 999px; background: rgba(100, 116, 139, .16); overflow: hidden; margin-top: 4px; }
 .mini-bar > i { display: block; height: 100%; background: var(--primary-color); border-radius: inherit; }
 .mini-bar.warn > i { background: var(--warning-color); }
+.mini-bar.danger > i { background: var(--danger-color, #ef4444); }
 .tag-expiring { color: var(--warning-color); font-weight: 650; }
 
 .checkin-list { display: flex; flex-direction: column; }
@@ -1069,7 +1070,7 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
       </div>
       <div class="table-wrap" id="accountTableView">
         <table class="data-table account-table">
-          <thead><tr><th>账号</th><th>账号分类</th><th>上游客户端</th><th>操作</th><th>套餐</th><th>可用状态</th><th>凭证有效期</th><th>最近请求</th><th class="right">总积分</th><th class="right">已用量</th><th class="right">剩余量</th><th>额度</th><th>详情</th></tr></thead>
+          <thead><tr><th>账号</th><th>账号分类</th><th>上游客户端</th><th>操作</th><th>套餐</th><th>可用状态</th><th>凭证有效期</th><th>最近请求</th><th class="right">总积分</th><th class="right">已用量</th><th class="right">剩余量</th><th>使用率</th><th>详情</th></tr></thead>
           <tbody id="accountTableBody"></tbody>
         </table>
       </div>
@@ -1696,7 +1697,10 @@ function renderAccountTable() {
     return;
   }
   const rows = list.map((a) => {
-    const p = Math.max(0, Math.min(100, a.credits.usedPercent || 0));
+    // Bar + label both express REMAINING quota, matching the card view and the
+    // official client ("剩余 N%"): 100% remaining = full bar. Percent (floor
+    // remain/size) is the label; clamped to 0..100 for the bar width.
+    const p = Math.max(0, Math.min(100, a.credits.percent || 0));
     const product = a.product || "workbuddy";
     // 出口类型：CodeArts 只有一个出口，名字就叫 CodeArts，不给切换按钮。
     const productButtons = (a.region === "codearts")
@@ -1715,7 +1719,7 @@ function renderAccountTable() {
       <td class="right"><span class="num" title="总积分">${money(a.credits.size)}</span></td>
       <td class="right"><span class="num" title="已用量（历史累计）">${money(a.credits.used)}</span></td>
       <td class="right"><span class="num" title="剩余量">${money(a.credits.remain)}</span></td>
-      <td><div class="quota-cell"><div class="num">${p.toFixed(1)}%</div><div class="mini-bar ${progressClass(p)}"><i style="width:${p}%"></i></div></div></td>
+      <td><div class="quota-cell"><div class="num">剩余 ${(a.credits.percent || 0).toFixed(0)}%</div><div class="mini-bar ${progressClass(p)}"><i style="width:${Math.min(100, Math.max(0, p))}%"></i></div></div></td>
       <td><button class="btn small" data-action="detail" data-id="${a.id}">详情</button></td>
     </tr>`;
   }).join("");
@@ -5488,6 +5492,16 @@ async function syncAccountStatuses() {
       const unavailable = !!item.unavailable;
       const latestStatus = item.latest_request_status || account.latestRequestStatus || "";
       const lastRequestAt = item.last_request_at || account.lastRequestAt || "";
+      // Schedule priority/weight: the smart scheduler writes these into the auth
+      // doc; the status endpoint now carries them so the 调度中心 reflects the
+      // new values within the 2.5s poll instead of waiting ~1 minute for a full
+      // /accounts reload. Only apply when the field is present (accounts with no
+      // schedule value keep their current/default).
+      const hasPriority = item.priority !== undefined && item.priority !== null;
+      const hasWeight = item.weight !== undefined && item.weight !== null;
+      const nextPriority = hasPriority ? (Number(item.priority) || 0) : account.priority;
+      const nextWeight = hasWeight ? (Number(item.weight) || 0) : account.weight;
+      let schedChanged = false;
       if (account.disabled !== disabled || account.status !== status || account.statusMessage !== statusMessage || account.unavailable !== unavailable
           || account.latestRequestStatus !== latestStatus || account.lastRequestAt !== lastRequestAt) {
         account.disabled = disabled;
@@ -5498,11 +5512,20 @@ async function syncAccountStatuses() {
         account.lastRequestAt = lastRequestAt;
         changed = true;
       }
+      if (nextPriority !== account.priority || nextWeight !== account.weight) {
+        account.priority = nextPriority;
+        account.weight = nextWeight;
+        schedChanged = true;
+      }
     });
     if (changed) {
       renderAccountDataViews();
       refreshOpenAccountModalIfSafe();
       saveAccountCache();
+    }
+    if (schedChanged) {
+      // Redraw the 调度中心 so priority/weight bars reflect the write immediately.
+      renderScheduling();
     }
   } catch (_) {
     // Preview mode or transient host error.
@@ -5579,11 +5602,18 @@ async function syncAccountCredits() {
         const used = Number(item.used) || 0;
         const size = Number(item.size) || 0;
         const percent = Number(item.remain_percent) || (size > 0 ? remain / size * 100 : 0);
-        if (account.credits.remain !== remain || account.credits.used !== used || account.credits.size !== size) {
+        // usedPercent drives the 额度 column's percentage + progress bar. The
+        // backend poll now sends it; fall back to computing from used/size for
+        // older payloads so the bar never sticks at 0 after a fresh balance.
+        const usedPercent = item.usedPercent !== undefined && item.usedPercent !== null
+          ? Number(item.usedPercent) || 0
+          : (size > 0 ? Math.round(used / size * 100) : 0);
+        if (account.credits.remain !== remain || account.credits.used !== used || account.credits.size !== size || account.credits.usedPercent !== usedPercent) {
           account.credits.remain = remain;
           account.credits.used = used;
           account.credits.size = size;
           account.credits.percent = percent;
+          account.credits.usedPercent = usedPercent;
           account.credits.updated = item.updated_at ? normalizeTimeShort(item.updated_at) : account.credits.updated;
           changed = true;
         }

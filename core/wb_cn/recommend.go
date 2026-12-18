@@ -79,8 +79,16 @@ func recommendSpec(acc *core.Account, path string) (*engine.RequestSpec, error) 
 	h.Set("X-IDE-Type", "WorkBuddy")
 	h.Set("X-IDE-Name", "WorkBuddy")
 	h.Set("X-IDE-Version", desktopVersionCN())
-	if dept := departmentInfo(acc); dept != "" {
+	if dept := departmentInfo(acc); dept != "" && normalizeProduct(t.Product) != prodWorkBuddy {
 		h.Set("X-Department-Info", dept)
+	}
+	if normalizeProduct(t.Product) == prodWorkBuddy {
+		h = wbDesktopRecommendHeaders(acc, t)
+		if path == recommendQueriesPath {
+			path += "?mode=working&lang=zh"
+		} else if path == recommendScenesPath {
+			path += "?target=local&locale=zh-CN&client=desktop&version=" + desktopVersionCN()
+		}
 	}
 	return &engine.RequestSpec{
 		Method: "GET", URL: chatBaseURL + path, Headers: h,

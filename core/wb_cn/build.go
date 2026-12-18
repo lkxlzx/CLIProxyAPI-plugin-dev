@@ -26,17 +26,24 @@ func buildChatBodyProduct(payload []byte, model, product string) (map[string]any
 // buildChatBodyWithModels is buildChatBodyProduct plus the discovered model
 // catalogue, which drives per-model max_tokens / reasoning_effort validation.
 func buildChatBodyWithModels(payload []byte, model, product string, models []core.ModelInfo) (map[string]any, string, error) {
+	body, convID, _, err := buildChatBodyWithPurpose(payload, model, product, models)
+	return body, convID, err
+}
+
+// buildChatBodyWithPurpose decides IDE purpose once, before parameter injection,
+// and returns that decision to the header and harness lifecycle.
+func buildChatBodyWithPurpose(payload []byte, model, product string, models []core.ModelInfo) (map[string]any, string, string, error) {
 	var in map[string]any
 	if len(payload) > 0 {
 		if err := json.Unmarshal(payload, &in); err != nil {
-			return nil, "", fmt.Errorf("body must be JSON object: %w", err)
+			return nil, "", "", fmt.Errorf("body must be JSON object: %w", err)
 		}
 	} else {
 		in = map[string]any{}
 	}
 	msgs, _ := in["messages"].([]any)
 	if len(msgs) == 0 {
-		return nil, "", fmt.Errorf("messages empty")
+		return nil, "", "", fmt.Errorf("messages empty")
 	}
 	// Anti-fingerprint pipeline (order matters): normalize roles, drop client
 	// system prompts for WorkBuddy's neutral one, neutralize embedded
@@ -45,6 +52,10 @@ func buildChatBodyWithModels(payload []byte, model, product string, models []cor
 	applyDefaultWorkBuddySystemPrompt(in)
 	sanitizeChatBodyObject(in)
 	normalizeToolChoice(in)
+	purpose := ""
+	if normalizeProduct(product) == prodIDE {
+		purpose = idePurpose(in)
+	}
 	if strings.TrimSpace(model) == "" {
 		model = shared.Str(in["model"])
 	}
@@ -80,13 +91,42 @@ func buildChatBodyWithModels(payload []byte, model, product string, models []cor
 		if _, ok := in["reasoning_summary"]; !ok {
 			in["reasoning_summary"] = "auto"
 		}
-		if _, ok := in["verbosity"]; !ok {
-			in["verbosity"] = "high"
+		options, _ := in["stream_options"].(map[string]any)
+		if options == nil {
+			options = map[string]any{}
+		}
+		options["include_usage"] = true
+		in["stream_options"] = options
+		if purpose != "conversation_topic" {
+			if _, ok := in["verbosity"]; !ok {
+				in["verbosity"] = "high"
+			}
+			applyCNTemperature(in, model)
+		}
+	}
+	// WorkBuddy desktop: the same three knobs are on every main-conversation
+	// request in the 2026-12-10 capture (cache_retention 170/170,
+	// reasoning_summary 170/170, verbosity 168/170 — the two misses are the
+	// wb-lite title calls, which are handled by the purpose check below).
+	if normalizeProduct(product) == prodWorkBuddy {
+		topic := strings.EqualFold(wbDesktopPurpose(model), "conversation_topic")
+		if _, ok := in["cache_retention"]; !ok {
+			in["cache_retention"] = "long"
+		}
+		if _, ok := in["reasoning_summary"]; !ok {
+			in["reasoning_summary"] = "auto"
+		}
+		// The title call omits verbosity and temperature entirely.
+		if !topic {
+			if _, ok := in["verbosity"]; !ok {
+				in["verbosity"] = "high"
+			}
+			applyCNTemperature(in, model)
 		}
 	}
 	// Per-model parameter pass: clamp max_tokens and validate reasoning_effort
 	// against the resolved catalogue (see modelparams.go).
-	applyModelParams(in, models, product)
+	applyModelParamsForPurpose(in, models, product, purpose)
 	// Official client uses a dashed UUIDv7 for X-Conversation-ID; reuse the
 	// caller-provided conversation_id when present so a session stays stable.
 	convID := ""
@@ -100,7 +140,7 @@ func buildChatBodyWithModels(payload []byte, model, product string, models []cor
 		// they were created with, but anything this plugin starts is fresh.
 		convID = wbUUIDv7()
 	}
-	return in, convID, nil
+	return in, convID, purpose, nil
 }
 
 // parseBillingCredits parses /v2/billing/meter/get-user-resource.
@@ -309,8 +349,12 @@ func parseRemoteConfig(raw []byte) ([]core.ModelInfo, error) {
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return nil, err
 	}
+	if root.Code != 0 {
+		return nil, fmt.Errorf("config code=%d", root.Code)
+	}
 	ids := cliModelIDs(root.Data.Agents)
 	byID := map[string]map[string]any{}
+	temperatures := map[string]cnTemperature{}
 	for _, m := range root.Data.Models {
 		if id := shared.Str(m["id"]); id != "" {
 			byID[id] = m
@@ -342,6 +386,13 @@ func parseRemoteConfig(raw []byte) ([]core.ModelInfo, error) {
 			ProOnly:     proOnly[id],
 			Vendor:      shared.Str(m["vendor"]),
 		}
+		// CN keeps its own per-model temperature map: the catalogue declares the
+		// sampling temperature the desktop client echoes on model traffic
+		// (capture: hy4flash-free 0.9, deepseek-v4.1-flash 1, wb-lite none).
+		// This is CN-only state — INTL has its own catalogue and its own rule.
+		if raw, ok := m["temperature"]; ok && raw != nil {
+			temperatures[id] = cnTemperature{Value: shared.ToFloat(raw), Set: true}
+		}
 		// reasoning has two shapes:
 		//   a) selectable menu  {supportedEfforts:[...], defaultEffort:"high"}
 		//      -> DefaultEffort is only the initial pick; the user may choose any
@@ -349,6 +400,11 @@ func parseRemoteConfig(raw []byte) ([]core.ModelInfo, error) {
 		//   b) fixed effort     {effort:"medium"}
 		//      -> no menu; the upstream expects exactly this value.
 		if rm, ok := m["reasoning"].(map[string]any); ok {
+			if canDisable, ok := rm["canDisableThinking"].(bool); ok {
+				entry := temperatures[id]
+				entry.CanDisableThinking = &canDisable
+				temperatures[id] = entry
+			}
 			effs := strSlice(rm["supportedEfforts"])
 			if len(effs) > 0 {
 				mi.ReasoningEfforts = effs
@@ -369,6 +425,9 @@ func parseRemoteConfig(raw []byte) ([]core.ModelInfo, error) {
 		mi.Promotions = core.PromotionsFor(id, root.Data.ModelPromo)
 		out = append(out, mi)
 	}
+	cnTemperatureMu.Lock()
+	cnModelTemperatures = temperatures
+	cnTemperatureMu.Unlock()
 	return out, nil
 }
 

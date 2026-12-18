@@ -49,7 +49,11 @@ func TestCloudAgentSpecs(t *testing.T) {
 			if s.Headers.Get("Authorization") == "" {
 				t.Error("missing Authorization")
 			}
-			if got := s.Headers.Get("X-IDE-Type"); got != "WorkBuddy" {
+			if c.name == "entitlement" {
+				if s.Headers.Get("User-Agent") != "node" || s.Headers.Get("X-IDE-Type") != "" {
+					t.Error("entitlement must use the captured node profile without IDE headers")
+				}
+			} else if got := s.Headers.Get("X-IDE-Type"); got != "WorkBuddy" {
 				t.Errorf("X-IDE-Type = %q", got)
 			}
 		})
@@ -124,8 +128,12 @@ func TestCreditsPackageCodes(t *testing.T) {
 		if !strings.Contains(body, `"PackageCodes":[`) {
 			t.Errorf("%s body lacks PackageCodes: %s", path, body)
 		}
-		if !strings.Contains(body, "TCACA_code_002_AkiJS3ZHF5") {
-			t.Errorf("%s body lacks the first package code", path)
+		firstCode := "TCACA_code_002_AkiJS3ZHF5"
+		if path == creditsFreePath {
+			firstCode = "TCACA_code_001_PqouKr6QWV"
+		}
+		if !strings.Contains(body, firstCode) {
+			t.Errorf("%s body lacks its first package code %s", path, firstCode)
 		}
 	}
 	// Summary must stay empty — the server rejects extra fields there.

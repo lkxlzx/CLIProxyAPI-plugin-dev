@@ -72,9 +72,10 @@ func TestInteractionKeysTrace(t *testing.T) {
 	if a["msg"] != a["req"] {
 		t.Error("request id must equal conversation-message-id")
 	}
-	// The wire conversation id is still what the body asked for.
-	if a["convID"] != "conv-1" || b["convID"] != "conv-2" {
-		t.Errorf("wire conv ids = %s / %s, want conv-1 / conv-2", a["convID"], b["convID"])
+	// The desktop client owns one conversation per host session: a body-level
+	// conversation_id is a host control, not a new wire conversation.
+	if a["convID"] != "conv-1" || b["convID"] != a["convID"] {
+		t.Errorf("wire conv ids = %s / %s, want a stable session conversation", a["convID"], b["convID"])
 	}
 }
 

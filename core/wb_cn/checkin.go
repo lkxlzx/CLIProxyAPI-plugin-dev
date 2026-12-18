@@ -121,8 +121,12 @@ func checkinSpec(acc *core.Account, path string) (*engine.RequestSpec, error) {
 	if err != nil {
 		return nil, err
 	}
+	base, h := billingBase, billingHeaders(acc, t)
+	if normalizeProduct(t.Product) == prodWorkBuddy && (path == checkinStatusPath || path == checkinActionPath) {
+		base, h = wbDesktopAPIBase(t), wbDesktopCheckinHeaders(acc, t)
+	}
 	return &engine.RequestSpec{
-		Method: "POST", URL: billingBase + path, Headers: billingHeaders(acc, t),
+		Method: "POST", URL: base + path, Headers: h,
 		Body: []byte("{}"), ProxyURL: acc.ProxyURL, BucketKey: growthBucketKey(acc),
 	}, nil
 }

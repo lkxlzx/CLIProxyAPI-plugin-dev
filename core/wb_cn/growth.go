@@ -424,8 +424,13 @@ func (Core) ReportActivitySpec(acc *core.Account) (*engine.RequestSpec, error) {
 	}
 	payload, _ := json.Marshal([]growthChatEvent{ev})
 	h := billingHeaders(acc, tok)
+	base := billingBase
+	if normalizeProduct(tok.Product) == prodWorkBuddy {
+		base = wbDesktopAPIBase(tok)
+		h = wbDesktopReportHeaders(acc, tok, strings.TrimSpace(tok.AccessToken) != "")
+	}
 	return &engine.RequestSpec{
-		Method: "POST", URL: billingBase + billingReportPath, Headers: h, Body: payload,
+		Method: "POST", URL: base + billingReportPath, Headers: h, Body: payload,
 		ProxyURL: acc.ProxyURL, BucketKey: growthBucketKey(acc),
 	}, nil
 }

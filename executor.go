@@ -4,11 +4,11 @@ package main
 // Classify provider → core.ParseCredential → core.SpecChat → engine.
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -187,69 +187,75 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 	return runStream(req.StreamID, spec, authIndex, model)
 }
 
-// embeddedError reports a business error carried inside an HTTP-200 body. It
-// covers both the bare-JSON shape ({"error":{...}} / {"code":"TM.xxx"}) and the
-// collapsed chat.completion that carries no choices. Returns ("", "") when the
-// body is a normal reply.
+// embeddedError reports a business error carried inside an HTTP-200 body.
+// Keep the body itself intact: callers need the full envelope for status mapping,
+// including WorkBuddy's msg, extError and retry_policy fields.
 func embeddedError(body []byte) (code, message string) {
-	t := bytes.TrimSpace(body)
-	if len(t) == 0 || t[0] != '{' {
-		return "", ""
-	}
 	var obj struct {
 		Error     json.RawMessage `json:"error"`
-		ErrorCode string          `json:"error_code"`
+		ExtError  json.RawMessage `json:"extError"`
+		ErrorCode json.RawMessage `json:"error_code"`
 		Code      json.RawMessage `json:"code"`
 		Message   string          `json:"message"`
+		Msg       string          `json:"msg"`
 		ErrorMsg  string          `json:"error_msg"`
 		Choices   []any           `json:"choices"`
 		Output    []any           `json:"output"`
 	}
-	if json.Unmarshal(t, &obj) != nil {
+	if json.Unmarshal(body, &obj) != nil {
 		return "", ""
 	}
-	// A real completion has choices (or Responses-style output) — never treat it
-	// as an error just because it also echoes a "code" field.
+	msg := shared.FirstNonEmpty(obj.ErrorMsg, obj.Message, obj.Msg)
+	// Explicit errors take precedence even if a gateway includes partial choices.
+	for _, raw := range []json.RawMessage{obj.Error, obj.ExtError} {
+		t := bytes.TrimSpace(raw)
+		if len(t) == 0 || bytes.Equal(t, []byte("null")) || bytes.Equal(t, []byte("false")) {
+			continue
+		}
+		var detail struct {
+			Code    json.RawMessage `json:"code"`
+			Message string          `json:"message"`
+			Msg     string          `json:"msg"`
+			Type    string          `json:"type"`
+		}
+		if json.Unmarshal(t, &detail) == nil {
+			message = shared.FirstNonEmpty(detail.Message, detail.Msg, msg)
+			code = shared.FirstNonEmpty(nonzeroErrorCode(detail.Code), nonzeroErrorCode(obj.ErrorCode), nonzeroErrorCode(obj.Code), detail.Type, "upstream_error")
+			return code, message
+		}
+		var text string
+		if json.Unmarshal(t, &text) == nil && text != "" {
+			return "upstream_error", shared.FirstNonEmpty(text, msg)
+		}
+	}
+	// Normal chunks may echo a benign code/message; do not change their handling.
 	if len(obj.Choices) > 0 || len(obj.Output) > 0 {
 		return "", ""
 	}
-	msg := shared.FirstNonEmpty(obj.ErrorMsg, obj.Message)
-	if len(obj.Error) > 0 && string(obj.Error) != "null" {
-		var e struct {
-			Message string `json:"message"`
-			Code    any    `json:"code"`
-		}
-		if json.Unmarshal(obj.Error, &e) == nil {
-			msg = shared.FirstNonEmpty(e.Message, msg)
-			if c := shared.Str(e.Code); c != "" && c != "0" {
-				return c, msg
-			}
-		}
-		if msg != "" {
-			return "upstream_error", msg
-		}
-	}
-	if c := shared.Str(obj.ErrorCode); c != "" && c != "0" {
+	if c := shared.FirstNonEmpty(nonzeroErrorCode(obj.ErrorCode), nonzeroErrorCode(obj.Code)); c != "" {
 		return c, msg
 	}
-	// Bare {"code":"TM.00001041", "message":...}: a non-zero/non-OK code with no
-	// choices is an error, not an empty reply.
-	if len(obj.Code) > 0 {
-		var codeStr string
-		if json.Unmarshal(obj.Code, &codeStr) == nil && codeStr != "" && codeStr != "0" && !strings.EqualFold(codeStr, "ok") {
-			return codeStr, msg
-		}
-		var codeNum float64
-		if json.Unmarshal(obj.Code, &codeNum) == nil && codeNum != 0 {
-			return fmt.Sprintf("%.0f", codeNum), msg
-		}
-	}
-	// A 200 with neither choices nor output and an explicit message is an error;
-	// an entirely empty object/body is not (leave it to the caller).
 	if msg != "" {
 		return "upstream_error", msg
 	}
 	return "", ""
+}
+
+func nonzeroErrorCode(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		if text != "" && text != "0" && !strings.EqualFold(text, "ok") {
+			return text
+		}
+		return ""
+	}
+	var number json.Number
+	if json.Unmarshal(raw, &number) == nil {
+		if n, err := number.Float64(); err == nil && n != 0 {
+			return number.String()
+		}
+	}
+	return ""
 }
 
 // mapQuotaStatus rewrites an upstream error into the status CPA should act on,
@@ -263,7 +269,18 @@ func embeddedError(body []byte) (code, message string) {
 //   - TM.00001050 积分已耗尽 (credits exhausted): the account is out of quota —
 //     a longer cooldown (300s) so CPA does not keep hammering a credential that
 //     cannot succeed until its credits refresh, but still fails over fast.
-func mapQuotaStatus(status int, body []byte) (int, int, string) {
+func mapQuotaStatus(status int, body []byte) (mappedStatus int, retryAfter int, message string) {
+	// Classification may replace the human summary (e.g. overload -> 429), but
+	// must retain the gateway's original msg/code/extError for diagnosis. Apply
+	// the same redaction/size bound as the existing upstream-body error path.
+	defer func() {
+		if code, _ := embeddedError(body); code != "" {
+			detail := shared.Truncate(shared.RedactSecrets(string(body)), 300)
+			if !strings.Contains(message, detail) {
+				message += ": " + detail
+			}
+		}
+	}()
 	s := string(body)
 	low := strings.ToLower(s)
 	if strings.Contains(s, "TM.00001041") ||
@@ -449,6 +466,9 @@ func looksLikeSSE(b []byte) bool {
 // one non-stream chat.completion object (concatenate delta.content /
 // reasoning_content and tool_call arguments, keep the last non-null usage).
 func collapseSSEToChatCompletion(body []byte, model string) []byte {
+	if !looksLikeSSE(body) {
+		return body // bare JSON errors and completions are already complete bodies
+	}
 	id := ""
 	created := int64(0)
 	usedModel := model
@@ -460,14 +480,23 @@ func collapseSSEToChatCompletion(body []byte, model string) []byte {
 	tcIndex := map[int]map[string]any{} // accumulate per index
 	var tcOrder []int
 
-	for _, line := range splitLinesBytes(body) {
-		line = bytes.TrimSpace(line)
-		if len(line) < 5 || !bytes.HasPrefix(line, []byte("data:")) {
+	r := bufio.NewReader(bytes.NewReader(body))
+	for {
+		data, err := shared.SSEDecoder(r)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			// Never turn an incomplete/oversized event into a successful completion.
+			return shared.MustJSON(map[string]any{"error": map[string]any{
+				"code": "sse_decode_error", "message": err.Error(),
+			}})
+		}
+		if len(data) == 0 || shared.IsDonePayload(data) {
 			continue
 		}
-		data := bytes.TrimSpace(line[5:])
-		if len(data) == 0 || string(data) == "[DONE]" {
-			continue
+		if code, _ := embeddedError(data); code != "" {
+			return data // preserve the complete error envelope, even after content
 		}
 		var chunk struct {
 			ID      string `json:"id"`
@@ -575,14 +604,8 @@ func runStream(streamID string, spec *engine.RequestSpec, authID, model string) 
 	st, err := internal.Eng.OpenStream(ctx, *spec)
 	if err != nil {
 		cancel()
-		var ue *engine.UpstreamError
-		if errors.As(err, &ue) {
-			st2, ra, msg := mapQuotaStatus(ue.Status, ue.Body)
-			internal.RecordRequestStatus(authID, "", internal.ClassifyStatus(st2), st2, string(ue.Body))
-			return shared.UpstreamErr(st2, ra, msg), nil
-		}
-		internal.RecordRequestStatus(authID, "", "error", 502, err.Error())
-		return shared.UpstreamErr(502, 0, err.Error()), nil
+		st2, ra, msg := recordStreamError(authID, err)
+		return shared.UpstreamErr(st2, ra, msg), nil
 	}
 	// Probe the first event BEFORE announcing the stream to the host. This
 	// reproduces V2's preflight: if the upstream reports a business error in its
@@ -592,7 +615,7 @@ func runStream(streamID string, spec *engine.RequestSpec, authID, model string) 
 	var first []byte
 	var firstErr error
 	for {
-		first, firstErr = st.NextEvent()
+		first, firstErr = nextStreamEvent(st)
 		if firstErr != nil || len(first) > 0 {
 			break
 		}
@@ -601,14 +624,8 @@ func runStream(streamID string, spec *engine.RequestSpec, authID, model string) 
 	if firstErr != nil {
 		st.Close()
 		cancel()
-		var ue *engine.UpstreamError
-		if errors.As(firstErr, &ue) {
-			st2, ra, msg := mapQuotaStatus(ue.Status, ue.Body)
-			internal.RecordRequestStatus(authID, "", internal.ClassifyStatus(st2), st2, string(ue.Body))
-			return shared.UpstreamErr(st2, ra, msg), nil
-		}
-		internal.RecordRequestStatus(authID, "", "error", 502, firstErr.Error())
-		return shared.UpstreamErr(502, 0, firstErr.Error()), nil
+		st2, ra, msg := recordStreamError(authID, firstErr)
+		return shared.UpstreamErr(st2, ra, msg), nil
 	}
 	internal.RecordRequestStatus(authID, "", "ok", 200, "")
 
@@ -616,7 +633,7 @@ func runStream(streamID string, spec *engine.RequestSpec, authID, model string) 
 		// No host stream bridge: buffer chunks and return them.
 		chunks := []executorStreamChunk{{Payload: frameSSE(first)}}
 		for {
-			ev, err := st.NextEvent()
+			ev, err := nextStreamEvent(st)
 			if len(ev) > 0 {
 				chunks = append(chunks, executorStreamChunk{Payload: frameSSE(ev)})
 			}
@@ -624,55 +641,90 @@ func runStream(streamID string, spec *engine.RequestSpec, authID, model string) 
 				st.Close()
 				cancel()
 				if err != io.EOF {
-					return shared.UpstreamErr(502, 0, err.Error()), nil
+					st2, ra, msg := recordStreamError(authID, err)
+					return shared.UpstreamErr(st2, ra, msg), nil
 				}
 				break
 			}
 		}
 		return shared.OK(executorStreamResponse{Chunks: chunks})
 	}
-	go pumpStream(streamID, st, cancel, first)
+	go pumpStream(streamID, st, cancel, first, authID)
 	return shared.OK(executorStreamResponse{})
 }
 
-// pumpStream forwards the already-probed first event, then the rest of the
-// stream. On a mid-stream upstream error it closes the host stream with a
-// structured 429 (so CPA can fail over / cool down) instead of a bare message.
-func pumpStream(streamID string, st engine.Stream, cancel context.CancelFunc, first []byte) {
+// nextStreamEvent checks every decoded payload, including errors after a role
+// or content frame. Decoder-provided errors retain their original status/body.
+func nextStreamEvent(st engine.Stream) ([]byte, error) {
+	ev, err := st.NextEvent()
+	var ue *engine.UpstreamError
+	if errors.As(err, &ue) {
+		return nil, err
+	}
+	if code, _ := embeddedError(ev); code != "" {
+		return nil, &engine.UpstreamError{Status: 200, Body: ev}
+	}
+	return ev, err
+}
+
+func recordStreamError(authID string, err error) (int, int, string) {
+	var ue *engine.UpstreamError
+	if errors.As(err, &ue) {
+		st, ra, msg := mapQuotaStatus(ue.Status, ue.Body)
+		internal.RecordRequestStatus(authID, "", internal.ClassifyStatus(st), st, string(ue.Body))
+		return st, ra, msg
+	}
+	internal.RecordRequestStatus(authID, "", "error", 502, err.Error())
+	return 502, 0, err.Error()
+}
+
+// pumpStream forwards the preflighted event and closes the host stream with a
+// structured failure if any later payload or decoder reports an error.
+func pumpStream(streamID string, st engine.Stream, cancel context.CancelFunc, first []byte, authID string) {
+	pumpStreamTo(st, cancel, first, authID,
+		func(payload []byte) error { return emitHostStream(streamID, payload) },
+		func(msg string, detail map[string]any) { closeHostStream(streamID, msg, detail) })
+}
+
+// Callbacks keep stream lifetime/error handling testable without host RPC.
+func pumpStreamTo(st engine.Stream, cancel context.CancelFunc, first []byte, authID string,
+	emit func([]byte) error, closeStream func(string, map[string]any)) {
 	var errMsg string
 	var errDetail map[string]any
 	defer func() {
 		_ = st.Close()
-		cancel() // bound ctx to the stream lifetime (V3 #10)
-		closeHostStream(streamID, errMsg, errDetail)
+		cancel()
+		closeStream(errMsg, errDetail)
 	}()
+	fail := func(err error) {
+		st2, ra, msg := recordStreamError(authID, err)
+		errMsg = msg
+		errDetail = map[string]any{
+			"code": "upstream_http_error", "message": msg,
+			"http_status": st2, "retry_after_seconds": ra,
+		}
+	}
+	if code, _ := embeddedError(first); code != "" {
+		fail(&engine.UpstreamError{Status: 200, Body: first})
+		return
+	}
 	if len(first) > 0 {
-		if e := emitHostStream(streamID, frameSSE(first)); e != nil {
+		if e := emit(frameSSE(first)); e != nil {
 			errMsg = e.Error()
 			return
 		}
 	}
 	for {
-		ev, err := st.NextEvent()
+		ev, err := nextStreamEvent(st)
 		if len(ev) > 0 {
-			if e := emitHostStream(streamID, frameSSE(ev)); e != nil {
+			if e := emit(frameSSE(ev)); e != nil {
 				errMsg = e.Error()
 				return
 			}
 		}
 		if err != nil {
 			if err != io.EOF {
-				var ue *engine.UpstreamError
-				if errors.As(err, &ue) {
-					st2, ra, msg := mapQuotaStatus(ue.Status, ue.Body)
-					errMsg = msg
-					errDetail = map[string]any{
-						"code": "upstream_http_error", "message": msg,
-						"http_status": st2, "retry_after_seconds": ra,
-					}
-				} else {
-					errMsg = err.Error()
-				}
+				fail(err)
 			}
 			return
 		}
@@ -775,20 +827,4 @@ type executorStreamChunk struct {
 
 type executorStreamResponse struct {
 	Chunks []executorStreamChunk `json:"Chunks,omitempty"`
-}
-
-// splitLinesBytes splits b on '\n', returning each line (without the newline).
-func splitLinesBytes(b []byte) [][]byte {
-	var out [][]byte
-	start := 0
-	for i := 0; i < len(b); i++ {
-		if b[i] == '\n' {
-			out = append(out, b[start:i])
-			start = i + 1
-		}
-	}
-	if start < len(b) {
-		out = append(out, b[start:])
-	}
-	return out
 }

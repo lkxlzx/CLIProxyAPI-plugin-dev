@@ -142,9 +142,8 @@ func (c Core) SpecChat(acc *core.Account, body []byte, model string, stream bool
 }
 
 // SpecChatWithSession implements core.SessionAwareCore. sessionID is the Agent
-// session identity the host forwards as X-Session-ID; it keys the per-session
-// trace/span pair so every turn of one Agent session shares one trace id,
-// matching the desktop client which repeats trace + parent across a conversation.
+// session identity the host forwards as X-Session-ID. It anchors the product's
+// conversation state; each user interaction owns its own trace/parent pair.
 func (c Core) SpecChatWithSession(acc *core.Account, body []byte, model string, stream bool, sessionID string) (*engine.RequestSpec, error) {
 	return c.specChat(acc, body, model, stream, sessionID)
 }
@@ -156,7 +155,7 @@ func (c Core) specChat(acc *core.Account, body []byte, model string, stream bool
 	}
 	id, _ := (Core{}).BuildIdentity(acc)
 	product := t.Product
-	chatBody, convID, err := buildChatBodyWithModels(body, model, product, acc.Models)
+	chatBody, convID, purpose, err := buildChatBodyWithPurpose(body, model, product, acc.Models)
 	if err != nil {
 		return nil, err
 	}
@@ -168,6 +167,28 @@ func (c Core) specChat(acc *core.Account, body []byte, model string, stream bool
 	if traceKey == "" {
 		traceKey = convID
 	}
+	// Each active product owns its lifecycle. IDE purpose was already decided
+	// before its body parameter pass; desktop keeps its existing decision path.
+	isDesktop := normalizeProduct(product) == prodWorkBuddy
+	isIDE := normalizeProduct(product) == prodIDE
+	var desktop cnDesktopRequest
+	var ide cnIDERequest
+	if isIDE {
+		ide = cnIDENext(acc, product, sessionID, purpose, chatBody)
+		ide.applyBody(chatBody)
+	} else if isDesktop {
+		desktop = cnDesktopNext(acc, product, sessionID, model, chatBody)
+		purpose = desktop.purpose
+	} else {
+		purpose = wbDesktopPurpose(model)
+	}
+	if isDesktop {
+		desktop.applyBody(chatBody, model, acc.Models)
+	} else if !isIDE {
+		harness := cnNextHarness(acc, product, traceKey, chatBody)
+		topic := strings.EqualFold(purpose, "conversation_topic")
+		applyCNHarnessExtraVars(chatBody, harness, product, topic)
+	}
 	raw, _ := json.Marshal(chatBody)
 	// The official desktop client gzips the chat body and sends
 	// Content-Encoding: gzip (verified on 24 live /v2/chat/completions calls,
@@ -176,15 +197,16 @@ func (c Core) specChat(acc *core.Account, body []byte, model string, stream bool
 	if gerr != nil {
 		return nil, gerr
 	}
-	// Purpose is product-specific: WorkBuddy keys on the model, the IDE keys on
-	// the payload shape (both captured separately).
-	var purpose string
-	if normalizeProduct(product) == prodIDE {
-		purpose = idePurpose(chatBody)
+	var h http.Header
+	if isDesktop {
+		h = cnDesktopHeaders(acc, t)
+		desktop.applyHeaders(h)
+	} else if isIDE {
+		h = chatHeaders(acc, t, id, model, convID, traceKey, purpose, ide)
 	} else {
-		purpose = wbDesktopPurpose(model)
+		h = chatHeaders(acc, t, id, model, convID, traceKey, purpose)
+		cnRecordMessage(acc, product, traceKey, chatBody, h.Get("X-Conversation-Message-Id"))
 	}
-	h := chatHeaders(acc, t, id, model, convID, traceKey, purpose)
 	h.Set("Content-Encoding", "gzip")
 	baseURL, _ := chatEndpoint(product)
 	return &engine.RequestSpec{
@@ -228,7 +250,14 @@ func (Core) SpecCredits(acc *core.Account) (*engine.RequestSpec, error) {
 }
 
 func (Core) SpecAccountInfo(acc *core.Account) (*engine.RequestSpec, error) {
-	return (Core{}).SpecCredits(acc) // billing carries credits; account identity from credential
+	t, err := tokensOf(acc)
+	if err != nil {
+		return nil, err
+	}
+	if normalizeProduct(t.Product) == prodWorkBuddy {
+		return creditsSpec(acc, t, creditsSummaryPath, nil, nil), nil
+	}
+	return (Core{}).SpecCredits(acc)
 }
 
 func (Core) SpecModels(acc *core.Account) (*engine.RequestSpec, error) {
@@ -236,8 +265,12 @@ func (Core) SpecModels(acc *core.Account) (*engine.RequestSpec, error) {
 	if err != nil {
 		return nil, err
 	}
+	base, h := realmBaseURL, configHeaders(t, acc.UID)
+	if normalizeProduct(t.Product) == prodWorkBuddy {
+		base, h = wbDesktopAPIBase(t), wbDesktopConfigHeaders(acc, t)
+	}
 	return &engine.RequestSpec{
-		Method: "GET", URL: realmBaseURL + pathConfig, Headers: configHeaders(t, acc.UID),
+		Method: "GET", URL: base + pathConfig, Headers: h,
 		ProxyURL: acc.ProxyURL, BucketKey: "workbuddy-cn|" + acc.UID,
 	}, nil
 }
@@ -249,6 +282,25 @@ func (Core) ParseCredits(raw []byte) (*core.CreditSnapshot, error) {
 
 // ParseAccountInfo parses billing into AccountInfo (credits + package).
 func (Core) ParseAccountInfo(raw []byte) (*core.AccountInfo, error) {
+	var envelope struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, err
+	}
+	if _, hasPackages := envelope.Data["Packages"]; hasPackages || envelope.Data["CreditGroups"] != nil {
+		summary, err := parseResourceSummary(raw)
+		if err != nil {
+			return nil, err
+		}
+		snap := &core.CreditSnapshot{Unit: "credit", Updated: shared.NowCSTString()}
+		applySummary(snap, summary)
+		snap.Finalize()
+		return &core.AccountInfo{
+			Domain: chatXDomain, Platform: "WorkBuddy", Credits: snap,
+			Package: snap.PlanName, PlanPaid: snap.PlanPaid,
+		}, nil
+	}
 	snap, err := parseBillingCredits(raw)
 	if err != nil {
 		return nil, err
@@ -273,14 +325,19 @@ func (Core) RefreshToken(acc *core.Account) error {
 	if t.RefreshToken == "" {
 		return fmt.Errorf("no refresh token")
 	}
-	id, _ := (Core{}).BuildIdentity(acc)
-	h := chatHeaders(acc, t, id, "", "", "", "")
-	h.Set("X-Refresh-Token", t.RefreshToken)
-	h.Set("X-Auth-Refresh-Source", "plugin")
-	h.Set("X-CodeBuddy-Request", "1")
-	h.Set("Accept-Language", acceptLanguage)
-
+	var h http.Header
 	base := refreshBase(acc, t)
+	if normalizeProduct(t.Product) == prodWorkBuddy {
+		h = wbDesktopRefreshHeaders(acc, t)
+		base = wbDesktopAPIBase(t)
+	} else {
+		id, _ := (Core{}).BuildIdentity(acc)
+		h = chatHeaders(acc, t, id, "", "", "", "")
+		h.Set("X-Refresh-Token", t.RefreshToken)
+		h.Set("X-Auth-Refresh-Source", "plugin")
+		h.Set("X-CodeBuddy-Request", "1")
+		h.Set("Accept-Language", acceptLanguage)
+	}
 	req, err := http.NewRequest("POST", base+pathAuthRefresh, strings.NewReader("{}"))
 	if err != nil {
 		return err

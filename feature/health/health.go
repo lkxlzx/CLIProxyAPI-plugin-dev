@@ -53,6 +53,19 @@ func HandleAccountsStatus() internal.ManagementResponse {
 			it["uid_masked"] = shared.MaskUID(acc.UID)
 			it["domain"] = acc.Domain
 			it["proxy_url"] = acc.ProxyURL
+			// Surface the persisted schedule priority/weight so the 2.5s status
+			// poll can reflect smart-scheduler writes within seconds instead of
+			// waiting for a full /accounts reload (which only happens on explicit
+			// refresh / tab switch — the ~1 minute the panel used to lag). These
+			// live at the auth-doc top level and are already lifted into acc.Fields
+			// by accountFields; emit them only when present so accounts without a
+			// schedule value keep their existing 0/default semantics.
+			if v, ok := acc.Fields["priority"]; ok && v != nil {
+				it["priority"] = v
+			}
+			if v, ok := acc.Fields["weight"]; ok && v != nil {
+				it["weight"] = v
+			}
 		}
 		if rs, ok := internal.LookupRequestStatus(e.AuthIndex, e.ID); ok {
 			it["last_status"] = rs.Status

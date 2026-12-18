@@ -21,7 +21,9 @@ package wb_cn
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
@@ -156,9 +158,49 @@ var creditPackageCodes = []string{
 	"TCACA_code_040_mi9rCYg46x",
 }
 
+// wbDesktopFreePackageCodes is the ordered eleven-code list in wb L548. Keep
+// this separate from the legacy/paid list: a summary's account-specific codes
+// must not narrow the desktop free request.
+var wbDesktopFreePackageCodes = []string{
+	"TCACA_code_001_PqouKr6QWV",
+	"TCACA_code_008_cfWoLwvjU4",
+	"TCACA_code_035_ArVxJcGDsm",
+	"TCACA_code_006_DbXS0lrypC",
+	"TCACA_code_039_KRcQj7wUat",
+	"TCACA_code_040_mi9rCYg46x",
+	"TCACA_code_007_nzdH5h4Nl0",
+	"TCACA_code_028_NtpWi0jzXs",
+	"TCACA_code_037_WxOD3MpI2o",
+	"TCACA_code_029_6wCGEWquYy",
+	"TCACA_code_030_BjSt89qTvr",
+}
+
+func wbDesktopPersonalCredits(t credTokens) bool {
+	return normalizeProduct(t.Product) == prodWorkBuddy && strings.TrimSpace(t.EnterpriseID) == ""
+}
+
+func wbDesktopFreeCreditsSpec(acc *core.Account, t credTokens, now time.Time) *engine.RequestSpec {
+	date := now.In(shared.CSTLoc).Format("2006-01-02")
+	payload := map[string]any{
+		"PageNumber": 1, "PageSize": creditsPageSize,
+		"PackageCodes": wbDesktopFreePackageCodes, "Status": []int{0, 3},
+		"SlicePeriodStartTime": date + " 00:00:00",
+		"SlicePeriodEndTime":   date + " 23:59:59",
+	}
+	body, _ := json.Marshal(payload)
+	return &engine.RequestSpec{
+		Method: "POST", URL: wbDesktopAPIBase(t) + creditsFreePath,
+		Headers: wbDesktopBillingHeaders(acc, t), Body: body,
+		ProxyURL: acc.ProxyURL, BucketKey: growthBucketKey(acc),
+	}
+}
+
 // creditsSpecWithCodes is creditsSpec for the package endpoints, taking the
-// caller's PackageCodes instead of the built-in list.
+// caller's PackageCodes except for the fixed personal free endpoints.
 func creditsSpecWithCodes(acc *core.Account, t credTokens, path string, extra map[string]any, codes []string) *engine.RequestSpec {
+	if wbDesktopPersonalCredits(t) && path == creditsFreePath {
+		return wbDesktopFreeCreditsSpec(acc, t, shared.NowCST())
+	}
 	if len(codes) == 0 {
 		codes = creditPackageCodes
 	}
@@ -181,6 +223,9 @@ func creditsSpecWithCodes(acc *core.Account, t credTokens, path string, extra ma
 // creditsSpec builds one billing request. statuses overrides the default
 // [0,3]; extra fields are merged into the paging envelope.
 func creditsSpec(acc *core.Account, t credTokens, path string, statuses []int, extra map[string]any) *engine.RequestSpec {
+	if wbDesktopPersonalCredits(t) && path == creditsFreePath {
+		return wbDesktopFreeCreditsSpec(acc, t, shared.NowCST())
+	}
 	payload := map[string]any{
 		"PageNumber":         1,
 		"PageSize":           creditsPageSize,
@@ -203,8 +248,14 @@ func creditsSpec(acc *core.Account, t credTokens, path string, statuses []int, e
 		payload[k] = v
 	}
 	body, _ := json.Marshal(payload)
+	base := billingBase
+	var h http.Header
+	h = billingHeaders(acc, t)
+	if wbDesktopPersonalCredits(t) && path == creditsSummaryPath {
+		base, h = wbDesktopAPIBase(t), wbDesktopBillingHeaders(acc, t)
+	}
 	return &engine.RequestSpec{
-		Method: "POST", URL: billingBase + path, Headers: billingHeaders(acc, t),
+		Method: "POST", URL: base + path, Headers: h,
 		Body: body, ProxyURL: acc.ProxyURL, BucketKey: "workbuddy-cn|" + acc.UID,
 	}
 }
