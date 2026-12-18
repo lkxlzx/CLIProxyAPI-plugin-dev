@@ -3176,7 +3176,9 @@ function amTokenOverview(a) {
     return `<div class="am-card" style="margin-bottom:14px"><div class="am-card-head"><div><h3 class="am-card-title">Token 用量</h3><div class="am-card-sub">按账号总额度统计</div></div><button class="btn small" data-am-goto="quota">配置限额</button></div><div class="am-card-body"><div class="am-empty">尚未启用 Token 统计<br><span style="font-size:11px">在「Token 限额」中设置额度后，这里会显示已用、剩余和模型分布。</span></div></div></div>`;
   }
   const periodLabel = amPeriodLabel(q.period);
-  const cumulativeLabel = periodLabel === "永久" ? "永久累计" : `${periodLabel}累计`;
+  // Period usage is filtered by the configured window (daily = today, monthly =
+  // this month, total = lifetime), never a rolled-zero accumulator.
+  const cumulativeLabel = periodLabel === "永久" ? "永久累计" : `${periodLabel}用量`;
   // Real per-model token distribution (no fabricated time-series). Each bar is
   // one model's share of the account's used tokens.
   const modelTotals = Object.keys(q.models || {}).map((m) => ({ model: m, total: Number((q.models[m] || {}).used_tokens || 0) || 0 }))
@@ -3227,7 +3229,7 @@ function renderAccountModalPanels(a) {
   <section class="am-panel active" data-am-panel="overview">
     <div class="am-summary-grid">
       <div class="am-summary-card green" data-am-goto="floor" style="cursor:pointer"><div class="am-summary-label"><span>积分余额</span><span>可用</span></div><div class="am-summary-value">${money(a.credits.remain)} <small>积分</small></div><div class="am-summary-sub">总额 ${money(a.credits.size)} · 已用 ${money(a.credits.used)}${a.creditsFloor > 0 ? ` · 保底 ${amInt(a.creditsFloor)}` : ""}</div></div>
-      <div class="am-summary-card"><div class="am-summary-label"><span>Token 已用</span><span>${amEscape(q.period)}</span></div><div class="am-summary-value">${(q.used > 0 || q.enabled) ? amInt(q.used) : "—"} <small>tokens</small></div><div class="am-summary-sub">${q.limit > 0 ? `额度 ${amQuotaLimitText(q.limit)} · 剩余 ${amInt(Math.max(0, q.limit - q.used))}` : (q.used > 0 ? "累计已用 · 未配置限额" : "尚未配置限额")}</div></div>
+      <div class="am-summary-card"><div class="am-summary-label"><span>Token 已用</span><span>${amEscape(q.period)}</span></div><div class="am-summary-value">${(q.used > 0 || q.enabled) ? amInt(q.used) : "—"} <small>tokens</small></div><div class="am-summary-sub">${q.limit > 0 ? `额度 ${amQuotaLimitText(q.limit)} · 剩余 ${amInt(Math.max(0, q.limit - q.used))}` : (q.used > 0 ? `${amPeriodLabel(q.period)}用量 · 未配置限额` : "尚未配置限额")}</div></div>
       <div class="am-summary-card violet"><div class="am-summary-label"><span>请求数</span><span>累计</span></div><div class="am-summary-value">${amInt(totalRequests)} <small>次</small></div><div class="am-summary-sub"><span class="${successRate >= 95 ? "ok" : "warn"}">成功率 ${successRate.toFixed(1)}%</span></div></div>
       <div class="am-summary-card amber"><div class="am-summary-label"><span>最近请求</span><span>状态</span></div><div class="am-summary-value" style="font-size:16px">${amEscape(a.lastRequestAt || "—")}</div><div class="am-summary-sub">${amEscape(a.latestRequestStatus || a.statusMessage || "暂无请求")}</div></div>
       <div class="am-summary-card"><div class="am-summary-label"><span>可用模型</span><span>当前套餐</span></div><div class="am-summary-value">${amModelCount(a)} <small>个</small></div><div class="am-summary-sub">${amEscape(a.plan.name)} · ${a.plan.paid ? "付费" : "免费"}</div></div>
@@ -3251,16 +3253,16 @@ function renderAccountModalPanels(a) {
     <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">模型使用 Top ${topRows.length}</h3><div class="am-card-sub">按总 Token 排序</div></div><button class="btn small" data-am-goto="models">查看全部模型</button></div><div class="am-card-body" style="padding-top:12px">${topRows.length ? amModelTable(a, 4) : '<div class="am-empty">暂无模型使用数据</div>'}</div></div>
   </section>
   <section class="am-panel" data-am-panel="models">
-    <div class="am-filter-row"><input class="input" placeholder="搜索模型 ID 或名称…"><div class="am-seg"><button class="active">全部</button><button>有请求</button><button>接近限额</button></div><span style="margin-left:auto;color:var(--am-text-muted);font-size:11px">共 ${amModelCount(a)} 个模型 · 累计 ${amInt(q.used)} tokens</span></div>
+    <div class="am-filter-row"><input class="input" placeholder="搜索模型 ID 或名称…"><div class="am-seg"><button class="active">全部</button><button>有请求</button><button>接近限额</button></div><span style="margin-left:auto;color:var(--am-text-muted);font-size:11px">共 ${amModelCount(a)} 个模型 · ${amPeriodLabel(q.period)}用量 ${amInt(q.used)} tokens</span></div>
     <div class="am-table-card">${amModelTable(a)}</div>
   </section>
   <section class="am-panel" data-am-panel="quota">
     <div class="am-quota-editor">
-      <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">Token 限额配置</h3><div class="am-card-sub">账号总额度 + 模型子额度</div></div><span class="badge badge-plan">${amEscape(q.period)}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>账号总额度</label><input data-am-quota-limit value="${q.limit}"><span class="hint">0 表示不限制；当前 ${amQuotaLimitText(q.limit)}</span></div><div class="am-field"><label>重置周期</label>${amSelectHtml("data-am-quota-period", "period", [
+      <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">Token 限额配置</h3><div class="am-card-sub">账号总额度 + 模型子额度</div></div><span class="badge badge-plan">${amEscape(q.period)}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>账号总额度</label><input data-am-quota-limit value="${q.limit}"><span class="hint">0 表示不限制；当前 ${amQuotaLimitText(q.limit)}</span></div><div class="am-field"><label>限额周期</label>${amSelectHtml("data-am-quota-period", "period", [
         { value: "daily", label: "daily（自然日）" },
         { value: "monthly", label: "monthly（自然月）" },
         { value: "total", label: "total（永久累计）" },
-      ], q.period || "monthly")}<span class="hint">周期 ${amEscape(q.periodKey || "—")}</span></div></div><div style="margin-top:16px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><label style="color:var(--am-text-muted);font-size:11px;font-weight:650">模型子额度</label><button class="btn small" type="button" data-am-add-model>+ 添加模型</button></div><div class="am-model-limit-list">${modelLimitRows || '<div class="am-empty">暂无模型子额度</div>'}</div><div class="am-quota-note">模型子额度是账号总额度下的上限，不是额外赠送。下拉列表展示模型 ID、倍率与属性（限时活动 / Pro 专属等）；未配置的模型只受账号总额度约束。</div></div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-quota-save>保存配置</button><button class="btn small" type="button" data-am-quota-default>应用默认 2 亿</button><button class="btn small" type="button" data-am-quota-reset>重置当前周期用量</button></div></div></div>
+      ], q.period || "monthly")}<span class="hint">按周期筛选用量 · 周期 ${amEscape(q.periodKey || "—")}</span></div></div><div style="margin-top:16px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><label style="color:var(--am-text-muted);font-size:11px;font-weight:650">模型子额度</label><button class="btn small" type="button" data-am-add-model>+ 添加模型</button></div><div class="am-model-limit-list">${modelLimitRows || '<div class="am-empty">暂无模型子额度</div>'}</div><div class="am-quota-note">模型子额度是账号总额度下的上限，不是额外赠送。下拉列表展示模型 ID、倍率与属性（限时活动 / Pro 专属等）；未配置的模型只受账号总额度约束。</div></div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-quota-save>保存配置</button><button class="btn small" type="button" data-am-quota-default>应用默认 2 亿</button><button class="btn small" type="button" data-am-quota-reset>清零用量</button></div></div></div>
       <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">当前用量</h3><div class="am-card-sub">保存前预览</div></div><span class="am-status ok">${!q.enabled ? "未启用" : (q.limit > 0 ? "正常" : "不限制")}</span></div><div class="am-card-body"><div class="am-quota-preview"><div class="am-muted">账号总额度</div><div class="big">${amQuotaLimitText(q.limit)}<small>tokens / ${amEscape(q.period)}</small></div><div class="am-progress" style="margin-top:12px"><i style="width:${quotaPercent}%"></i></div><div class="am-progress-meta"><span>已用 ${amInt(q.used)}</span><span>剩余 ${q.limit > 0 ? amInt(Math.max(0, q.limit - q.used)) : "不限制"}</span></div><div style="margin-top:15px;display:flex;flex-direction:column;gap:9px">${topRows.slice(0, 3).map((row) => `<div><div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:5px"><span>${amEscape(row.name || row.model)}</span><span class="am-num">${amInt(row.total)} / ${row.limit > 0 ? amInt(row.limit) : "未限制"}</span></div><div class="am-progress"><i style="width:${row.percent}%"></i></div></div>`).join("") || '<div class="am-empty">暂无模型用量</div>'}</div></div></div></div>
     </div>
   </section>
@@ -4343,7 +4345,7 @@ document.getElementById("accountModalBody").addEventListener("click", async (e) 
         account.modelUsage = [];
       }
       openAccountModal(id);
-      toast("Token 用量已重置", "当前账号的周期用量已清零");
+      toast("Token 用量已重置", "当前账号的累计与当前周期用量已清零");
     } catch (err) {
       toast("重置 Token 用量失败", err && err.message ? err.message : String(err));
     } finally {
@@ -5159,8 +5161,9 @@ function normalizePlanWord(w) {
   }
 }
 
-// normalizeTimeShort turns a unix-seconds number/float or an ISO/RFC3339 string
-// into "MM-DD HH:mm". Returns "—" for empty/unparseable input.
+// normalizeTimeShort turns a unix-seconds number/float, an ISO/RFC3339 string,
+// or a legacy 10-minute bucket label ("HH:MM-HH:MM") into "MM-DD HH:mm".
+// Returns "—" for empty/unparseable input.
 function normalizeTimeShort(v) {
   if (v === null || v === undefined || v === "") return "—";
   let d;
@@ -5169,7 +5172,15 @@ function normalizeTimeShort(v) {
     d = new Date(v > 1e12 ? v : v * 1000);
   } else {
     const s = String(v).trim();
-    if (/^\d+(\.\d+)?$/.test(s)) {
+    const range = s.match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+    if (range) {
+      // Legacy host bucket label: use the bucket END as a point-in-time
+      // fallback, capped at now and rolled back a day if it would be future.
+      const now = new Date();
+      const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number(range[3]), Number(range[4]), 0, 0);
+      if (end.getTime() > now.getTime()) end.setDate(end.getDate() - 1);
+      d = end;
+    } else if (/^\d+(\.\d+)?$/.test(s)) {
       const n = Number(s);
       d = new Date(n > 1e12 ? n : n * 1000);
     } else {
@@ -5234,14 +5245,29 @@ function mapAccountItem(item, prev) {
       remain: Number(credits.remain) || 0,
       used: Number(credits.used) || 0,
       size: Number(credits.size) || 0,
-      percent: Number(credits.remain_percent) || 0,
+      // Accept both aliases: the list endpoint emits remain_percent, while the
+      // detail endpoint (and older caches) may carry "percent". If neither is
+      // present, derive from remain/size so a detail refresh can never show 0%
+      // next to a non-zero remaining balance.
+      percent: (() => {
+        const r = credits.remain_percent ?? credits.percent;
+        if (r !== undefined && r !== null && Number.isFinite(Number(r))) return Number(r);
+        const sz = Number(credits.size) || 0;
+        const rm = Number(credits.remain) || 0;
+        return sz > 0 ? Math.floor(rm / sz * 100) : 0;
+      })(),
       // Official client draws the bar from round(used/size*100), NOT the
       // "剩余N%" label value. Without this the bar filled with "remaining",
       // so a nearly-empty account looked nearly-full.
-      usedPercent: Number(credits.usedPercent) || 0,
+      usedPercent: (() => {
+        const u = credits.usedPercent;
+        if (u !== undefined && u !== null && Number.isFinite(Number(u))) return Number(u);
+        const sz = Number(credits.size) || 0;
+        return sz > 0 ? Math.round((Number(credits.used) || 0) / sz * 100) : 0;
+      })(),
       // updated_at may be a float unix-seconds value (e.g. 1794018999.29) OR an
       // ISO string; normalize both to HH:mm:ss. Never string-slice a number.
-      updated: credits.updated_at ? normalizeTimeShort(credits.updated_at) : "—",
+      updated: (credits.updated_at ?? credits.updated) ? normalizeTimeShort(credits.updated_at ?? credits.updated) : "—",
       packages: credits.packages || []
     },
     checkin: {
@@ -5296,17 +5322,46 @@ function mapAccountItem(item, prev) {
   };
 }
 
-function applyAccountDetail(item) {
-  const mapped = mapAccountItem(item);
+function applyAccountDetail(rawItem) {
+  const mapped = mapAccountItem(rawItem);
   const index = accounts.findIndex((entry) => entry.id === mapped.id);
   if (index >= 0) {
     const existing = accounts[index];
-    mapped.autoClaim = existing.autoClaim;
-    mapped.growth = existing.growth;
-    mapped.models = existing.models || [];
-    mapped._ord = existing._ord;
-    mapped.note = existing.note || mapped.note;
-    accounts[index] = mapped;
+    // MERGE, never wholesale-replace. The detail endpoint is a SUBSET of the
+    // list view: fields it did not carry (disabled/priority/weight/tokenQuota/
+    // modelUsage/todayConsumed + rich sections whose upstream refresh failed)
+    // must survive. Presence is judged on the RAW detail payload, not on the
+    // defaulted mapped object (mapped always has credits/priority/weight=0).
+    const has = (k) => Object.prototype.hasOwnProperty.call(rawItem, k) && rawItem[k] !== undefined && rawItem[k] !== null;
+    const merged = Object.assign({}, existing, mapped);
+    // Restore preserved sections when the detail payload did not supply them.
+    if (!has("credits")) {
+      merged.credits = existing.credits;
+    } else {
+      // Field-level credits merge: a detail snapshot that omits packages (or
+      // carries an empty one after an upstream refresh failure) must not wipe
+      // the already-rendered breakdown.
+      merged.credits = Object.assign({}, existing.credits, mapped.credits);
+      if (!Array.isArray(rawItem.credits.packages) || rawItem.credits.packages.length === 0) {
+        merged.credits.packages = existing.credits.packages || [];
+      }
+    }
+    if (!has("plan")) merged.plan = existing.plan;
+    if (!has("checkin")) merged.checkin = existing.checkin;
+    if (!has("daily")) merged.daily = existing.daily;
+    if (!has("priority")) merged.priority = existing.priority;
+    if (!has("weight")) merged.weight = existing.weight;
+    if (!has("disabled")) merged.disabled = existing.disabled;
+    if (!has("note")) merged.note = existing.note;
+    if (!has("token_quota") && !has("tokenQuota")) merged.tokenQuota = existing.tokenQuota;
+    if (!has("model_usage") && !has("modelUsage")) merged.modelUsage = existing.modelUsage;
+    if (!has("today_consumed") && !has("todayConsumed")) merged.todayConsumed = existing.todayConsumed;
+    if (!has("credit_history") && !has("creditHistory")) merged.creditHistory = existing.creditHistory;
+    merged.autoClaim = existing.autoClaim;
+    merged.growth = existing.growth;
+    merged.models = existing.models || mapped.models;
+    merged._ord = existing._ord;
+    accounts[index] = merged;
   } else {
     accounts.push(mapped);
   }
@@ -5317,7 +5372,12 @@ async function refreshAccountDetail(id) {
   try {
     const response = await managementFetch(`/v0/management/plugins/workbuddy/accounts/detail?auth_index=${encodeURIComponent(id)}`, { credentials: "same-origin" });
     if (!response.ok) return false;
-    const item = await response.json();
+    const body = await response.json();
+    if (!body || body.error) return false;
+    // Backend detail route returns {ok:true, account:{...}}. Unwrap it; only
+    // pass the account object to mapAccountItem (passing the wrapper made every
+    // field undefined and reset credits/status to zero).
+    const item = body.account && typeof body.account === "object" ? body.account : body;
     if (!item || item.error) return false;
     applyAccountDetail(item);
     return true;
@@ -5491,7 +5551,12 @@ async function syncAccountStatuses() {
       const statusMessage = item.status_message || "";
       const unavailable = !!item.unavailable;
       const latestStatus = item.latest_request_status || account.latestRequestStatus || "";
-      const lastRequestAt = item.last_request_at || account.lastRequestAt || "";
+      // Normalize here too: the status poll may return an ISO timestamp while
+      // a legacy cached row held a bucket label; both become one point-in-time
+      // "MM-DD HH:mm" string before comparison/storage.
+      const lastRequestAt = item.last_request_at
+        ? normalizeTimeShort(item.last_request_at)
+        : (account.lastRequestAt || "");
       // Schedule priority/weight: the smart scheduler writes these into the auth
       // doc; the status endpoint now carries them so the 调度中心 reflects the
       // new values within the 2.5s poll instead of waiting ~1 minute for a full
@@ -5542,7 +5607,7 @@ async function syncTokenQuota() {
     const response = await managementFetch("/v0/management/plugins/workbuddy/token-quota", { credentials: "same-origin" });
     if (!response.ok) return;
     const data = await response.json();
-    const items = Array.isArray(data.accounts) ? data.accounts : [];
+    const items = Array.isArray(data.items) ? data.items : (Array.isArray(data.accounts) ? data.accounts : []);
     let changed = false;
     items.forEach((item) => {
       const account = accounts.find((entry) => entry.id === item.auth_index);
@@ -5550,9 +5615,11 @@ async function syncTokenQuota() {
       const previous = amTokenQuota(account);
       const previousUsage = JSON.stringify(account.modelUsage || []);
       const nextUsed = Number(item.used_tokens) || 0;
+      const nextLimits = JSON.stringify(item.model_limits || {});
+      const prevLimits = JSON.stringify(previous.modelLimits || {});
       account.tokenQuota = item;
       account.modelUsage = item.model_usage || [];
-      if (nextUsed !== previous.used || JSON.stringify(account.modelUsage) !== previousUsage) changed = true;
+      if (nextUsed !== previous.used || nextLimits !== prevLimits || JSON.stringify(account.modelUsage) !== previousUsage) changed = true;
     });
     if (changed) { refreshOpenAccountModalIfSafe(); saveAccountCache(); }
   } catch (_) {
@@ -5601,20 +5668,26 @@ async function syncAccountCredits() {
         const remain = Number(item.remain) || 0;
         const used = Number(item.used) || 0;
         const size = Number(item.size) || 0;
-        const percent = Number(item.remain_percent) || (size > 0 ? remain / size * 100 : 0);
+        // Accept both remain_percent (poll) and percent (detail/legacy); when
+        // neither is present derive from remain/size so the label never shows
+        // 0% next to a non-zero balance.
+        const rawPct = item.remain_percent ?? item.percent;
+        const percent = (rawPct !== undefined && rawPct !== null && Number.isFinite(Number(rawPct)))
+          ? Number(rawPct)
+          : (size > 0 ? Math.floor(remain / size * 100) : 0);
         // usedPercent drives the 额度 column's percentage + progress bar. The
         // backend poll now sends it; fall back to computing from used/size for
         // older payloads so the bar never sticks at 0 after a fresh balance.
         const usedPercent = item.usedPercent !== undefined && item.usedPercent !== null
           ? Number(item.usedPercent) || 0
           : (size > 0 ? Math.round(used / size * 100) : 0);
-        if (account.credits.remain !== remain || account.credits.used !== used || account.credits.size !== size || account.credits.usedPercent !== usedPercent) {
+        if (account.credits.remain !== remain || account.credits.used !== used || account.credits.size !== size || account.credits.usedPercent !== usedPercent || account.credits.percent !== percent) {
           account.credits.remain = remain;
           account.credits.used = used;
           account.credits.size = size;
           account.credits.percent = percent;
           account.credits.usedPercent = usedPercent;
-          account.credits.updated = item.updated_at ? normalizeTimeShort(item.updated_at) : account.credits.updated;
+          account.credits.updated = (item.updated_at ?? item.updated) ? normalizeTimeShort(item.updated_at ?? item.updated) : account.credits.updated;
           changed = true;
         }
         // Package detail (expiry, per-package breakdown) also drives the credit

@@ -50,8 +50,10 @@ func HandleAccountsList() internal.ManagementResponse {
 			"success":    e.Success,
 			"failed":     e.Failed,
 		}
-		// Last request: prefer the host's unified recent_requests history; the
-		// plugin's in-memory status only labels the latest result this session.
+		// Last request: always a single point in time. The plugin's in-memory
+		// executor record is exact; the host recent_requests history is only a
+		// 10-minute bucket fallback converted to its end instant by
+		// LastRequestFromEntry.
 		if lastAt, hasAny := internal.LastRequestFromEntry(e); hasAny {
 			view["last_request_at"] = lastAt
 			view["latest_request_status"] = "已请求"
@@ -77,6 +79,12 @@ func HandleAccountsList() internal.ManagementResponse {
 				if _, exists := view[k]; !exists {
 					view[k] = v
 				}
+			}
+			// Use the period-filtered token_quota view so the list's first paint
+			// matches GET /plugins/token-quota (daily/monthly window usage, not
+			// lifetime cumulative).
+			if qv := tokenQuotaView(acc.Fields); qv != nil {
+				view["token_quota"] = qv
 			}
 			// UI contract: token expiry as `token_expires_at` (unix seconds) for the
 			// credential-validity column. The auth block's expiresAt is the CURRENT
@@ -124,20 +132,7 @@ func HandleAccountsList() internal.ManagementResponse {
 		if acc != nil && !e.Disabled {
 			if cr, cerr := internal.Info.GetCachedCredits(acc); cerr == nil && cr != nil {
 				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
-				view["credits"] = map[string]any{
-					"remain": cr.Remain, "used": cr.Used, "size": cr.Size, "percent": cr.Percent,
-					"remain_percent": cr.Percent, "usedPercent": cr.UsedPercent,
-					"expiring": cr.Expiring, "unit": cr.Unit,
-					"updated": cr.Updated, "updated_at": cr.Updated, "packages": cr.Packages,
-					// Grouped breakdown + plan identity. Parsed by FetchCredits from
-					// get-user-resource-summary; the list used to drop them, so the
-					// expanded package view could not show plan_base/benefit splits.
-					"groups":      cr.Groups,
-					"planName":    cr.PlanName,
-					"planPaid":    cr.PlanPaid,
-					"serverTotal": cr.ServerTotal,
-					"frozen":      cr.Frozen,
-				}
+				view["credits"] = creditSnapshotView(cr)
 				view["credit_history"] = internal.CreditHistoryFor(acc)
 				view["today_consumed"] = todayConsumedFor(acc)
 				internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
@@ -229,19 +224,138 @@ type perModelUsage struct {
 	input, output, cached, used, requests int64
 }
 
+// tokenQuotaView builds the period-filtered token_quota view for the account
+// detail endpoint: used/input/output/cached, per-model rows and remaining reflect
+// the configured period window (daily/monthly/weekly bucket; total = lifetime).
+// This keeps a detail refresh consistent with GET /plugins/token-quota, which
+// is the panel's authoritative quota view.
+func tokenQuotaView(fields map[string]any) map[string]any {
+	tq, ok := fields["token_quota"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	num := func(v any) int64 {
+		switch n := v.(type) {
+		case float64:
+			return int64(n)
+		case int64:
+			return n
+		case int:
+			return int64(n)
+		}
+		return 0
+	}
+	str := func(v any) string {
+		s, _ := v.(string)
+		return s
+	}
+	period := strings.ToLower(strings.TrimSpace(str(tq["period"])))
+	if period == "" {
+		period = "monthly"
+	}
+	now := shared.NowCST()
+	models := map[string]any{}
+	modelLimits, _ := tq["model_limits"].(map[string]any)
+	addModel := func(name string, m map[string]any) {
+		limit := num(modelLimits[name])
+		models[name] = map[string]any{
+			"used_tokens":   num(m["used_tokens"]),
+			"input_tokens":  num(m["input_tokens"]),
+			"output_tokens": num(m["output_tokens"]),
+			"cached_tokens": num(m["cached_tokens"]),
+			"requests":      num(m["requests"]),
+			"limit_tokens":  limit,
+			"limit":         limit,
+		}
+	}
+	limitTokens := num(tq["limit_tokens"])
+	var used, input, output, cached int64
+	if period == "total" {
+		used, input, output, cached = num(tq["used_tokens"]), num(tq["input_tokens"]), num(tq["output_tokens"]), num(tq["cached_tokens"])
+		rawModels, _ := tq["models"].(map[string]any)
+		for name, raw := range rawModels {
+			if m, ok := raw.(map[string]any); ok {
+				addModel(name, m)
+			}
+		}
+	} else {
+		periods, _ := tq["periods"].(map[string]any)
+		buckets, _ := periods[period].(map[string]any)
+		var key string
+		switch period {
+		case "daily":
+			key = now.Format("2006-01-02")
+		case "weekly":
+			wd := int(now.Weekday())
+			if wd == 0 {
+				wd = 7
+			}
+			key = now.AddDate(0, 0, -(wd - 1)).Format("2006-01-02")
+		default:
+			key = now.Format("2006-01")
+		}
+		bucket, _ := buckets[key].(map[string]any)
+		if bucket != nil {
+			rawModels, _ := bucket["models"].(map[string]any)
+			for name, raw := range rawModels {
+				if m, ok := raw.(map[string]any); ok {
+					addModel(name, m)
+					used += num(m["used_tokens"])
+					input += num(m["input_tokens"])
+					output += num(m["output_tokens"])
+					cached += num(m["cached_tokens"])
+				}
+			}
+		}
+	}
+	remaining := int64(-1)
+	if limitTokens > 0 {
+		remaining = limitTokens - used
+		if remaining < 0 {
+			remaining = 0
+		}
+	}
+	periodKey := "total"
+	switch period {
+	case "daily":
+		periodKey = now.Format("2006-01-02")
+	case "weekly":
+		wd := int(now.Weekday())
+		if wd == 0 {
+			wd = 7
+		}
+		periodKey = now.AddDate(0, 0, -(wd - 1)).Format("2006-01-02")
+	case "total":
+	default:
+		periodKey = now.Format("2006-01")
+	}
+	_ = modelLimits
+	return map[string]any{
+		"enabled":       tq["enabled"],
+		"limit_tokens":  limitTokens,
+		"unlimited":     limitTokens <= 0,
+		"period":        period,
+		"period_key":    periodKey,
+		"used_tokens":   used,
+		"input_tokens":  input,
+		"output_tokens": output,
+		"cached_tokens": cached,
+		"remaining":     remaining,
+		"model_limits":  tq["model_limits"],
+		"models":        models,
+	}
+}
+
 // tokenQuotaModels extracts per-model token usage from the credential's
-// token_quota.models block (real upstream usage recorded by the plugin's
-// accounting). Returns an empty map when unavailable.
+// token_quota block, filtered to the account's configured period window
+// (daily/monthly/weekly buckets under token_quota.periods; total = cumulative
+// token_quota.models). Returns an empty map when unavailable.
 func tokenQuotaModels(acc *core.Account) map[string]perModelUsage {
 	out := map[string]perModelUsage{}
 	if acc == nil {
 		return out
 	}
 	tq, ok := acc.Fields["token_quota"].(map[string]any)
-	if !ok {
-		return out
-	}
-	models, ok := tq["models"].(map[string]any)
 	if !ok {
 		return out
 	}
@@ -256,19 +370,51 @@ func tokenQuotaModels(acc *core.Account) map[string]perModelUsage {
 		}
 		return 0
 	}
-	for name, raw := range models {
-		m, ok := raw.(map[string]any)
+	readModels := func(raw any) {
+		models, ok := raw.(map[string]any)
 		if !ok {
-			continue
+			return
 		}
-		out[name] = perModelUsage{
-			input:    num(m["input_tokens"]),
-			output:   num(m["output_tokens"]),
-			cached:   num(m["cached_tokens"]),
-			used:     num(m["used_tokens"]),
-			requests: num(m["requests"]),
+		for name, rawRow := range models {
+			m, ok := rawRow.(map[string]any)
+			if !ok {
+				continue
+			}
+			out[name] = perModelUsage{
+				input:    num(m["input_tokens"]),
+				output:   num(m["output_tokens"]),
+				cached:   num(m["cached_tokens"]),
+				used:     num(m["used_tokens"]),
+				requests: num(m["requests"]),
+			}
 		}
 	}
+	period := strings.ToLower(strings.TrimSpace(shared.Str(tq["period"])))
+	if period == "" {
+		period = "monthly"
+	}
+	if period == "total" {
+		readModels(tq["models"])
+		return out
+	}
+	periods, _ := tq["periods"].(map[string]any)
+	buckets, _ := periods[period].(map[string]any)
+	now := shared.NowCST()
+	var key string
+	switch period {
+	case "daily":
+		key = now.Format("2006-01-02")
+	case "weekly":
+		wd := int(now.Weekday())
+		if wd == 0 {
+			wd = 7
+		}
+		key = now.AddDate(0, 0, -(wd - 1)).Format("2006-01-02")
+	default:
+		key = now.Format("2006-01")
+	}
+	bucket, _ := buckets[key].(map[string]any)
+	readModels(bucket["models"])
 	return out
 }
 
@@ -298,16 +444,29 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 	ctx, cancel := internal.ReqCtx()
 	defer cancel()
 	view := map[string]any{
-		"auth_index": e.AuthIndex, "name": e.Name, "uid": acc.UID,
+		"auth_index": e.AuthIndex, "auth_id": e.ID, "name": e.Name, "label": shared.FirstNonEmpty(e.Label, e.Name), "uid": acc.UID,
 		"nickname": acc.Nickname, "domain": acc.Domain, "proxy_url": acc.ProxyURL,
 		"provider": string(acc.Provider), "region": internal.ProviderRegion(acc.Provider),
 		"package_name": acc.PackageName, "plan_paid": acc.PlanPaid, "plan_trial": acc.PlanTrial,
+		"disabled": e.Disabled, "status": internal.AcctStatus(e), "note": e.Note,
+		"success": e.Success, "failed": e.Failed,
 	}
 	// Expose all account-level attributes to the UI.
 	for k, v := range acc.Fields {
 		if _, exists := view[k]; !exists {
 			view[k] = v
 		}
+	}
+	// The raw token_quota block carries lifetime counters, but the UI displays
+	// period-window usage. Override it with the period-filtered view so a detail
+	// refresh never swaps the modal back to the cumulative total.
+	if qv := tokenQuotaView(acc.Fields); qv != nil {
+		view["token_quota"] = qv
+	}
+	// Keep the schedule priority/weight visible on the detail view too, matching
+	// the list/status views (they come through acc.Fields above only when set).
+	if pkg := shared.FirstNonEmpty(acc.PackageName); pkg != "" {
+		view["plan"] = map[string]any{"name": pkg, "paid": acc.PlanPaid, "trial": acc.PlanTrial}
 	}
 	// Canonical proxy for the detail/proxy tab (UI reads `proxy`).
 	view["proxy"] = acc.ProxyURL
@@ -330,8 +489,9 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 				view["last_request_at"] = lastAt
 				view["latest_request_status"] = "已请求"
 			}
-			// The plugin's in-memory status (this session) only adds the latest
-			// result label/message; it is not the source of truth for counts.
+			// The plugin's in-memory status adds the latest result label/message;
+			// LastRequestFromEntry already picks it as the exact time when present
+			// and falls back to the host bucket end otherwise.
 			if rs, ok := internal.LookupRequestStatus(fe.AuthIndex, fe.ID); ok {
 				view["latest_request_status"] = rs.Status
 				if rs.Message != "" {
@@ -358,7 +518,11 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 		}
 	}
 	if cr, cerr := internal.Info.GetCredits(ctx, acc); cerr == nil && cr != nil {
-		view["credits"] = cr
+		// Use the SAME shape as the list view: creditSnapshotView emits both
+		// percent/remain_percent and updated/updated_at. Serializing the raw
+		// CreditSnapshot struct only had "percent"/"updated", so the detail
+		// refresh reset the UI's remain_percent to 0 while keeping the balances.
+		view["credits"] = creditSnapshotView(cr)
 		// Same enrichment the list view does. Without this the detail modal had
 		// no 今日消耗 / 余额流水 / 签到, so opening an account showed less than the
 		// row it was opened from.
@@ -535,6 +699,27 @@ func todayConsumedFor(acc *core.Account) float64 {
 		return v
 	}
 	return internal.TodayConsumedFromLedger(acc)
+}
+
+// creditSnapshotView is the UI-facing credits object shared by the list and
+// detail endpoints. It emits both the aliases the frontend reads
+// (remain_percent/updated_at) and the raw names (percent/updated), keeping the
+// two endpoints shape-identical so a detail refresh cannot zero out percent.
+func creditSnapshotView(cr *core.CreditSnapshot) map[string]any {
+	if cr == nil {
+		return map[string]any{}
+	}
+	return map[string]any{
+		"remain": cr.Remain, "used": cr.Used, "size": cr.Size, "percent": cr.Percent,
+		"remain_percent": cr.Percent, "usedPercent": cr.UsedPercent,
+		"expiring": cr.Expiring, "unit": cr.Unit,
+		"updated": cr.Updated, "updated_at": cr.Updated, "packages": cr.Packages,
+		"groups":      cr.Groups,
+		"planName":    cr.PlanName,
+		"planPaid":    cr.PlanPaid,
+		"serverTotal": cr.ServerTotal,
+		"frozen":      cr.Frozen,
+	}
 }
 
 func packageMaps(pkgs []core.CreditPackage) []map[string]any {

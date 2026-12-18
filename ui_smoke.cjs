@@ -152,5 +152,46 @@ try {
   fail('账号表格行检查: ' + e.message);
 }
 
-console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
-process.exit(failures === 0 ? 0 : 1);
+// 5) 详情刷新（/plugins/accounts/detail）必须解包 {ok:true,account:{...}}，且
+//    合并而非整体替换：详情接口是列表的子集，缺字段不得把已有 disabled/
+//    priority/weight/packages 等清零。（曾出现点详情后使用率变 0%）
+let detailPending = null;
+try {
+  vm.runInContext('renderAccountTable()', sandbox);
+  // renderAll 会调用 renderGrowth → 依赖完整页面 DOM；本沙箱是纯函数冒烟，
+  // 因此只 stub 掉 renderAll，聚焦 applyAccountDetail 的解包/合并契约。
+  vm.runInContext('renderAll = () => {}', sandbox);
+  const det = {
+    ok: true,
+    account: {
+      auth_index: 'idx1', auth_id: 'idx1', name: '冒烟', nickname: '冒烟',
+      region: 'cn', provider: 'workbuddy-cn', status: 'active',
+      // 故意不带 disabled/priority/weight/packages，模拟详情子集
+      credits: { remain: 294.67, used: 55.33, size: 350, percent: 84 },
+    },
+  };
+  vm.runInContext('managementFetch = async () => ({ ok: true, json: async () => __det })', Object.assign(sandbox, { __det: det }));
+  detailPending = vm.runInContext('refreshAccountDetail("idx1")', sandbox).then((ok) => {
+    if (!ok) { fail('详情刷新返回 false'); return; }
+    const acc = vm.runInContext('accounts.find(a => a.id === "idx1")', sandbox);
+    if (!acc || acc.nickname !== '冒烟' || !acc.credits) { fail('详情刷新后账号丢失或被壳覆盖'); return; }
+    const checks = [
+      ['credits.percent', Number(acc.credits.percent) === 84],
+      ['credits.remain', Number(acc.credits.remain) === 294.67],
+      ['preserved disabled', acc.disabled === false],
+      ['preserved packages array', Array.isArray(acc.credits.packages)],
+    ];
+    let okAll = true;
+    for (const [name, cond] of checks) {
+      if (!cond) { fail(`详情刷新 ${name} 不符`); okAll = false; }
+    }
+    if (okAll) pass('详情刷新解包并保留字段');
+  }).catch((e) => fail('详情刷新异常: ' + e.message));
+} catch (e) {
+  fail('详情刷新检查: ' + e.message);
+}
+
+Promise.resolve(detailPending).finally(() => {
+  console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
+  process.exit(failures === 0 ? 0 : 1);
+});

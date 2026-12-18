@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
@@ -90,21 +91,55 @@ func AcctStatus(e hostauth.HostAuthEntry) string {
 	return "active"
 }
 
-// LastRequestFromEntry derives "last request" info from the host's unified
-// request history (recent_requests buckets) + lifetime counters, so the panel
-// reuses CPA's records instead of a plugin-side stats engine. Returns the most
-// recent non-empty bucket's time label (HH:MM-HH:MM today) and whether any
-// request was recorded at all.
+// LastRequestFromEntry returns the latest request timestamp for the UI.
+//
+// The plugin records the exact moment its executor handled the latest request;
+// that precise timestamp wins. The host only exposes 10-minute recent_requests
+// buckets (labels like "09:00-09:10"); when the plugin has no in-memory record
+// (e.g. after a process restart) we convert the newest active bucket to its end
+// instant so the UI still shows a single point in time rather than a range.
 func LastRequestFromEntry(e hostauth.HostAuthEntry) (lastAt string, hasAny bool) {
+	if rs, ok := LookupRequestStatus(e.AuthIndex, e.ID); ok && !rs.Time.IsZero() {
+		return rs.Time.Format(time.RFC3339), true
+	}
 	hasAny = e.Success > 0 || e.Failed > 0
 	// recent_requests is newest-last; scan backwards for the last active bucket.
 	for i := len(e.RecentRequests) - 1; i >= 0; i-- {
 		b := e.RecentRequests[i]
 		if b.Success > 0 || b.Failed > 0 {
-			return shared.Str(b.Time), true
+			label := shared.Str(b.Time)
+			if t, ok := recentBucketEnd(label, time.Now()); ok {
+				return t.Format(time.RFC3339), true
+			}
+			return label, true
 		}
 	}
 	return "", hasAny
+}
+
+// recentBucketEnd converts the host's "HH:MM-HH:MM" 10-minute bucket label into
+// the bucket's end time on the appropriate local day. Buckets that would land
+// in the future (current bucket) are capped at now so the UI never shows a
+// time later than the actual request.
+func recentBucketEnd(label string, now time.Time) (time.Time, bool) {
+	parts := strings.Split(strings.TrimSpace(label), "-")
+	if len(parts) != 2 {
+		return time.Time{}, false
+	}
+	hm, err := time.Parse("15:04", strings.TrimSpace(parts[0]))
+	if err != nil {
+		return time.Time{}, false
+	}
+	y, m, d := now.Date()
+	start := time.Date(y, m, d, hm.Hour(), hm.Minute(), 0, 0, now.Location())
+	if start.After(now) {
+		start = start.AddDate(0, 0, -1)
+	}
+	end := start.Add(10 * time.Minute)
+	if end.After(now) {
+		end = now
+	}
+	return end, true
 }
 
 // ChatEndpointFor returns the upstream chat-completions URL for an account's

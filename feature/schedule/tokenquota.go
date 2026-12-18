@@ -7,22 +7,28 @@ package schedule
 //   token_quota: {
 //     "enabled": bool,
 //     "limit_tokens": int,          // 0 => unlimited
-//     "period": "monthly"|"daily"|"weekly",
+//     "period": "monthly"|"daily"|"weekly"|"total",
 //     "model_limits": {"model": limit},
+//     // lifetime cumulative (never reset by period boundaries)
 //     "used_tokens": int, "input_tokens": int, "output_tokens": int, "cached_tokens": int,
 //     "models": {"model": {"used_tokens": int, "input_tokens": int, "output_tokens": int, "cached_tokens": int}},
-//     "period_start": unix,          // when current period began
+//     // period-window buckets: period -> window key -> counters. The UI/gate
+//     // selects the current window instead of rolling the cumulative ledger to 0.
+//     "periods": {"daily": {"2026-12-18": {...}}, "monthly": {"2026-12": {...}}, ...},
+//     "period_start": unix,          // when the current configuration period began
 //   }
 
 import (
 	"encoding/json"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 const tokenQuotaKey = "token_quota"
@@ -45,7 +51,12 @@ type tokenQuotaConfig struct {
 	OutputTokens int64                     `json:"output_tokens"`
 	CachedTokens int64                     `json:"cached_tokens"`
 	Models       map[string]*tokenCounters `json:"models,omitempty"`
-	PeriodStart  int64                     `json:"period_start,omitempty"`
+	// Periods stores per-window usage buckets keyed by period ("daily",
+	// "monthly", "weekly") and then by window key (CST date/month/week start).
+	// The lifetime counters above are never reset; views and gates select the
+	// bucket for the configured period instead of rolling the ledger to zero.
+	Periods     map[string]map[string]*periodBucket `json:"periods,omitempty"`
+	PeriodStart int64                               `json:"period_start,omitempty"`
 }
 
 type tokenCounters struct {
@@ -56,31 +67,264 @@ type tokenCounters struct {
 	Requests     int64 `json:"requests,omitempty"` // per-model request count (from usage.handle)
 }
 
-// quotaView is the UI-facing shape (returned under `account`/`items`).
+// periodBucket is one concrete period window's usage. Account totals are
+// recomputed from Models (plus Requests) so there is a single source of truth
+// inside the bucket and a model row can never diverge from the account total.
+type periodBucket struct {
+	Requests int64                     `json:"requests,omitempty"`
+	Models   map[string]*tokenCounters `json:"models,omitempty"`
+}
+
+// periodBucketCounters is a read-only view over a period window: account totals
+// plus per-model usage booked inside that window only.
+type periodBucketCounters struct {
+	UsedTokens   int64
+	InputTokens  int64
+	OutputTokens int64
+	CachedTokens int64
+	Requests     int64
+	Models       map[string]*tokenCounters
+}
+
+func (q *tokenQuotaConfig) ensureMaps() {
+	if q.Models == nil {
+		q.Models = map[string]*tokenCounters{}
+	}
+	if q.Periods == nil {
+		q.Periods = map[string]map[string]*periodBucket{}
+	}
+}
+
+// periodBucketKey returns the window key for a period at time t (CST calendar):
+// daily -> YYYY-MM-DD, monthly -> YYYY-MM, weekly -> Monday's YYYY-MM-DD (ISO
+// week starting Monday), total -> "total". Unknown values default to monthly,
+// matching view()/periodElapsed().
+func periodBucketKey(period string, t time.Time) string {
+	cst := t.In(shared.CSTLoc)
+	switch strings.ToLower(strings.TrimSpace(period)) {
+	case "total":
+		return "total"
+	case "daily":
+		return cst.Format("2006-01-02")
+	case "weekly":
+		// Normalize to the Monday of the CST week so the key is stable across
+		// the 7-day window regardless of time of day.
+		wd := int(cst.Weekday())
+		if wd == 0 {
+			wd = 7
+		}
+		monday := cst.AddDate(0, 0, -(wd - 1))
+		return monday.Format("2006-01-02")
+	default:
+		return cst.Format("2006-01")
+	}
+}
+
+// quotaBucket returns the counters for the period window at now. It never
+// mutates or zeroes the lifetime counters. For "total" it is the cumulative
+// ledger; otherwise the current window bucket is selected and converted.
+func quotaBucket(q *tokenQuotaConfig, now time.Time) *periodBucketCounters {
+	if q == nil {
+		return &periodBucketCounters{}
+	}
+	period := strings.ToLower(strings.TrimSpace(q.Period))
+	if period == "total" {
+		b := &periodBucketCounters{
+			UsedTokens: q.UsedTokens, InputTokens: q.InputTokens,
+			OutputTokens: q.OutputTokens, CachedTokens: q.CachedTokens,
+			Models: map[string]*tokenCounters{},
+		}
+		for name, c := range q.Models {
+			if c == nil {
+				continue
+			}
+			cp := *c
+			b.Models[name] = &cp
+			b.Requests += c.Requests
+		}
+		return b
+	}
+	key := periodBucketKey(period, now)
+	b := &periodBucketCounters{Models: map[string]*tokenCounters{}}
+	raw := q.Periods[period][key]
+	if raw == nil {
+		return b
+	}
+	b.Requests = raw.Requests
+	for name, mc := range raw.Models {
+		if mc == nil {
+			continue
+		}
+		cp := *mc
+		b.Models[name] = &cp
+		b.UsedTokens += cp.UsedTokens
+		b.InputTokens += cp.InputTokens
+		b.OutputTokens += cp.OutputTokens
+		b.CachedTokens += cp.CachedTokens
+	}
+	if b.Requests == 0 {
+		for _, mc := range b.Models {
+			b.Requests += mc.Requests
+		}
+	}
+	return b
+}
+
+// quotaBucketModel returns the per-model counters in the selected period window.
+func quotaBucketModel(b *periodBucketCounters, model string) *tokenCounters {
+	if b == nil || b.Models == nil {
+		return nil
+	}
+	if c := b.Models[model]; c != nil {
+		return c
+	}
+	for key, c := range b.Models {
+		if strings.EqualFold(strings.TrimSpace(key), model) {
+			return c
+		}
+	}
+	return nil
+}
+
+// quotaAddToBuckets records usage into every period's window bucket for the
+// request time t. The lifetime counters are updated by the caller separately.
+func quotaAddToBuckets(q *tokenQuotaConfig, t time.Time, total, input, output, cached int64, model string) {
+	if q == nil {
+		return
+	}
+	q.ensureMaps()
+	name := strings.TrimSpace(model)
+	if name == "" {
+		name = "unknown"
+	}
+	for _, period := range []string{"daily", "weekly", "monthly"} {
+		key := periodBucketKey(period, t)
+		if q.Periods[period] == nil {
+			q.Periods[period] = map[string]*periodBucket{}
+		}
+		b := q.Periods[period][key]
+		if b == nil {
+			b = &periodBucket{}
+			q.Periods[period][key] = b
+		}
+		b.Requests++
+		if b.Models == nil {
+			b.Models = map[string]*tokenCounters{}
+		}
+		row := b.Models[name]
+		if row == nil {
+			row = &tokenCounters{}
+			b.Models[name] = row
+		}
+		row.UsedTokens += total
+		row.InputTokens += input
+		row.OutputTokens += output
+		row.CachedTokens += cached
+		row.Requests++
+	}
+}
+
+// quotaModelName normalizes an incoming model string to the catalogue/base id
+// used as the key in model_limits/models. The host/upstream can carry a
+// thinking suffix like "deepseek-v4.1-flash(high)"; configured limits are keyed
+// by the base id, so strip the trailing parenthesised suffix before lookup.
+func quotaModelName(model string) string {
+	m := strings.TrimSpace(model)
+	if i := strings.LastIndex(m, "("); i > 0 && strings.HasSuffix(m, ")") {
+		m = strings.TrimSpace(m[:i])
+	}
+	if m == "" {
+		return "unknown"
+	}
+	return m
+}
+
+// modelLimitFor resolves a configured per-model limit, matching case-insensitively
+// so a limit saved with a different case still applies. It returns the limit and
+// the canonical key that owns it (so usage can be booked against the same key).
+func modelLimitFor(q *tokenQuotaConfig, model string) (int64, string) {
+	if q == nil || len(q.ModelLimits) == 0 {
+		return 0, model
+	}
+	if limit, ok := q.ModelLimits[model]; ok {
+		return limit, model
+	}
+	for key, limit := range q.ModelLimits {
+		if strings.EqualFold(strings.TrimSpace(key), model) {
+			return limit, strings.TrimSpace(key)
+		}
+	}
+	return 0, model
+}
+
+// quotaView is the UI-facing shape (returned under `account`/`items`). Usage
+// fields are filtered to the configured period window (daily = CST day,
+// weekly = CST Mon-Sun week, monthly = CST month, total = lifetime cumulative);
+// the underlying lifetime ledger in q is never cleared.
 func (q *tokenQuotaConfig) view() map[string]any {
 	if q == nil {
 		q = &tokenQuotaConfig{Period: "monthly"}
 	}
+	now := shared.NowCST()
+	bucket := quotaBucket(q, now)
+	// Include every configured per-model limit even before any usage exists, so
+	// the panel can show the saved cap immediately instead of falling back to 0.
 	models := map[string]any{}
-	for name, c := range q.Models {
+	seen := map[string]bool{}
+	addModelRow := func(name string, c *tokenCounters, limit int64) {
+		seen[name] = true
 		models[name] = map[string]any{
 			"used_tokens":   c.UsedTokens,
 			"input_tokens":  c.InputTokens,
 			"output_tokens": c.OutputTokens,
 			"cached_tokens": c.CachedTokens,
 			"requests":      c.Requests,
-			"limit":         q.ModelLimits[name],
+			"limit":         limit,
+			"limit_tokens":  limit,
 		}
 	}
-	modelUsage := make([]any, 0, len(q.Models))
-	for name, c := range q.Models {
-		modelUsage = append(modelUsage, map[string]any{"model": name, "used_tokens": c.UsedTokens, "requests": c.Requests})
+	for name, limit := range q.ModelLimits {
+		c := quotaBucketModel(bucket, name)
+		if c == nil {
+			c = &tokenCounters{}
+		}
+		addModelRow(name, c, limit)
+	}
+	for name, c := range bucket.Models {
+		if seen[name] {
+			continue
+		}
+		addModelRow(name, c, q.ModelLimits[name])
+	}
+	modelNames := make([]string, 0, len(models))
+	for name := range models {
+		modelNames = append(modelNames, name)
+	}
+	sort.Strings(modelNames)
+	modelUsage := make([]any, 0, len(modelNames))
+	for _, name := range modelNames {
+		c := quotaBucketModel(bucket, name)
+		if c == nil {
+			c = &tokenCounters{}
+		}
+		limit := q.ModelLimits[name]
+		modelUsage = append(modelUsage, map[string]any{
+			"model":         name,
+			"used_tokens":   c.UsedTokens,
+			"total_tokens":  c.UsedTokens,
+			"input_tokens":  c.InputTokens,
+			"output_tokens": c.OutputTokens,
+			"cached_tokens": c.CachedTokens,
+			"requests":      c.Requests,
+			"limit":         limit,
+			"limit_tokens":  limit,
+		})
 	}
 	limit := q.LimitTokens
 	unlimited := limit <= 0
 	remaining := int64(-1)
 	if !unlimited {
-		remaining = limit - q.UsedTokens
+		remaining = limit - bucket.UsedTokens
 		if remaining < 0 {
 			remaining = 0
 		}
@@ -90,15 +334,64 @@ func (q *tokenQuotaConfig) view() map[string]any {
 		"limit_tokens":  limit,
 		"unlimited":     unlimited,
 		"period":        internal.FirstNonEmptyLocal(q.Period, "monthly"),
-		"used_tokens":   q.UsedTokens,
-		"input_tokens":  q.InputTokens,
-		"output_tokens": q.OutputTokens,
-		"cached_tokens": q.CachedTokens,
+		"period_key":    quotaPeriodKey(q.Period, q.PeriodStart),
+		"used_tokens":   bucket.UsedTokens,
+		"input_tokens":  bucket.InputTokens,
+		"output_tokens": bucket.OutputTokens,
+		"cached_tokens": bucket.CachedTokens,
 		"remaining":     remaining,
 		"model_limits":  q.ModelLimits,
 		"models":        models,
 		"model_usage":   modelUsage,
 		"period_start":  q.PeriodStart,
+		// Lifetime cumulative counters are retained for reference/backward
+		// compatibility; period-scoped fields above drive limits and display.
+		"cumulative_tokens": q.UsedTokens,
+		"cumulative_models": q.Models,
+	}
+}
+
+// parseQuotaTimestamp parses the host UsageRecord.RequestedAt (Go time.Time
+// JSON, RFC3339 with nanoseconds/timezone) into a time.Time. Accepts a few
+// common serializations as fallbacks; zero/invalid returns ok=false.
+func parseQuotaTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil && !t.IsZero() {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// quotaPeriodKey returns the human-readable current period bucket used by the
+// panel's "周期 …" label: the CST day (2006-01-02) for daily, the CST month
+// (2006-01) for monthly, "week" for weekly, and "total" for the permanent mode.
+func quotaPeriodKey(period string, startUnix int64) string {
+	now := shared.NowCST()
+	switch strings.ToLower(strings.TrimSpace(period)) {
+	case "total":
+		return "total"
+	case "daily":
+		return now.Format("2006-01-02")
+	case "weekly":
+		// Monday of the current CST week, matching periodBucketKey.
+		wd := int(now.Weekday())
+		if wd == 0 {
+			wd = 7
+		}
+		return now.AddDate(0, 0, -(wd - 1)).Format("2006-01-02")
+	default:
+		return now.Format("2006-01")
 	}
 }
 
@@ -161,17 +454,24 @@ func HandleTokenQuotaSet(body []byte) internal.ManagementResponse {
 	}
 	quotaMu.Lock()
 	defer quotaMu.Unlock()
+	idx := internal.ResolveAuthIndex(req.AuthIndex)
+	if idx == "" {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "auth_index required"})
+	}
 	var qView map[string]any
-	err := hostauth.UpdateAuth(req.AuthIndex, func(doc map[string]json.RawMessage) (bool, error) {
+	err := hostauth.UpdateAuth(idx, func(doc map[string]json.RawMessage) (bool, error) {
 		q := loadQuota(doc)
+		prevPeriod := strings.ToLower(strings.TrimSpace(q.Period))
+		nextPeriod := internal.FirstNonEmptyLocal(req.Period, "monthly")
 		q.Enabled = req.Enabled
 		q.LimitTokens = req.LimitTokens
-		q.Period = internal.FirstNonEmptyLocal(req.Period, "monthly")
+		q.Period = nextPeriod
 		q.ModelLimits = req.ModelLimits
-		if q.Models == nil {
-			q.Models = map[string]*tokenCounters{}
-		}
-		if q.PeriodStart == 0 {
+		q.ensureMaps()
+		// Changing the period keeps the lifetime ledger and all existing window
+		// buckets intact; only the selected window changes. period_start is
+		// recorded for diagnostics / display.
+		if !strings.EqualFold(strings.ToLower(strings.TrimSpace(nextPeriod)), prevPeriod) || q.PeriodStart == 0 {
 			q.PeriodStart = time.Now().Unix()
 		}
 		rawQ, _ := json.Marshal(q)
@@ -186,6 +486,8 @@ func HandleTokenQuotaSet(body []byte) internal.ManagementResponse {
 }
 
 // HandleTokenQuotaReset implements POST /plugins/token-quota/reset: zero usage.
+// It clears both the lifetime counters and the current period window buckets
+// (manual reset is explicit; automatic period rollover never clears anything).
 func HandleTokenQuotaReset(body []byte) internal.ManagementResponse {
 	var req struct {
 		AuthIndex string `json:"auth_index"`
@@ -193,13 +495,25 @@ func HandleTokenQuotaReset(body []byte) internal.ManagementResponse {
 	_ = json.Unmarshal(body, &req)
 	quotaMu.Lock()
 	defer quotaMu.Unlock()
-	err := hostauth.UpdateAuth(req.AuthIndex, func(doc map[string]json.RawMessage) (bool, error) {
+	idx := internal.ResolveAuthIndex(req.AuthIndex)
+	if idx == "" {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "auth_index required"})
+	}
+	now := time.Now()
+	err := hostauth.UpdateAuth(idx, func(doc map[string]json.RawMessage) (bool, error) {
 		q := loadQuota(doc)
 		q.UsedTokens, q.InputTokens, q.OutputTokens, q.CachedTokens = 0, 0, 0, 0
 		for _, c := range q.Models {
-			c.UsedTokens, c.InputTokens, c.OutputTokens, c.CachedTokens = 0, 0, 0, 0
+			c.UsedTokens, c.InputTokens, c.OutputTokens, c.CachedTokens, c.Requests = 0, 0, 0, 0, 0
 		}
-		q.PeriodStart = time.Now().Unix()
+		// Clear only the current window for each configured period so past
+		// windows remain intact for historical selection.
+		for _, period := range []string{"daily", "weekly", "monthly"} {
+			if q.Periods[period] != nil {
+				delete(q.Periods[period], periodBucketKey(period, now))
+			}
+		}
+		q.PeriodStart = now.Unix()
 		rawQ, _ := json.Marshal(q)
 		doc[tokenQuotaKey] = rawQ
 		return true, nil
@@ -216,26 +530,40 @@ func HandleTokenQuotaReset(body []byte) internal.ManagementResponse {
 // second self-record here double-counted quota.)
 
 // periodElapsed reports whether the quota period has rolled past start.
+//
+// The calendar boundary is computed in CST (shared.CSTLoc), matching the rest
+// of the plugin (credit slices, calendar-day math). time.Unix is zone-free,
+// but a naive time.Now() comparison would flip the boundary at the host's
+// local midnight instead of China midnight.
 func periodElapsed(period string, startUnix int64) bool {
 	start := time.Unix(startUnix, 0)
 	now := time.Now()
 	switch strings.ToLower(strings.TrimSpace(period)) {
+	case "total":
+		return false // permanent cumulative quota: never resets
 	case "daily":
-		return now.Sub(start) >= 24*time.Hour || now.YearDay() != start.YearDay()
+		nowCST := now.In(shared.CSTLoc)
+		startCST := start.In(shared.CSTLoc)
+		return nowCST.YearDay() != startCST.YearDay() || nowCST.Year() != startCST.Year() ||
+			nowCST.Format("2006-01-02") != startCST.Format("2006-01-02")
 	case "weekly":
 		return now.Sub(start) >= 7*24*time.Hour
 	default: // monthly
-		return now.Month() != start.Month() || now.Year() != start.Year()
+		nowCST := now.In(shared.CSTLoc)
+		startCST := start.In(shared.CSTLoc)
+		return nowCST.Month() != startCST.Month() || nowCST.Year() != startCST.Year()
 	}
 }
 
-// quotaLimitExceeded reports whether an account is already over its limit.
+// quotaLimitExceeded reports whether an account is already over its limit in
+// the currently configured period window.
 func quotaLimitExceeded(authIndex string) bool {
 	q, err := quotaForIndex(authIndex)
 	if err != nil || q == nil || !q.Enabled || q.LimitTokens <= 0 {
 		return false
 	}
-	return q.UsedTokens >= q.LimitTokens
+	bucket := quotaBucket(q, time.Now())
+	return bucket.UsedTokens >= q.LimitTokens
 }
 
 // --- request interception (token quota admission gate) ---------------------
@@ -407,37 +735,24 @@ func PrecheckTokenQuota(authIndex, authID, model string, body []byte) (bool, int
 		return false, 0, ""
 	}
 	now := time.Now()
-	rollQuotaPeriod(q, now)
-	m := strings.TrimSpace(model)
-	if m == "" {
-		m = "unknown"
-	}
+	// Select usage for the configured period window. The lifetime ledger is not
+	// rolled/zeroed here.
+	bucket := quotaBucket(q, now)
+	m := quotaModelName(model)
 	estimate := estimateTokenQuotaRequest(body)
-	pending := quotaPendingTokens("uid:"+authIndex, m, now)
-	if q.LimitTokens > 0 && q.UsedTokens+pending+estimate > q.LimitTokens {
+	pending := quotaPendingTokens("uid:"+authIndex, "", now)
+	if q.LimitTokens > 0 && bucket.UsedTokens+pending+estimate > q.LimitTokens {
 		return true, 60, "WorkBuddy account token quota exceeded for " + m
 	}
-	if limit := q.ModelLimits[m]; limit > 0 {
+	if limit, key := modelLimitFor(q, m); limit > 0 {
 		used := int64(0)
-		if c := q.Models[m]; c != nil {
+		if c := quotaBucketModel(bucket, key); c != nil {
 			used = c.UsedTokens
 		}
-		if used+pending+estimate > limit {
-			return true, 60, "WorkBuddy model token quota exceeded for " + m
+		modelPending := quotaPendingTokens("uid:"+authIndex, key, now)
+		if used+modelPending+estimate > limit {
+			return true, 60, "WorkBuddy model token quota exceeded for " + key
 		}
 	}
 	return false, 0, ""
-}
-
-func rollQuotaPeriod(q *tokenQuotaConfig, now time.Time) {
-	if q.PeriodStart > 0 && periodElapsed(q.Period, q.PeriodStart) {
-		q.UsedTokens, q.InputTokens, q.OutputTokens, q.CachedTokens = 0, 0, 0, 0
-		for _, c := range q.Models {
-			c.UsedTokens, c.InputTokens, c.OutputTokens, c.CachedTokens = 0, 0, 0, 0
-		}
-		q.PeriodStart = now.Unix()
-	}
-	if q.Models == nil {
-		q.Models = map[string]*tokenCounters{}
-	}
 }

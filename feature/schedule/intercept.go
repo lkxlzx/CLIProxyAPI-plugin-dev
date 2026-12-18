@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
@@ -56,31 +57,33 @@ func HandleInterceptAfter(raw []byte) ([]byte, error) {
 		return shared.OK(RequestInterceptResponse{})
 	}
 	now := time.Now()
-	rollQuotaPeriod(q, now)
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = "unknown"
-	}
+	bucket := quotaBucket(q, now)
+	model := quotaModelName(req.Model)
 	key := "uid:" + authIndex
 	estimate := estimateTokenQuotaRequest(req.Body)
-	pending := quotaPendingTokens(key, model, now)
-	if q.LimitTokens > 0 && q.UsedTokens+pending+estimate > q.LimitTokens {
+	limit, limitKey := modelLimitFor(q, model)
+	// Pending reservations are booked under the canonical model key. The account
+	// gate must count ALL in-flight requests for the account (any model); the
+	// per-model gate counts only the matching model's reservations.
+	pending := quotaPendingTokens(key, "", now)
+	modelPending := quotaPendingTokens(key, limitKey, now)
+	if q.LimitTokens > 0 && bucket.UsedTokens+pending+estimate > q.LimitTokens {
 		return shared.OK(RequestInterceptResponse{
 			Terminate: true, StatusCode: 429,
 			ResponseHeaders: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
 			ResponseBody:    tokenQuotaErrorBody("WorkBuddy account token quota exceeded for " + model),
 		})
 	}
-	if limit := q.ModelLimits[model]; limit > 0 {
+	if limit > 0 {
 		used := int64(0)
-		if c := q.Models[model]; c != nil {
+		if c := quotaBucketModel(bucket, limitKey); c != nil {
 			used = c.UsedTokens
 		}
-		if used+pending+estimate > limit {
+		if used+modelPending+estimate > limit {
 			return shared.OK(RequestInterceptResponse{
 				Terminate: true, StatusCode: 429,
 				ResponseHeaders: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
-				ResponseBody:    tokenQuotaErrorBody("WorkBuddy model token quota exceeded for " + model),
+				ResponseBody:    tokenQuotaErrorBody("WorkBuddy model token quota exceeded for " + limitKey),
 			})
 		}
 	}
@@ -117,7 +120,12 @@ func HandleUsageRecord(raw []byte) ([]byte, error) {
 		Model     string `json:"Model"`
 		Alias     string `json:"Alias"`
 		Failed    bool   `json:"Failed"`
-		Detail    struct {
+		// RequestedAt is when the host received the request (time.Time JSON
+		// RFC3339). Bucketing by this timestamp keeps usage in the correct CST
+		// day/week/month bucket even when the usage callback is delayed past a
+		// boundary. Older hosts omit it → fall back to receipt time.
+		RequestedAt string `json:"RequestedAt"`
+		Detail      struct {
 			InputTokens         int64 `json:"InputTokens"`
 			OutputTokens        int64 `json:"OutputTokens"`
 			ReasoningTokens     int64 `json:"ReasoningTokens"`
@@ -146,9 +154,7 @@ func HandleUsageRecord(raw []byte) ([]byte, error) {
 	if model == "" {
 		model = strings.TrimSpace(rec.Alias)
 	}
-	if model == "" {
-		model = "unknown"
-	}
+	model = quotaModelName(model)
 	cached := rec.Detail.CachedTokens
 	if cached == 0 {
 		cached = rec.Detail.CacheReadTokens + rec.Detail.CacheCreationTokens
@@ -158,29 +164,53 @@ func HandleUsageRecord(raw []byte) ([]byte, error) {
 	// later persist would drop the earlier increments (lost update).
 	ledgerMu.Lock()
 	defer ledgerMu.Unlock()
-	name, q, ok := findQuotaByAuth(rec.AuthIndex, rec.AuthID)
-	if !ok || q == nil {
+	// Resolve the credential to a real auth_index (host reports AuthID/AuthIndex;
+	// either may be an index or a file id).
+	idx := internal.ResolveAuthIndex(internal.FirstNonEmptyLocal(strings.TrimSpace(rec.AuthIndex), strings.TrimSpace(rec.AuthID)))
+	if idx == "" {
 		return shared.OK(map[string]any{})
 	}
 	now := time.Now()
-	rollQuotaPeriod(q, now)
-	q.UsedTokens += total
-	q.InputTokens += rec.Detail.InputTokens
-	q.OutputTokens += rec.Detail.OutputTokens
-	q.CachedTokens += cached
-	if q.Models == nil {
-		q.Models = map[string]*tokenCounters{}
+	// Bucket the usage by the request's received time (CST day/week/month),
+	// falling back to now when the host did not report RequestedAt.
+	usedAt := now
+	if t, ok := parseQuotaTimestamp(rec.RequestedAt); ok {
+		usedAt = t
 	}
-	c := q.Models[model]
-	if c == nil {
-		c = &tokenCounters{}
-		q.Models[model] = c
+	err := hostauth.UpdateAuth(idx, func(doc map[string]json.RawMessage) (bool, error) {
+		q := loadQuota(doc)
+		q.ensureMaps()
+		// Lifetime cumulative ledger is always updated (never zeroed on period
+		// boundaries).
+		q.UsedTokens += total
+		q.InputTokens += rec.Detail.InputTokens
+		q.OutputTokens += rec.Detail.OutputTokens
+		q.CachedTokens += cached
+		// Book usage against the canonical configured model key when one exists
+		// (case/whitespace differences in the reported model must not fragment
+		// the ledger and hide usage from the configured limit).
+		bookKey := model
+		if _, key := modelLimitFor(q, model); key != "" {
+			bookKey = key
+		}
+		c := q.Models[bookKey]
+		if c == nil {
+			c = &tokenCounters{}
+			q.Models[bookKey] = c
+		}
+		c.UsedTokens += total
+		c.InputTokens += rec.Detail.InputTokens
+		c.OutputTokens += rec.Detail.OutputTokens
+		c.CachedTokens += cached
+		c.Requests++
+		// Period-window buckets: daily / weekly / monthly filtered by usedAt.
+		quotaAddToBuckets(q, usedAt, total, rec.Detail.InputTokens, rec.Detail.OutputTokens, cached, bookKey)
+		rawQ, _ := json.Marshal(q)
+		doc[tokenQuotaKey] = rawQ
+		return true, nil
+	})
+	if err != nil {
+		return shared.OK(map[string]any{})
 	}
-	c.UsedTokens += total
-	c.InputTokens += rec.Detail.InputTokens
-	c.OutputTokens += rec.Detail.OutputTokens
-	c.CachedTokens += cached
-	c.Requests++
-	persistQuota(name, q)
 	return shared.OK(map[string]any{})
 }

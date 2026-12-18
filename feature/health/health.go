@@ -72,6 +72,11 @@ func HandleAccountsStatus() internal.ManagementResponse {
 			it["last_http_status"] = rs.HTTPStatus
 			it["last_message"] = rs.Message
 			it["last_request_at"] = rs.Time.Format("2006-01-02T15:04:05Z07:00")
+		} else if lastAt, hasAny := internal.LastRequestFromEntry(e); hasAny && lastAt != "" {
+			// Process restart: in-memory exact status is gone. Fall back to the
+			// host recent_requests bucket end (a single point in time), never the
+			// raw "HH:MM-HH:MM" bucket label.
+			it["last_request_at"] = lastAt
 		}
 		items = append(items, it)
 	}
