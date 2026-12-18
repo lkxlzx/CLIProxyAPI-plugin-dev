@@ -220,7 +220,28 @@ try {
   fail('模型中心卡片检查: ' + e.message);
 }
 
-Promise.all([detailPending, modelPending]).finally(() => {
+// 7) 活动中心积分账户「使用率」进度条必须按剩余比例填充（与标签"剩余X%"同向），
+//    不能反向用 used_progress_width。
+let creditsPending = null;
+try {
+  const seed2 = JSON.parse(JSON.stringify(seed));
+  const a0 = seed2[0];
+  a0.ui = Object.assign({}, a0.ui || {}, { remain_percent: 80, used_percent: 20, progress_width: 80, progress_class: "", used_progress_width: 20, used_progress_class: "" });
+  a0.credits = Object.assign({}, a0.credits, { remain: 800, used: 200, size: 1000, packages: [] });
+  vm.runInContext('accounts.splice(0, accounts.length, ...__seed2)', Object.assign(sandbox, { __seed2: seed2 }));
+  vm.runInContext('renderCredits()', sandbox);
+  const html = els['creditsBody'].innerHTML || '';
+  const m = html.match(/class="mini-bar[^"]*"><i style="width:(\d+)%/);
+  if (!m || Number(m[1]) !== 80) {
+    fail('积分账户使用率进度条方向错误: ' + JSON.stringify(m && m[1]) + ' (want 80)');
+  } else {
+    pass('积分账户使用率进度条方向正确');
+  }
+} catch (e) {
+  fail('积分账户使用率进度条检查: ' + e.message);
+}
+
+Promise.all([detailPending, modelPending, creditsPending]).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });

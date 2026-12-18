@@ -2032,7 +2032,7 @@ function renderCredits() {
       <td class="num right">${money(a.credits.remain)}</td>
       <td class="num right">${money(a.credits.used)}</td>
       <td class="num right">${money(a.credits.size)}</td>
-      <td><div>剩余 ${Math.floor(acctUI(a).remain_percent || 0)}%</div><div class="mini-bar ${acctUI(a).used_progress_class || ""}"><i style="width:${acctUI(a).used_progress_width || 0}%"></i></div></td>
+      <td><div>剩余 ${Math.floor(acctUI(a).remain_percent || 0)}%</div><div class="mini-bar ${acctUI(a).progress_class || ""}"><i style="width:${acctUI(a).progress_width || 0}%"></i></div></td>
       <td>${normalizeTimeShort(a.credits.updated)}</td>
     </tr>
     ${packageRows}`;
