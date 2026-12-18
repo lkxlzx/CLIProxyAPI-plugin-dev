@@ -1398,6 +1398,20 @@ const accounts = [];
 // The frontend renders these fields verbatim instead of reducing client-side.
 let uiSummary = {};
 const backendSummary = () => uiSummary || {};
+// Apply a backend-computed ui_summary snapshot and re-render every summary
+// surface that reads it. Returns true when the snapshot changed. Keeping this
+// in one place prevents cards vs tab counts from drifting apart.
+function applyUiSummary(sum) {
+  if (!sum || typeof sum !== "object") return false;
+  const next = JSON.stringify(sum);
+  if (next === JSON.stringify(uiSummary)) return false;
+  uiSummary = sum;
+  renderSummary();
+  renderActivitySummary();
+  renderHealth();
+  renderScheduling();
+  return true;
+}
 
 const state = { realm: "all", status: "all", plan: "all", quota: "all", search: "", sort: "recent", sortDir: "desc", tab: "accounts", accountView: "table", page: 1, pageSize: 10, activityPageSize: 10, schedPage: 1, schedPageSize: 10, schedSortKey: "priority", schedSortDir: "desc", growthAccountId: "", growthHydrated: {}, accountModalId: "", accountModalShowZeroPackages: false, creditExpanded: {} };
 const activityPages = { credits: 1, daily: 1, growth: 1, auto: 1, health: 1 };
@@ -4477,6 +4491,9 @@ async function saveAutoClaim(a, extra = {}) {
     return data;
   }
   renderAutoClaim();
+  // The auto-claim summary card (auto_on / active) is backend-computed; pull a
+  // fresh credits poll so it reflects the new schedule immediately.
+  syncAccountCredits().catch(() => {});
   return data;
 }
 
@@ -5203,6 +5220,7 @@ function restoreAccountCache() {
     const mapped = parsed.accounts.filter((item) => item && item.id);
     if (!mapped.length) return false;
     accounts.splice(0, accounts.length, ...mapped);
+    if (parsed.uiSummary && typeof parsed.uiSummary === "object") uiSummary = parsed.uiSummary;
     state.growthAccountId = (mapped.find((item) => item.region === "cn") || mapped[0]).id;
     return true;
   } catch (_) {
@@ -5222,7 +5240,7 @@ function saveAccountCache() {
       models: [],
       growth: null
     }));
-    localStorage.setItem(ACCOUNT_CACHE_KEY, JSON.stringify({ savedAt: Date.now(), accounts: cachedAccounts }));
+    localStorage.setItem(ACCOUNT_CACHE_KEY, JSON.stringify({ savedAt: Date.now(), accounts: cachedAccounts, uiSummary: uiSummary }));
   } catch (_) { /* storage may be unavailable or full */ }
 }
 
@@ -5279,7 +5297,11 @@ async function hydrateAccountListFast() {
         todayConsumed: prev.todayConsumed !== undefined ? prev.todayConsumed : placeholder.todayConsumed,
         tokenQuota: prev.tokenQuota || placeholder.tokenQuota,
         modelUsage: prev.modelUsage || placeholder.modelUsage,
-        autoClaim: prev.autoClaim || placeholder.autoClaim
+        autoClaim: prev.autoClaim || placeholder.autoClaim,
+        // status-only placeholder carries just the 4 status ui fields; keep the
+        // previously computed rich ui block (quota/scheduling/expiry) so cards
+        // and columns don't flash to zeros during the fast path.
+        ui: Object.assign({}, prev.ui || {}, placeholder.ui || {})
       });
     });
     const combined = mapped.concat(preserved);
@@ -5570,6 +5592,10 @@ async function syncAccountCredits() {
         }
       }
     });
+    // The credits poll carries a fresh backend ui_summary (computed from the
+    // same freshly-fetched balances/status). Apply it so every card and tab
+    // count stays in lockstep instead of sticking at the page-load snapshot.
+    if (data.ui_summary && typeof data.ui_summary === "object") applyUiSummary(data.ui_summary);
     // Always redraw the summary cards on every credit poll so the "today
     // consumed" cards refresh in lockstep with the available-balance cards
     // (both are computed from the same account snapshot here). Tying this to

@@ -150,7 +150,7 @@ func TestStatusUIResolvesLastStatus(t *testing.T) {
 
 func TestSumUIUsesActivityHooks(t *testing.T) {
 	oldAuto, oldTodo := AutoClaimEnabledCountFunc, GrowthTodoCountFunc
-	AutoClaimEnabledCountFunc = func() int { return 3 }
+	AutoClaimEnabledCountFunc = func(activeAuthIndexes []string) int { return 3 }
 	GrowthTodoCountFunc = func() int { return 5 }
 	defer func() { AutoClaimEnabledCountFunc, GrowthTodoCountFunc = oldAuto, oldTodo }()
 
@@ -175,5 +175,49 @@ func TestSchedExpiryAndDaysLabels(t *testing.T) {
 	dl := schedDaysText(exp["nearest_days"], exp["nearest_known"])
 	if dl["cls"] != "badge-error" || dl["text"] != "2.0 天" {
 		t.Errorf("days_label = %v", dl)
+	}
+}
+
+// creditSnapshotView stores packages as []map[string]any, not []any; expiry
+// aggregates must still see them (regression: they used to be silently zero).
+func TestExpirySummaryHandlesMapSlice(t *testing.T) {
+	credits := map[string]any{
+		"remain": 100.0,
+		"packages": []map[string]any{
+			{"remain": 50.0, "days": 2.0, "expired": false},
+			{"remain": 30.0, "days": 10.0, "expired": false},
+		},
+	}
+	exp := ExpirySummary(credits)
+	if exp["bucket_3"] != 50.0 || exp["bucket_15"] != 80.0 || exp["total"] != 80.0 {
+		t.Fatalf("expiry summary with []map packages = %v", exp)
+	}
+	if got := todayExpiringCredits(map[string]any{
+		"packages": []map[string]any{{"remain": 7.0, "days": 0.0, "expired": false}},
+	}); got != 7.0 {
+		t.Fatalf("todayExpiringCredits with []map packages = %v, want 7", got)
+	}
+}
+
+func TestSumUIAutoClaimOnlyActives(t *testing.T) {
+	var gotIdx []string
+	oldAuto, oldTodo := AutoClaimEnabledCountFunc, GrowthTodoCountFunc
+	AutoClaimEnabledCountFunc = func(activeAuthIndexes []string) int {
+		gotIdx = activeAuthIndexes
+		return len(activeAuthIndexes)
+	}
+	GrowthTodoCountFunc = nil
+	defer func() { AutoClaimEnabledCountFunc, GrowthTodoCountFunc = oldAuto, oldTodo }()
+
+	views := []map[string]any{
+		{"auth_index": "a1", "disabled": false, "ui": map[string]any{"effective_status": "active"}},
+		{"auth_index": "a2", "disabled": true, "ui": map[string]any{"effective_status": "disabled"}},
+	}
+	sum := SumUI(views)
+	if len(gotIdx) != 1 || gotIdx[0] != "a1" {
+		t.Fatalf("active auth indexes = %v, want [a1]", gotIdx)
+	}
+	if sum["auto_on"] != 1 {
+		t.Errorf("auto_on = %v want 1", sum["auto_on"])
 	}
 }

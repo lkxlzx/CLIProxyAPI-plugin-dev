@@ -14,6 +14,25 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
+// mapSlice coerces a JSON/Go slice of package rows into []map[string]any.
+// creditSnapshotView stores packages as []map[string]any (not []any), so a bare
+// []any assertion silently yielded nil and zeroed every expiry aggregate.
+func mapSlice(v any) []map[string]any {
+	switch t := v.(type) {
+	case []map[string]any:
+		return t
+	case []any:
+		out := make([]map[string]any, 0, len(t))
+		for _, raw := range t {
+			if m, ok := raw.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 // schedBands mirrors the priority tier legend the panel renders. The backend
 // owns these thresholds so the UI just picks the matching band by `key`.
 var schedBands = []map[string]any{
@@ -183,13 +202,12 @@ func parseLooseTime(s string) (time.Time, bool) {
 // Returns: total(≤15d), tightest bucket (3/7/15 or 0), amount at tightest,
 // nearest valid expiry days (or -1 when unknown), hasExpiredWithRemain.
 func ExpirySummary(credits map[string]any) map[string]any {
-	pkgs, _ := credits["packages"].([]any)
+	pkgs := mapSlice(credits["packages"])
 	var sums = map[int]float64{3: 0, 7: 0, 15: 0}
 	hasExpired := false
 	nearest := -1.0
 	nearestKnown := false
-	for _, raw := range pkgs {
-		p, _ := raw.(map[string]any)
+	for _, p := range pkgs {
 		if p == nil {
 			continue
 		}
@@ -426,11 +444,10 @@ func clampWeightBar(w int64) int64 {
 // computeSchedPriorityFromCredits mirrors ComputeAutoPriority tier logic against
 // a credits view map (used only when the credential has no persisted value).
 func computeSchedPriorityFromCredits(credits map[string]any) int64 {
-	pkgs, _ := credits["packages"].([]any)
+	pkgs := mapSlice(credits["packages"])
 	best := -1
 	expiredWithRemain := false
-	for _, raw := range pkgs {
-		p, _ := raw.(map[string]any)
+	for _, p := range pkgs {
 		if p == nil {
 			continue
 		}
@@ -557,9 +574,20 @@ func SumUI(views []map[string]any) map[string]any {
 	}
 	taskDone = checked + lit
 	// Auto-claim enabled count and pending growth-task total are provided by
-	// the activity feature via hooks (they own the state/cache).
+	// the activity feature via hooks (they own the state/cache). Only count
+	// non-disabled accounts that exist in the current view, matching the
+	// original "active accounts with autoClaim.enabled" semantics.
 	if AutoClaimEnabledCountFunc != nil {
-		autoOn = AutoClaimEnabledCountFunc()
+		activeIdx := make([]string, 0, len(views))
+		for _, v := range views {
+			if shared.Truthy(v["disabled"]) {
+				continue
+			}
+			if idx := shared.Str(v["auth_index"]); idx != "" {
+				activeIdx = append(activeIdx, idx)
+			}
+		}
+		autoOn = AutoClaimEnabledCountFunc(activeIdx)
 	}
 	if GrowthTodoCountFunc != nil {
 		todo = GrowthTodoCountFunc()
@@ -701,10 +729,9 @@ func todayExpiringCredits(credits map[string]any) float64 {
 	if credits == nil {
 		return 0
 	}
-	pkgs, _ := credits["packages"].([]any)
+	pkgs := mapSlice(credits["packages"])
 	total := 0.0
-	for _, raw := range pkgs {
-		p, _ := raw.(map[string]any)
+	for _, p := range pkgs {
 		if p == nil {
 			continue
 		}
@@ -790,6 +817,6 @@ func schedDaysText(daysAny any, known any) map[string]any {
 
 // Hooks populated by feature/activity (avoids an internal -> feature import).
 var (
-	AutoClaimEnabledCountFunc func() int
+	AutoClaimEnabledCountFunc func(activeAuthIndexes []string) int
 	GrowthTodoCountFunc       func() int
 )

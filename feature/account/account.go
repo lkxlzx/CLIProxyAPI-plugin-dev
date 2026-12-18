@@ -16,6 +16,193 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
+// buildAccountView builds the UI-facing view for one account. Shared by the
+// account list and the credits poll (which recomputes ui_summary after fresh
+// balances arrive). recordLedger controls whether the local credit ledger is
+// written; the credits poll already records it, so its summary rebuild skips
+// the duplicate write.
+func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Provider, region string, recordLedger bool) map[string]any {
+	view := map[string]any{
+		"auth_index": e.AuthIndex,
+		"auth_id":    e.ID,
+		"name":       e.Name,
+		"label":      shared.FirstNonEmpty(e.Label, e.Name),
+		"provider":   string(prov),
+		"region":     region,
+		"disabled":   e.Disabled,
+		"status":     internal.AcctStatus(e),
+		"note":       e.Note,
+		"success":    e.Success,
+		"failed":     e.Failed,
+	}
+	// Last request: always a single point in time. The plugin's in-memory
+	// executor record is exact; the host recent_requests history is only a
+	// 10-minute bucket fallback converted to its end instant by
+	// LastRequestFromEntry.
+	if lastAt, hasAny := internal.LastRequestFromEntry(e); hasAny {
+		view["last_request_at"] = lastAt
+		view["latest_request_status"] = "已请求"
+	}
+	if rs, ok := internal.LookupRequestStatus(e.AuthIndex, e.ID); ok {
+		view["latest_request_status"] = rs.Status
+		view["latest_request"] = map[string]any{"status": rs.Status, "time": rs.Time.Format(time.RFC3339)}
+		if _, has := view["last_request_at"]; !has {
+			view["last_request_at"] = rs.Time.Format(time.RFC3339)
+		}
+		if rs.Message != "" {
+			view["status_message"] = rs.Message
+		}
+	}
+	if acc != nil {
+		view["nickname"] = shared.FirstNonEmpty(acc.Nickname, acc.UID)
+		view["uid_masked"] = shared.MaskUID(acc.UID)
+		view["proxy_url"] = acc.ProxyURL
+		// Surface every account-level attribute the credential carries so the
+		// UI can use any of them (and future needs don't require backend
+		// changes). Core-level values already set above take precedence.
+		for k, v := range acc.Fields {
+			if _, exists := view[k]; !exists {
+				view[k] = v
+			}
+		}
+		// Use the period-filtered token_quota view so the list's first paint
+		// matches GET /plugins/token-quota (daily/monthly window usage, not
+		// lifetime cumulative).
+		if qv := tokenQuotaView(acc.Fields); qv != nil {
+			view["token_quota"] = qv
+		}
+		// UI contract: token expiry as `token_expires_at` (unix seconds) for the
+		// credential-validity column. The auth block's expiresAt is the CURRENT
+		// token expiry (updated on refresh); the top-level expiresAt can be a
+		// stale value from initial import, so auth_meta wins.
+		if v, ok := view["token_expires_at"]; !ok || v == nil {
+			// CodeArts: the credential's real validity is the refresh_token
+			// expiry (~30d), NOT the 2h STS expiration (auto-renewed). Use
+			// refresh_expires_at when present so the column is meaningful.
+			if exp, ok := numericFromAny(acc.Fields["refresh_expires_at"]); ok {
+				view["token_expires_at"] = exp
+			}
+			if v, ok := view["token_expires_at"]; !ok || v == nil {
+				am, _ := acc.Fields["auth_meta"].(map[string]any)
+				if exp, ok := numericFromAny(am["expiresAt"]); ok {
+					view["token_expires_at"] = exp
+				} else if iso, ok := am["expiration"].(string); ok && strings.Contains(iso, "-") {
+					// ISO timestamp (e.g. CodeArts STS) — parse as time, NOT number.
+					if t, e := parseISOUnix(iso); e == nil {
+						view["token_expires_at"] = t
+					}
+				} else if exp, ok := numericFromAny(am["expiration"]); ok {
+					view["token_expires_at"] = exp
+				} else if exp, ok := numericFromAny(acc.Fields["expiresAt"]); ok {
+					view["token_expires_at"] = exp // last resort: top-level expiresAt
+				}
+			}
+		}
+		// Canonical proxy: the UI reads `proxy`; make it authoritative from
+		// acc.ProxyURL (proxy_url/proxy resolved) so a stale empty `proxy`
+		// field carried in the credential never masks the real configured
+		// value and the proxy tab shows/edits the actual setting.
+		view["proxy"] = acc.ProxyURL
+		view["proxy_url"] = acc.ProxyURL
+		// Per-account credits floor (auth-doc field). accountFields already lifted
+		// it into acc.Fields, so this needs no extra host round-trip and the list
+		// can render the guard badge on first paint.
+		view["credits_floor"] = shared.ToFloat(acc.Fields["credits_floor"])
+	}
+	// Credits + account info + models via infoengine, NON-BLOCKING cached
+	// reads. The list must render immediately: a cold or failing upstream
+	// (e.g. an unreachable CodeArts /snap-manager host) is warmed in the
+	// background and its value shows up on a later poll. Blocking here made
+	// the CodeArts tab show 0 until a 30s upstream timeout completed.
+	if acc != nil && !e.Disabled {
+		cr, cerr := internal.Info.GetCachedCredits(acc)
+		if (cerr != nil || cr == nil) && acc.Provider == core.ProviderWBCN {
+			// Cold cache / sustained upstream failure: restore the persisted
+			// last-good snapshot (if any) so the row never shows 0 for an
+			// enabled account whose balance was fetched before.
+			cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
+			cerr = nil
+		}
+		if cerr == nil && cr != nil {
+			if recordLedger {
+				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
+			}
+			view["credits"] = creditSnapshotView(cr)
+			view["credit_history"] = internal.CreditHistoryFor(acc)
+			view["today_consumed"] = todayConsumedFor(acc)
+			internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
+		}
+		if acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderCodeArts {
+			view["welfare_granted"] = internal.RoundCredit(internal.WelfareGrantedFor(acc))
+		}
+		// Check-in status for the "每日任务" board. WB has a status endpoint;
+		// CodeArts has none, so we infer from the credit packages: a successful
+		// check-in grants a "赠送积分包" (bonus, +100) which appears on the next
+		// credit refresh — that package's presence == checked-in today.
+		if ckv := internal.CheckinView(acc, e.AuthIndex); ckv != nil {
+			view["checkin"] = ckv
+		}
+		// Intl daily-activity block (no check-in; lit/streak from activity_history).
+		if dv := internal.ActivityView(acc, e.AuthIndex); dv != nil {
+			view["daily"] = dv
+		}
+		if pkg := shared.FirstNonEmpty(acc.PackageName); pkg != "" {
+			view["package"] = pkg
+			view["plan"] = map[string]any{"name": pkg, "paid": acc.PlanPaid, "trial": acc.PlanTrial}
+		}
+		if ai := internal.Info.GetCachedAccountInfo(acc); ai != nil {
+			if _, has := view["plan"]; !has && ai.Package != "" {
+				view["package"] = ai.Package
+				view["plan"] = map[string]any{"name": ai.Package, "paid": ai.PlanPaid, "trial": ai.PlanTrial}
+			}
+			view["domain"] = ai.Domain
+			view["platform"] = ai.Platform
+			// Per-model token usage is recorded in token_quota.models (real
+			// upstream usage). Merge it into the model catalog so the
+			// "模型使用" table shows actual input/output/used tokens instead of
+			// all-zero placeholders.
+			perModel := tokenQuotaModels(acc)
+			modelLimits := tokenQuotaModelLimits(acc.Fields)
+			mu := make([]any, 0, len(ai.Models))
+			for _, m := range ai.Models {
+				row := map[string]any{"model": m.ID, "name": m.Name, "total_tokens": 0, "used_tokens": 0}
+				limit := modelLimits[m.ID]
+				if u, ok := perModel[m.ID]; ok {
+					row["input_tokens"] = u.input
+					row["output_tokens"] = u.output
+					row["cached_tokens"] = u.cached
+					row["used_tokens"] = u.used
+					row["total_tokens"] = u.used
+					row["requests"] = u.requests
+				}
+				row["limit_tokens"] = limit
+				row["limit"] = limit
+				used := shared.ToInt(row["used_tokens"])
+				row["used_percent"], row["status_text"], row["status_key"] = modelQuotaDisplay(int64(used), limit)
+				mu = append(mu, row)
+			}
+			view["model_usage"] = mu
+		}
+	}
+	// Provider display fallbacks: CodeArts credentials don't carry platform /
+	// chat endpoint / a human domain, and GetAccountInfo can blank them.
+	if acc != nil && acc.Provider == core.ProviderCodeArts {
+		if strings.TrimSpace(shared.Str(view["platform"])) == "" {
+			view["platform"] = "CodeArts"
+		}
+		if strings.TrimSpace(shared.Str(view["domain"])) == "" || isOpaqueID(shared.Str(view["domain"])) {
+			view["domain"] = "codearts.huaweicloud.com"
+		}
+	}
+	if strings.TrimSpace(shared.Str(view["chat_endpoint"])) == "" && acc != nil {
+		if ep := internal.ChatEndpointFor(acc); ep != "" {
+			view["chat_endpoint"] = ep
+		}
+	}
+	view["ui"] = internal.AccountUI(view)
+	return view
+}
+
 func HandleAccountsList() internal.ManagementResponse {
 	files, err := hostauth.ListAuthFiles()
 	if err != nil {
@@ -37,185 +224,12 @@ func HandleAccountsList() internal.ManagementResponse {
 			continue // unknown provider — skip
 		}
 		region := internal.ProviderRegion(prov)
-		view := map[string]any{
-			"auth_index": e.AuthIndex,
-			"auth_id":    e.ID,
-			"name":       e.Name,
-			"label":      shared.FirstNonEmpty(e.Label, e.Name),
-			"provider":   string(prov),
-			"region":     region,
-			"disabled":   e.Disabled,
-			"status":     internal.AcctStatus(e),
-			"note":       e.Note,
-			"success":    e.Success,
-			"failed":     e.Failed,
+		view := buildAccountView(e, acc, prov, region, true)
+		if c, ok := view["credits"].(map[string]any); ok {
+			totalRemain += shared.ToFloat(c["remain"])
+			totalUsed += shared.ToFloat(c["used"])
+			totalSize += shared.ToFloat(c["size"])
 		}
-		// Last request: always a single point in time. The plugin's in-memory
-		// executor record is exact; the host recent_requests history is only a
-		// 10-minute bucket fallback converted to its end instant by
-		// LastRequestFromEntry.
-		if lastAt, hasAny := internal.LastRequestFromEntry(e); hasAny {
-			view["last_request_at"] = lastAt
-			view["latest_request_status"] = "已请求"
-		}
-		if rs, ok := internal.LookupRequestStatus(e.AuthIndex, e.ID); ok {
-			view["latest_request_status"] = rs.Status
-			view["latest_request"] = map[string]any{"status": rs.Status, "time": rs.Time.Format(time.RFC3339)}
-			if _, has := view["last_request_at"]; !has {
-				view["last_request_at"] = rs.Time.Format(time.RFC3339)
-			}
-			if rs.Message != "" {
-				view["status_message"] = rs.Message
-			}
-		}
-		if acc != nil {
-			view["nickname"] = shared.FirstNonEmpty(acc.Nickname, acc.UID)
-			view["uid_masked"] = shared.MaskUID(acc.UID)
-			view["proxy_url"] = acc.ProxyURL
-			// Surface every account-level attribute the credential carries so the
-			// UI can use any of them (and future needs don't require backend
-			// changes). Core-level values already set above take precedence.
-			for k, v := range acc.Fields {
-				if _, exists := view[k]; !exists {
-					view[k] = v
-				}
-			}
-			// Use the period-filtered token_quota view so the list's first paint
-			// matches GET /plugins/token-quota (daily/monthly window usage, not
-			// lifetime cumulative).
-			if qv := tokenQuotaView(acc.Fields); qv != nil {
-				view["token_quota"] = qv
-			}
-			// UI contract: token expiry as `token_expires_at` (unix seconds) for the
-			// credential-validity column. The auth block's expiresAt is the CURRENT
-			// token expiry (updated on refresh); the top-level expiresAt can be a
-			// stale value from initial import, so auth_meta wins.
-			if v, ok := view["token_expires_at"]; !ok || v == nil {
-				// CodeArts: the credential's real validity is the refresh_token
-				// expiry (~30d), NOT the 2h STS expiration (auto-renewed). Use
-				// refresh_expires_at when present so the column is meaningful.
-				if exp, ok := numericFromAny(acc.Fields["refresh_expires_at"]); ok {
-					view["token_expires_at"] = exp
-				}
-				if v, ok := view["token_expires_at"]; !ok || v == nil {
-					am, _ := acc.Fields["auth_meta"].(map[string]any)
-					if exp, ok := numericFromAny(am["expiresAt"]); ok {
-						view["token_expires_at"] = exp
-					} else if iso, ok := am["expiration"].(string); ok && strings.Contains(iso, "-") {
-						// ISO timestamp (e.g. CodeArts STS) — parse as time, NOT number.
-						if t, e := parseISOUnix(iso); e == nil {
-							view["token_expires_at"] = t
-						}
-					} else if exp, ok := numericFromAny(am["expiration"]); ok {
-						view["token_expires_at"] = exp
-					} else if exp, ok := numericFromAny(acc.Fields["expiresAt"]); ok {
-						view["token_expires_at"] = exp // last resort: top-level expiresAt
-					}
-				}
-			}
-			// Canonical proxy: the UI reads `proxy`; make it authoritative from
-			// acc.ProxyURL (proxy_url/proxy resolved) so a stale empty `proxy`
-			// field carried in the credential never masks the real configured
-			// value and the proxy tab shows/edits the actual setting.
-			view["proxy"] = acc.ProxyURL
-			view["proxy_url"] = acc.ProxyURL
-			// Per-account credits floor (auth-doc field). accountFields already lifted
-			// it into acc.Fields, so this needs no extra host round-trip and the list
-			// can render the guard badge on first paint.
-			view["credits_floor"] = shared.ToFloat(acc.Fields["credits_floor"])
-		}
-		// Credits + account info + models via infoengine, NON-BLOCKING cached
-		// reads. The list must render immediately: a cold or failing upstream
-		// (e.g. an unreachable CodeArts /snap-manager host) is warmed in the
-		// background and its value shows up on a later poll. Blocking here made
-		// the CodeArts tab show 0 until a 30s upstream timeout completed.
-		if acc != nil && !e.Disabled {
-			cr, cerr := internal.Info.GetCachedCredits(acc)
-			if (cerr != nil || cr == nil) && acc.Provider == core.ProviderWBCN {
-				// Cold cache / sustained upstream failure: restore the persisted
-				// last-good snapshot (if any) so the row never shows 0 for an
-				// enabled account whose balance was fetched before.
-				cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
-				cerr = nil
-			}
-			if cerr == nil && cr != nil {
-				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
-				view["credits"] = creditSnapshotView(cr)
-				view["credit_history"] = internal.CreditHistoryFor(acc)
-				view["today_consumed"] = todayConsumedFor(acc)
-				internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
-				totalRemain += cr.Remain
-				totalUsed += cr.Used
-				totalSize += cr.Size
-			}
-			if acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderCodeArts {
-				view["welfare_granted"] = internal.RoundCredit(internal.WelfareGrantedFor(acc))
-			}
-			// Check-in status for the "每日任务" board. WB has a status endpoint;
-			// CodeArts has none, so we infer from the credit packages: a successful
-			// check-in grants a "赠送积分包" (bonus, +100) which appears on the next
-			// credit refresh — that package's presence == checked-in today.
-			if ckv := internal.CheckinView(acc, e.AuthIndex); ckv != nil {
-				view["checkin"] = ckv
-			}
-			// Intl daily-activity block (no check-in; lit/streak from activity_history).
-			if dv := internal.ActivityView(acc, e.AuthIndex); dv != nil {
-				view["daily"] = dv
-			}
-			if pkg := shared.FirstNonEmpty(acc.PackageName); pkg != "" {
-				view["package"] = pkg
-				view["plan"] = map[string]any{"name": pkg, "paid": acc.PlanPaid, "trial": acc.PlanTrial}
-			}
-			if ai := internal.Info.GetCachedAccountInfo(acc); ai != nil {
-				if _, has := view["plan"]; !has && ai.Package != "" {
-					view["package"] = ai.Package
-					view["plan"] = map[string]any{"name": ai.Package, "paid": ai.PlanPaid, "trial": ai.PlanTrial}
-				}
-				view["domain"] = ai.Domain
-				view["platform"] = ai.Platform
-				// Per-model token usage is recorded in token_quota.models (real
-				// upstream usage). Merge it into the model catalog so the
-				// "模型使用" table shows actual input/output/used tokens instead of
-				// all-zero placeholders.
-				perModel := tokenQuotaModels(acc)
-				modelLimits := tokenQuotaModelLimits(acc.Fields)
-				mu := make([]any, 0, len(ai.Models))
-				for _, m := range ai.Models {
-					row := map[string]any{"model": m.ID, "name": m.Name, "total_tokens": 0, "used_tokens": 0}
-					limit := modelLimits[m.ID]
-					if u, ok := perModel[m.ID]; ok {
-						row["input_tokens"] = u.input
-						row["output_tokens"] = u.output
-						row["cached_tokens"] = u.cached
-						row["used_tokens"] = u.used
-						row["total_tokens"] = u.used
-						row["requests"] = u.requests
-					}
-					row["limit_tokens"] = limit
-					row["limit"] = limit
-					used := shared.ToInt(row["used_tokens"])
-					row["used_percent"], row["status_text"], row["status_key"] = modelQuotaDisplay(int64(used), limit)
-					mu = append(mu, row)
-				}
-				view["model_usage"] = mu
-			}
-		}
-		// Provider display fallbacks: CodeArts credentials don't carry platform /
-		// chat endpoint / a human domain, and GetAccountInfo can blank them.
-		if acc != nil && acc.Provider == core.ProviderCodeArts {
-			if strings.TrimSpace(shared.Str(view["platform"])) == "" {
-				view["platform"] = "CodeArts"
-			}
-			if strings.TrimSpace(shared.Str(view["domain"])) == "" || isOpaqueID(shared.Str(view["domain"])) {
-				view["domain"] = "codearts.huaweicloud.com"
-			}
-		}
-		if strings.TrimSpace(shared.Str(view["chat_endpoint"])) == "" && acc != nil {
-			if ep := internal.ChatEndpointFor(acc); ep != "" {
-				view["chat_endpoint"] = ep
-			}
-		}
-		view["ui"] = internal.AccountUI(view)
 		stats[region]++
 		accounts = append(accounts, view)
 	}
@@ -679,6 +693,7 @@ func HandleAccountsCredits() internal.ManagementResponse {
 		}
 	}
 	results := make([]map[string]any, len(entries))
+	views := make([]map[string]any, len(entries))
 	const maxConc = 8
 	sem := make(chan struct{}, maxConc)
 	var wg sync.WaitGroup
@@ -735,19 +750,47 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				it["daily"] = dv
 			}
 			it["ui"] = internal.AccountCreditsUI(it)
+			// Build the summary view AFTER the fresh credits fetch above so the
+			// summary reflects the balances just polled (not the previous cache).
+			views[j] = buildAccountView(e, acc, acc.Provider, internal.ProviderRegion(acc.Provider), false)
 			results[j] = it
 		}(i)
 	}
 	wg.Wait()
 
 	items := make([]map[string]any, 0, len(results))
-	for _, r := range results {
+	viewByIndex := make(map[string]map[string]any, len(entries))
+	for i, r := range results {
 		if r != nil {
 			items = append(items, r)
+			if views[i] != nil {
+				viewByIndex[entries[i].AuthIndex] = views[i]
+			}
 		}
+	}
+	// Summary covers EVERY auth file (including disabled accounts) so the
+	// account-count / realm / disabled counters match the account list.
+	summaryViews := make([]map[string]any, 0, len(files))
+	for _, e := range files {
+		if v, ok := viewByIndex[e.AuthIndex]; ok {
+			summaryViews = append(summaryViews, v)
+			continue
+		}
+		acc, _ := internal.AccountFromEntry(e)
+		prov := core.Provider("")
+		if acc != nil {
+			prov = acc.Provider
+		} else if p := hostauth.ProviderOfEntry(e); p != "" {
+			prov = p
+		}
+		if prov == "" {
+			continue
+		}
+		summaryViews = append(summaryViews, buildAccountView(e, acc, prov, internal.ProviderRegion(prov), false))
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{
 		"items":       items,
+		"ui_summary":  internal.SumUI(summaryViews),
 		"server_date": shared.TodayCST(),
 	})
 }

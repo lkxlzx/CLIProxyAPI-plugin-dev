@@ -16,15 +16,15 @@ func init() {
 	internal.GrowthTodoCountFunc = growthTodoCount
 }
 
-// autoClaimEnabledCount returns how many accounts currently have automatic
-// claiming enabled in the persisted plugin state.
-func autoClaimEnabledCount() int {
+// autoClaimEnabledCount returns how many of the given (non-disabled, currently
+// listed) accounts have automatic claiming enabled in the persisted state.
+func autoClaimEnabledCount(authIndexes []string) int {
 	pluginStateMu.Lock()
 	defer pluginStateMu.Unlock()
 	st := loadPluginState()
 	n := 0
-	for _, cfg := range st.AutoClaim {
-		if cfg.Enabled {
+	for _, idx := range authIndexes {
+		if cfg, ok := st.AutoClaim[idx]; ok && cfg.Enabled {
 			n++
 		}
 	}
