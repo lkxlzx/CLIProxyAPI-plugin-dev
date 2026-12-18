@@ -212,5 +212,10 @@ func HandleUsageRecord(raw []byte) ([]byte, error) {
 	if err != nil {
 		return shared.OK(map[string]any{})
 	}
+	// Request completed and consumed tokens: force a full event-driven refresh
+	// of this account's cached data (credits, info, models, check-in, ledger,
+	// growth) so the frontend sees the new balance on its next poll instead of
+	// waiting for a TTL to expire.
+	internal.WarmAccountFromAuthIndex(idx)
 	return shared.OK(map[string]any{})
 }

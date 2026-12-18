@@ -4947,10 +4947,12 @@ async function hydrateModelCatalog() {
     ["cn", "intl", "codearts"].forEach((realm) => {
       const view = realms[realm];
       const models = (view && Array.isArray(view.models)) ? view.models : [];
+      const counts = (view && view.counts && typeof view.counts === "object") ? view.counts : {};
       modelCatalogDemo[realm] = {
         plan: (view && view.plan) || "",
         paid: !!(view && view.paid),
         account_label: (view && view.account_label) || "",
+        counts,
         models
       };
     });
@@ -5460,6 +5462,7 @@ async function syncTokenQuota() {
 }
 
 let creditSyncInFlight = false;
+const recentHitRefresh = new Set();
 async function syncAccountCredits() {
   if (creditSyncInFlight || document.hidden) return;
   creditSyncInFlight = true;
@@ -5542,6 +5545,23 @@ async function syncAccountCredits() {
           changed = true;
         }
       }
+      // Event-driven real-time quota: the credits poll carries the backend's
+      // period-filtered token_quota + per-model usage, so merge them in the same
+      // pass (no separate 2.5s race window).
+      if (item.token_quota && typeof item.token_quota === "object") {
+        const prevTQ = JSON.stringify(account.tokenQuota || {});
+        if (JSON.stringify(item.token_quota) !== prevTQ) {
+          account.tokenQuota = item.token_quota;
+          changed = true;
+        }
+      }
+      if (Array.isArray(item.model_usage)) {
+        const prevMU = JSON.stringify(account.modelUsage || []);
+        if (JSON.stringify(item.model_usage) !== prevMU) {
+          account.modelUsage = item.model_usage;
+          changed = true;
+        }
+      }
       // Skip the merge when enrichment failed: the poll returns an error-shaped
       // object without real today_checked_in/lit values, and merging it would
       // overwrite a correct "done/lit" state with false/0.
@@ -5589,6 +5609,18 @@ async function syncAccountCredits() {
         if (JSON.stringify(nextDaily) !== JSON.stringify(account.daily)) {
           account.daily = nextDaily;
           changed = true;
+        }
+      }
+      // Event-driven account refresh: when the backend flags this account as
+      // just hit by a request, pull its full detail (account info / plan /
+      // model catalogue / model usage) once so every panel field updates, not
+      // only credits.
+      if (item.refresh_account === true) {
+        const idx = item.auth_index;
+        if (idx && !recentHitRefresh.has(idx)) {
+          recentHitRefresh.add(idx);
+          setTimeout(() => recentHitRefresh.delete(idx), 4000);
+          refreshAccountDetail(idx).catch(() => {});
         }
       }
     });
@@ -5834,12 +5866,14 @@ document.addEventListener("visibilitychange", () => {
     syncAccountStatuses();
     syncTokenQuota();
     syncAccountCredits();
+    hydrateFromManagement(true).catch(() => {});
   }
 });
 window.addEventListener("focus", () => {
   syncAccountStatuses();
   syncTokenQuota();
   syncAccountCredits();
+  hydrateFromManagement(true).catch(() => {});
 });
 </script>
 </body>

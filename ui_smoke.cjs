@@ -191,7 +191,36 @@ try {
   fail('详情刷新检查: ' + e.message);
 }
 
-Promise.resolve(detailPending).finally(() => {
+// 6) 模型中心汇总卡片（免费/付费/Pro/活动）读后端 counts，不能恒为 0。
+//    hydrateModelCatalog 必须把 realms[*].counts 带进 modelCatalogDemo。
+let modelPending = null;
+try {
+  const payload = { realms: {
+    cn: { plan: '体验版', paid: false, counts: { total: 2, free: 1, paid: 1, pro: 1, promo: 1, available_paid: 2, available_free: 1 },
+          models: [{ id: 'a', name: 'A', creditsValue: 1.0 }, { id: 'b', name: 'B', creditsValue: 0 }] },
+    intl: { models: [], counts: {} }, codearts: { models: [], counts: {} }
+  } };
+  vm.runInContext('managementFetch = async () => ({ ok: true, status: 200, json: async () => __mp })', Object.assign(sandbox, { __mp: payload }));
+  modelPending = vm.runInContext('hydrateModelCatalog()', sandbox).then(() => {
+    const counts = vm.runInContext('modelCatalogDemo.cn.counts', sandbox);
+    if (!counts || counts.free !== 1 || counts.paid !== 1 || counts.pro !== 1 || counts.promo !== 1) {
+      fail('模型中心 counts 未从后端传入: ' + JSON.stringify(counts));
+      return;
+    }
+    const html = els['modelSummary'].innerHTML || '';
+    const values = [...html.matchAll(/class="summary-value">(\d+)</g)].map((m) => Number(m[1]));
+    const want = [2, 1, 1, 1, 1];
+    if (values.length !== want.length || values.some((v, i) => v !== want[i])) {
+      fail('模型中心卡片计数不符: ' + JSON.stringify(values) + ' want ' + JSON.stringify(want));
+      return;
+    }
+    pass('模型中心卡片计数来自后端 counts');
+  }).catch((e) => fail('模型中心卡片检查异常: ' + e.message));
+} catch (e) {
+  fail('模型中心卡片检查: ' + e.message);
+}
+
+Promise.all([detailPending, modelPending]).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });

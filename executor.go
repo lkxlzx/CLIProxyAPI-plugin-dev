@@ -96,9 +96,11 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 	if authIndex == "" {
 		authIndex = req.AuthID
 	}
-	// Any executor call marks the account "active" for the idle back-off: recent
-	// traffic means credits can actually change, so keep polling real-time.
-	internal.MarkAccountActive(acc.Provider, acc.UID)
+	// Event-driven account refresh: a request hitting this account marks it
+	// active (fast real-time TTLs) and invalidates + background-refreshes ALL of
+	// its cached data (credits, account info/plan, model catalogue, check-in,
+	// usage ledger, growth cache) so the frontend's 2.5s poll serves fresh values.
+	internal.OnAccountRequestHit(authIndex, acc, false)
 	// Proactive credential refresh for short-lived tokens (CodeArts STS ~2h).
 	// refresh_token is single-use: concurrent refreshes would consume it and
 	// break the account, so serialize per auth id and re-check under the lock.

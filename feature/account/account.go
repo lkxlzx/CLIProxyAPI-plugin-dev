@@ -715,6 +715,13 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				}
 			}
 			it := map[string]any{"auth_index": e.AuthIndex, "auth_id": e.ID}
+			// Event-driven flag: set once per request hit (consumed by the
+			// frontend to pull the full account detail), never an always-true
+			// active-window flag that would re-fetch detail on every 2.5s poll.
+			if internal.ConsumeAccountHitNotice(acc.Provider, acc.UID) {
+				it["refresh_account"] = true
+				it["data_refreshed_at"] = time.Now().Format(time.RFC3339)
+			}
 			cr, cerr := internal.Info.GetCreditsFresh(ctx, acc)
 			if (cerr != nil || cr == nil) && acc.Provider == core.ProviderWBCN {
 				// Sustained upstream failure: keep showing the persisted last-good
@@ -752,7 +759,21 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			it["ui"] = internal.AccountCreditsUI(it)
 			// Build the summary view AFTER the fresh credits fetch above so the
 			// summary reflects the balances just polled (not the previous cache).
-			views[j] = buildAccountView(e, acc, acc.Provider, internal.ProviderRegion(acc.Provider), false)
+			view := buildAccountView(e, acc, acc.Provider, internal.ProviderRegion(acc.Provider), false)
+			// Carry the account's plan / period token quota in the SAME poll so
+			// an event-driven hit updates every panel field at once, not only
+			// credits (the frontend merges token_quota/model_usage/plan from
+			// this response).
+			if pl, ok := view["plan"]; ok && pl != nil {
+				it["plan"] = pl
+			}
+			if tq, ok := view["token_quota"]; ok && tq != nil {
+				it["token_quota"] = tq
+			}
+			if mu, ok := view["model_usage"].([]any); ok {
+				it["model_usage"] = mu
+			}
+			views[j] = view
 			results[j] = it
 		}(i)
 	}

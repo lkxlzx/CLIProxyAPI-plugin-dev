@@ -14,6 +14,19 @@ import (
 func init() {
 	internal.AutoClaimEnabledCountFunc = autoClaimEnabledCount
 	internal.GrowthTodoCountFunc = growthTodoCount
+	// Event-driven refresh hook: when a model request hits an account, drop its
+	// cached growth/task summary so the next panel poll re-fetches live state.
+	internal.SetAccountRefreshHook(invalidateGrowthCache)
+}
+
+// invalidateGrowthCache drops the cached growth response for one auth index.
+func invalidateGrowthCache(authIndex string) {
+	if authIndex == "" {
+		return
+	}
+	growthCacheMu.Lock()
+	delete(growthCache, authIndex)
+	growthCacheMu.Unlock()
 }
 
 // autoClaimEnabledCount returns how many of the given (non-disabled, currently
