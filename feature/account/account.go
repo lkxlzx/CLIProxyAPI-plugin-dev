@@ -130,7 +130,15 @@ func HandleAccountsList() internal.ManagementResponse {
 		// background and its value shows up on a later poll. Blocking here made
 		// the CodeArts tab show 0 until a 30s upstream timeout completed.
 		if acc != nil && !e.Disabled {
-			if cr, cerr := internal.Info.GetCachedCredits(acc); cerr == nil && cr != nil {
+			cr, cerr := internal.Info.GetCachedCredits(acc)
+			if (cerr != nil || cr == nil) && acc.Provider == core.ProviderWBCN {
+				// Cold cache / sustained upstream failure: restore the persisted
+				// last-good snapshot (if any) so the row never shows 0 for an
+				// enabled account whose balance was fetched before.
+				cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
+				cerr = nil
+			}
+			if cerr == nil && cr != nil {
 				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
 				view["credits"] = creditSnapshotView(cr)
 				view["credit_history"] = internal.CreditHistoryFor(acc)
@@ -170,9 +178,11 @@ func HandleAccountsList() internal.ManagementResponse {
 				// "模型使用" table shows actual input/output/used tokens instead of
 				// all-zero placeholders.
 				perModel := tokenQuotaModels(acc)
+				modelLimits := tokenQuotaModelLimits(acc.Fields)
 				mu := make([]any, 0, len(ai.Models))
 				for _, m := range ai.Models {
-					row := map[string]any{"model": m.ID, "name": m.Name, "total_tokens": 0}
+					row := map[string]any{"model": m.ID, "name": m.Name, "total_tokens": 0, "used_tokens": 0}
+					limit := modelLimits[m.ID]
 					if u, ok := perModel[m.ID]; ok {
 						row["input_tokens"] = u.input
 						row["output_tokens"] = u.output
@@ -181,6 +191,10 @@ func HandleAccountsList() internal.ManagementResponse {
 						row["total_tokens"] = u.used
 						row["requests"] = u.requests
 					}
+					row["limit_tokens"] = limit
+					row["limit"] = limit
+					used := shared.ToInt(row["used_tokens"])
+					row["used_percent"], row["status_text"], row["status_key"] = modelQuotaDisplay(int64(used), limit)
 					mu = append(mu, row)
 				}
 				view["model_usage"] = mu
@@ -201,6 +215,7 @@ func HandleAccountsList() internal.ManagementResponse {
 				view["chat_endpoint"] = ep
 			}
 		}
+		view["ui"] = internal.AccountUI(view)
 		stats[region]++
 		accounts = append(accounts, view)
 	}
@@ -217,7 +232,12 @@ func HandleAccountsList() internal.ManagementResponse {
 		"size":          shared.Round2(totalSize),
 		"fetched_at":    time.Now().Format(time.RFC3339),
 	}
-	return internal.JSONResp(http.StatusOK, map[string]any{"summary": summary, "accounts": accounts, "fetched_at": time.Now().Format(time.RFC3339)})
+	return internal.JSONResp(http.StatusOK, map[string]any{
+		"summary":    summary,
+		"ui_summary": internal.SumUI(accounts),
+		"accounts":   accounts,
+		"fetched_at": time.Now().Format(time.RFC3339),
+	})
 }
 
 type perModelUsage struct {
@@ -258,14 +278,19 @@ func tokenQuotaView(fields map[string]any) map[string]any {
 	modelLimits, _ := tq["model_limits"].(map[string]any)
 	addModel := func(name string, m map[string]any) {
 		limit := num(modelLimits[name])
+		usedTok := num(m["used_tokens"])
+		pct, statusText, statusKey := modelQuotaDisplay(usedTok, limit)
 		models[name] = map[string]any{
-			"used_tokens":   num(m["used_tokens"]),
+			"used_tokens":   usedTok,
 			"input_tokens":  num(m["input_tokens"]),
 			"output_tokens": num(m["output_tokens"]),
 			"cached_tokens": num(m["cached_tokens"]),
 			"requests":      num(m["requests"]),
 			"limit_tokens":  limit,
 			"limit":         limit,
+			"used_percent":  pct,
+			"status_text":   statusText,
+			"status_key":    statusKey,
 		}
 	}
 	limitTokens := num(tq["limit_tokens"])
@@ -329,20 +354,40 @@ func tokenQuotaView(fields map[string]any) map[string]any {
 	default:
 		periodKey = now.Format("2006-01")
 	}
-	_ = modelLimits
+	usedPct, _, _ := modelQuotaDisplay(used, limitTokens)
+	statusText := "不限制"
+	if limitTokens > 0 {
+		_, statusText, _ = modelQuotaDisplay(used, limitTokens)
+	}
+	if tq["enabled"] != true {
+		statusText = "未启用"
+	}
+	remainPct := 100.0
+	if limitTokens > 0 {
+		remainPct = float64(limitTokens-used) / float64(limitTokens) * 100
+		if remainPct > 100 {
+			remainPct = 100
+		}
+		if remainPct < 0 {
+			remainPct = 0
+		}
+	}
 	return map[string]any{
-		"enabled":       tq["enabled"],
-		"limit_tokens":  limitTokens,
-		"unlimited":     limitTokens <= 0,
-		"period":        period,
-		"period_key":    periodKey,
-		"used_tokens":   used,
-		"input_tokens":  input,
-		"output_tokens": output,
-		"cached_tokens": cached,
-		"remaining":     remaining,
-		"model_limits":  tq["model_limits"],
-		"models":        models,
+		"enabled":           tq["enabled"],
+		"limit_tokens":      limitTokens,
+		"unlimited":         limitTokens <= 0,
+		"period":            period,
+		"period_key":        periodKey,
+		"used_tokens":       used,
+		"input_tokens":      input,
+		"output_tokens":     output,
+		"cached_tokens":     cached,
+		"remaining":         remaining,
+		"used_percent":      usedPct,
+		"remaining_percent": remainPct,
+		"status_text":       statusText,
+		"model_limits":      tq["model_limits"],
+		"models":            models,
 	}
 }
 
@@ -517,7 +562,12 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 			view["chat_endpoint"] = ep
 		}
 	}
-	if cr, cerr := internal.Info.GetCredits(ctx, acc); cerr == nil && cr != nil {
+	cr, cerr := internal.Info.GetCredits(ctx, acc)
+	if (cerr != nil || cr == nil) && acc != nil && acc.Provider == core.ProviderWBCN {
+		cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
+		cerr = nil
+	}
+	if cerr == nil && cr != nil {
 		// Use the SAME shape as the list view: creditSnapshotView emits both
 		// percent/remain_percent and updated/updated_at. Serializing the raw
 		// CreditSnapshot struct only had "percent"/"updated", so the detail
@@ -544,6 +594,7 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 		view["models"] = ai.Models
 	}
 	_ = sa
+	view["ui"] = internal.AccountUI(view)
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "account": view})
 }
 
@@ -649,7 +700,14 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				}
 			}
 			it := map[string]any{"auth_index": e.AuthIndex, "auth_id": e.ID}
-			if cr, cerr := internal.Info.GetCreditsFresh(ctx, acc); cerr == nil && cr != nil {
+			cr, cerr := internal.Info.GetCreditsFresh(ctx, acc)
+			if (cerr != nil || cr == nil) && acc.Provider == core.ProviderWBCN {
+				// Sustained upstream failure: keep showing the persisted last-good
+				// balance instead of dropping remain/used/size (which rendered 0).
+				cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
+				cerr = nil
+			}
+			if cerr == nil && cr != nil {
 				it["remain"] = cr.Remain
 				it["used"] = cr.Used
 				it["size"] = cr.Size
@@ -659,7 +717,11 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				// stayed stuck at 0.0% until a full /accounts reload.
 				it["usedPercent"] = cr.UsedPercent
 				it["updated_at"] = cr.Updated
-				it["packages"] = cr.Packages
+				pkgs := make([]map[string]any, 0, len(cr.Packages))
+				for _, p := range cr.Packages {
+					pkgs = append(pkgs, internal.PackageView(p))
+				}
+				it["packages"] = pkgs
 				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
 				it["credit_history"] = internal.CreditHistoryFor(acc)
 				it["today_consumed"] = todayConsumedFor(acc)
@@ -672,6 +734,7 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			if dv := internal.ActivityView(acc, e.AuthIndex); dv != nil {
 				it["daily"] = dv
 			}
+			it["ui"] = internal.AccountCreditsUI(it)
 			results[j] = it
 		}(i)
 	}
@@ -709,11 +772,15 @@ func creditSnapshotView(cr *core.CreditSnapshot) map[string]any {
 	if cr == nil {
 		return map[string]any{}
 	}
+	pkgs := make([]map[string]any, 0, len(cr.Packages))
+	for _, p := range cr.Packages {
+		pkgs = append(pkgs, internal.PackageView(p))
+	}
 	return map[string]any{
 		"remain": cr.Remain, "used": cr.Used, "size": cr.Size, "percent": cr.Percent,
 		"remain_percent": cr.Percent, "usedPercent": cr.UsedPercent,
 		"expiring": cr.Expiring, "unit": cr.Unit,
-		"updated": cr.Updated, "updated_at": cr.Updated, "packages": cr.Packages,
+		"updated": cr.Updated, "updated_at": cr.Updated, "packages": pkgs,
 		"groups":      cr.Groups,
 		"planName":    cr.PlanName,
 		"planPaid":    cr.PlanPaid,
@@ -798,4 +865,40 @@ func parseISOUnix(s string) (int64, error) {
 		}
 	}
 	return 0, fmt.Errorf("unrecognized time %q", s)
+}
+
+// tokenQuotaModelLimits reads the configured per-model limits from the
+// credential's token_quota block.
+func tokenQuotaModelLimits(fields map[string]any) map[string]int64 {
+	out := map[string]int64{}
+	tq, _ := fields["token_quota"].(map[string]any)
+	if tq == nil {
+		return out
+	}
+	ml, _ := tq["model_limits"].(map[string]any)
+	for k, v := range ml {
+		out[k] = int64(shared.ToFloat(v))
+	}
+	return out
+}
+
+// modelQuotaDisplay computes the per-model used percentage and status text.
+func modelQuotaDisplay(used, limit int64) (float64, string, string) {
+	if limit > 0 {
+		pct := float64(used) / float64(limit) * 100
+		if pct > 100 {
+			pct = 100
+		}
+		if pct < 0 {
+			pct = 0
+		}
+		if used >= limit {
+			return pct, "已超限", "exhausted"
+		}
+		if float64(used) >= float64(limit)*0.8 {
+			return pct, "接近限额", "warn"
+		}
+		return pct, "正常", "ok"
+	}
+	return 0, "正常", "ok"
 }

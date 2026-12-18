@@ -9,16 +9,19 @@ package internal
 //   - today_consumed: today's consumption computed server-side.
 
 import (
+	"encoding/json"
 	"strings"
 	"sync"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/infoengine"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
 const (
 	creditHistoryFileName = "workbuddy-credit-history.dat"
+	creditLastGoodName    = "workbuddy-credit-last-good.dat"
 	creditHistoryLimit    = 100
 )
 
@@ -77,6 +80,103 @@ func CreditKey(provider string, uid string) string {
 }
 
 func RoundCredit(v float64) float64 { return float64(int64(v*100+0.5)) / 100 }
+
+// --- persistent last-good credit snapshot --------------------------------
+//
+// The infoengine cache is in-memory and drops a stale value after repeated
+// failures; a process restart starts empty. Both used to make the panel show
+// 0 for an enabled account whenever the upstream billing call failed. A small
+// sidecar file (keyed by provider|uid) keeps the last VALID snapshot so the
+// balance survives restart/outage and is restored immediately on the next read.
+
+type creditLastGoodFile struct {
+	Version int                        `json:"version"`
+	Items   map[string]json.RawMessage `json:"items,omitempty"`
+}
+
+var (
+	creditLastGoodMu sync.Mutex
+	creditLastGood   *creditLastGoodFile
+)
+
+func creditLastGoodPath() string {
+	return shared.ResolveStorePath(hostauth.AuthDir(), creditLastGoodName)
+}
+
+func lastGoodKey(provider, uid string) string {
+	if strings.TrimSpace(uid) == "" {
+		return ""
+	}
+	return strings.TrimSpace(provider) + "|uid:" + strings.TrimSpace(uid)
+}
+
+func loadCreditLastGood() *creditLastGoodFile {
+	if creditLastGood != nil {
+		return creditLastGood
+	}
+	creditLastGood = &creditLastGoodFile{Version: 1, Items: map[string]json.RawMessage{}}
+	shared.LoadJSONFile(creditLastGoodPath(), creditLastGood)
+	if creditLastGood.Items == nil {
+		creditLastGood.Items = map[string]json.RawMessage{}
+	}
+	return creditLastGood
+}
+
+// CreditLastGoodLoad returns the persisted last-valid credit snapshot for an
+// account, or nil when none is stored.
+func CreditLastGoodLoad(provider, uid string) *core.CreditSnapshot {
+	key := lastGoodKey(provider, uid)
+	if key == "" {
+		return nil
+	}
+	creditLastGoodMu.Lock()
+	defer creditLastGoodMu.Unlock()
+	st := loadCreditLastGood()
+	raw, ok := st.Items[key]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	snap := &core.CreditSnapshot{}
+	if json.Unmarshal(raw, snap) != nil {
+		return nil
+	}
+	if snap.Remain == 0 && snap.Size == 0 && snap.Used == 0 && len(snap.Packages) == 0 {
+		return nil
+	}
+	return snap
+}
+
+// CreditLastGoodSave persists a valid credit snapshot, ignoring empty/zero
+// values so a bad upstream response can never overwrite the last good balance.
+func CreditLastGoodSave(provider, uid string, snap *core.CreditSnapshot) {
+	if snap == nil {
+		return
+	}
+	if snap.Remain == 0 && snap.Size == 0 && snap.Used == 0 && len(snap.Packages) == 0 &&
+		!(snap.Remain < 0 || snap.Size < 0) {
+		return
+	}
+	key := lastGoodKey(provider, uid)
+	if key == "" {
+		return
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+	creditLastGoodMu.Lock()
+	defer creditLastGoodMu.Unlock()
+	st := loadCreditLastGood()
+	st.Items[key] = json.RawMessage(raw)
+	_ = shared.SaveJSONFile(creditLastGoodPath(), st)
+}
+
+// init wires infoengine's last-good credit hook. Done here (not in infoengine)
+// to avoid an import cycle: internal imports infoengine.
+func init() {
+	infoengine.CreditLastGoodLoad = CreditLastGoodLoad
+	infoengine.CreditLastGoodSave = CreditLastGoodSave
+}
 
 // RecordCreditSnapshot diffs the latest balance against the last observed one
 // and appends consume/grant ledger entries.

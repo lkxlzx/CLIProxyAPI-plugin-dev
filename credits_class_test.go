@@ -4,15 +4,15 @@ import "testing"
 
 func TestCreditsExhaustedClassification(t *testing.T) {
 	cases := []struct {
-		body     string
+		body       string
 		wantStatus int
-		wantRA   int // -1 = don't care
+		wantRA     int // expected retryAfter seconds (0 = none)
 	}{
-		{`{"error_code":"TM.00001050","error_msg":"您的积分已耗尽"}`, 429, 300},
-		{`{"error_msg":"积分不足，请充值"}`, 429, 300},
-		{`{"error":"credits exhausted"}`, 429, 300},
-		{`{"error":"insufficient credits for this model"}`, 429, 300},
-		{`{"error":"out of quota"}`, 429, 300},
+		{`{"error_code":"TM.00001050","error_msg":"您的积分已耗尽"}`, 429, 0},
+		{`{"error_msg":"积分不足，请充值"}`, 429, 0},
+		{`{"error":"credits exhausted"}`, 429, 0},
+		{`{"error":"insufficient credits for this model"}`, 429, 0},
+		{`{"error":"out of quota"}`, 429, 0},
 	}
 	for _, c := range cases {
 		st, ra, _ := mapQuotaStatus(200, []byte(c.body))

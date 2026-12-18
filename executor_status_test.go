@@ -11,10 +11,11 @@ func TestMapQuotaStatusClampsOKTo502(t *testing.T) {
 	if msg == "" {
 		t.Fatal("empty message")
 	}
-	// Genuine concurrent-limit still maps to short-cooldown 429.
+	// Genuine concurrent-limit still maps to 429; without an upstream time hint
+	// no cooldown is invented (ra==0).
 	st2, ra2, _ := mapQuotaStatus(200, []byte(`{"error_code":"TM.00001041","error_msg":"并发会话数已达上限(3个)"}`))
-	if st2 != 429 || ra2 <= 0 {
-		t.Fatalf("concurrent: status=%d ra=%d", st2, ra2)
+	if st2 != 429 || ra2 != 0 {
+		t.Fatalf("concurrent: status=%d ra=%d, want 429/0", st2, ra2)
 	}
 }
 

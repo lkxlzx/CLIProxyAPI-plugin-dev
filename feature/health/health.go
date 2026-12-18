@@ -78,6 +78,7 @@ func HandleAccountsStatus() internal.ManagementResponse {
 			// raw "HH:MM-HH:MM" bucket label.
 			it["last_request_at"] = lastAt
 		}
+		it["ui"] = internal.StatusUI(it)
 		items = append(items, it)
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{"items": items})

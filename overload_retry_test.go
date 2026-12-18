@@ -30,18 +30,18 @@ func TestMapQuotaStatus_UpstreamOverload(t *testing.T) {
 			wantRetry:  10,
 		},
 		{
-			name:       "503 overload no hint falls back to default",
+			name:       "503 overload no hint -> no invented cooldown",
 			status:     503,
 			body:       `{"msg":"service unavailable"}`,
 			wantStatus: 429,
-			wantRetry:  upstreamOverloadDefaultRetryAfter,
+			wantRetry:  0,
 		},
 		{
-			name:       "504 gateway timeout no hint",
+			name:       "504 gateway timeout no hint -> no invented cooldown",
 			status:     504,
 			body:       `{}`,
 			wantStatus: 429,
-			wantRetry:  upstreamOverloadDefaultRetryAfter,
+			wantRetry:  0,
 		},
 		{
 			name:       "HTTP 200 carrying overloaded_error in body",
@@ -86,18 +86,18 @@ func TestMapQuotaStatus_UpstreamOverload(t *testing.T) {
 			wantRetry:  15,
 		},
 		{
-			name:       "absurd retry_after rejected, default used",
+			name:       "absurd retry_after capped to MaxCooldown (86400s)",
 			status:     502,
 			body:       `{"retry_policy":{"retry_after":999999}}`,
 			wantStatus: 429,
-			wantRetry:  upstreamOverloadDefaultRetryAfter,
+			wantRetry:  86400,
 		},
 		{
-			name:       "fractional retry_after rejected",
+			name:       "fractional retry_after rounded up to 3s",
 			status:     502,
 			body:       `{"retry_policy":{"retry_after":2.5}}`,
 			wantStatus: 429,
-			wantRetry:  upstreamOverloadDefaultRetryAfter,
+			wantRetry:  3,
 		},
 	}
 	for _, c := range cases {
@@ -126,9 +126,10 @@ func TestMapQuotaStatus_OverloadDoesNotMaskOtherErrors(t *testing.T) {
 			t.Errorf("status %d remapped to %d", s, got)
 		}
 	}
-	// CodeArts session-limit keeps its 5s cooldown, unaffected by the new branch.
-	if st, ra, _ := mapQuotaStatus(400, []byte("TM.00001041 并发会话数已达上限")); st != 429 || ra != 5 {
-		t.Errorf("codearts concurrent = (%d,%d), want (429,5)", st, ra)
+	// CodeArts session-limit still reclassifies to 429 but has no upstream time
+	// hint, so no cooldown seconds are invented.
+	if st, ra, _ := mapQuotaStatus(400, []byte("TM.00001041 并发会话数已达上限")); st != 429 || ra != 0 {
+		t.Errorf("codearts concurrent = (%d,%d), want (429,0)", st, ra)
 	}
 }
 

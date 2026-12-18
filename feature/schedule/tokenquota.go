@@ -281,6 +281,9 @@ func (q *tokenQuotaConfig) view() map[string]any {
 			"requests":      c.Requests,
 			"limit":         limit,
 			"limit_tokens":  limit,
+			"used_percent":  quotaUsedPercent(c.UsedTokens, limit),
+			"status_text":   quotaStatusText(c.UsedTokens, limit),
+			"status_key":    quotaStatusKey(c.UsedTokens, limit),
 		}
 	}
 	for name, limit := range q.ModelLimits {
@@ -318,6 +321,9 @@ func (q *tokenQuotaConfig) view() map[string]any {
 			"requests":      c.Requests,
 			"limit":         limit,
 			"limit_tokens":  limit,
+			"used_percent":  quotaUsedPercent(c.UsedTokens, limit),
+			"status_text":   quotaStatusText(c.UsedTokens, limit),
+			"status_key":    quotaStatusKey(c.UsedTokens, limit),
 		})
 	}
 	limit := q.LimitTokens
@@ -330,20 +336,23 @@ func (q *tokenQuotaConfig) view() map[string]any {
 		}
 	}
 	return map[string]any{
-		"enabled":       q.Enabled,
-		"limit_tokens":  limit,
-		"unlimited":     unlimited,
-		"period":        internal.FirstNonEmptyLocal(q.Period, "monthly"),
-		"period_key":    quotaPeriodKey(q.Period, q.PeriodStart),
-		"used_tokens":   bucket.UsedTokens,
-		"input_tokens":  bucket.InputTokens,
-		"output_tokens": bucket.OutputTokens,
-		"cached_tokens": bucket.CachedTokens,
-		"remaining":     remaining,
-		"model_limits":  q.ModelLimits,
-		"models":        models,
-		"model_usage":   modelUsage,
-		"period_start":  q.PeriodStart,
+		"enabled":           q.Enabled,
+		"limit_tokens":      limit,
+		"unlimited":         unlimited,
+		"period":            internal.FirstNonEmptyLocal(q.Period, "monthly"),
+		"period_key":        quotaPeriodKey(q.Period, q.PeriodStart),
+		"used_tokens":       bucket.UsedTokens,
+		"input_tokens":      bucket.InputTokens,
+		"output_tokens":     bucket.OutputTokens,
+		"cached_tokens":     bucket.CachedTokens,
+		"remaining":         remaining,
+		"used_percent":      quotaUsedPercent(bucket.UsedTokens, limit),
+		"remaining_percent": quotaRemainPercent(bucket.UsedTokens, limit),
+		"status_text":       quotaViewStatusText(q.Enabled, limit),
+		"model_limits":      q.ModelLimits,
+		"models":            models,
+		"model_usage":       modelUsage,
+		"period_start":      q.PeriodStart,
 		// Lifetime cumulative counters are retained for reference/backward
 		// compatibility; period-scoped fields above drive limits and display.
 		"cumulative_tokens": q.UsedTokens,
@@ -755,4 +764,61 @@ func PrecheckTokenQuota(authIndex, authID, model string, body []byte) (bool, int
 		}
 	}
 	return false, 0, ""
+}
+
+// quotaUsedPercent is the clamped used/limit percentage (0 when unlimited/0).
+func quotaUsedPercent(used, limit int64) float64 {
+	if limit <= 0 {
+		return 0
+	}
+	pct := float64(used) / float64(limit) * 100
+	if pct > 100 {
+		pct = 100
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	return pct
+}
+
+// quotaRemainPercent is the clamped remaining/limit percentage.
+func quotaRemainPercent(used, limit int64) float64 {
+	if limit <= 0 {
+		return 100
+	}
+	pct := float64(limit-used) / float64(limit) * 100
+	if pct > 100 {
+		pct = 100
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	return pct
+}
+
+func quotaStatusKey(used, limit int64) string {
+	if limit > 0 && used >= limit {
+		return "exhausted"
+	}
+	return "ok"
+}
+
+func quotaStatusText(used, limit int64) string {
+	if limit > 0 && used >= limit {
+		return "已超限"
+	}
+	if limit > 0 && float64(used) >= float64(limit)*0.8 {
+		return "接近限额"
+	}
+	return "正常"
+}
+
+func quotaViewStatusText(enabled bool, limit int64) string {
+	if !enabled {
+		return "未启用"
+	}
+	if limit > 0 {
+		return "正常"
+	}
+	return "不限制"
 }

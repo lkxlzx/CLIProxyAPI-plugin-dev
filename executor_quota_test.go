@@ -9,8 +9,8 @@ func TestMapQuotaStatusConcurrent(t *testing.T) {
 	if st != 429 {
 		t.Fatalf("concurrent-limit 400 should map to 429, got %d", st)
 	}
-	if ra <= 0 || ra >= 60 {
-		t.Fatalf("concurrent-limit should have a brief cooldown, got ra=%d", ra)
+	if ra != 0 {
+		t.Fatalf("concurrent-limit has no upstream time hint; want no invented cooldown, got ra=%d", ra)
 	}
 	// TM.00001050 credits-exhausted → 429 with a LONG cooldown (account out of quota).
 	empty := []byte(`{"error_code":"TM.00001050","error_msg":"您的积分已耗尽，请关注活动积分领取活动或者升级套餐"}`)
@@ -18,8 +18,8 @@ func TestMapQuotaStatusConcurrent(t *testing.T) {
 	if st2 != 429 {
 		t.Fatalf("credits-exhausted 400 should map to 429, got %d", st2)
 	}
-	if ra2 < 60 {
-		t.Fatalf("credits-exhausted should have a long cooldown (account-level), got ra=%d", ra2)
+	if ra2 != 0 {
+		t.Fatalf("credits-exhausted has no upstream time hint; want no invented cooldown, got ra=%d", ra2)
 	}
 	// plain 400 stays
 	if g, _, _ := mapQuotaStatus(400, []byte(`{"error":"bad"}`)); g != 400 {
@@ -29,8 +29,8 @@ func TestMapQuotaStatusConcurrent(t *testing.T) {
 	if g, _, _ := mapQuotaStatus(401, []byte(`unauthorized`)); g != 401 {
 		t.Fatalf("401 stays, got %d", g)
 	}
-	// generic 429 keeps a retry hint
-	if _, ra3, _ := mapQuotaStatus(429, []byte(`{"error":"rate limited"}`)); ra3 <= 0 {
-		t.Fatalf("generic 429 should have a retry hint, got %d", ra3)
+	// generic 429 with no time hint carries no cooldown (never invented)
+	if _, ra3, _ := mapQuotaStatus(429, []byte(`{"error":"rate limited"}`)); ra3 != 0 {
+		t.Fatalf("generic 429 with no time hint should have ra=0, got %d", ra3)
 	}
 }

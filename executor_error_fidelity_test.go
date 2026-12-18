@@ -20,7 +20,7 @@ var executorErrorFixtures = []struct {
 	name, body, code, message string
 	status, retry             int
 }{
-	{"codearts", `{"error":{"code":"TM.00001041","message":"busy"}}`, "TM.00001041", "busy", 429, 5},
+	{"codearts", `{"error":{"code":"TM.00001041","message":"busy"}}`, "TM.00001041", "busy", 429, 0},
 	{"bare string error", `{"error":"bad model"}`, "upstream_error", "bad model", 502, 0},
 	{"message only", `{"error":{"message":"request param is invalid"}}`, "upstream_error", "request param is invalid", 400, 0},
 	{"WB msg", `{"code":14003,"msg":"display this failure"}`, "14003", "display this failure", 502, 0},

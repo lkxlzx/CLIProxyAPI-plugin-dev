@@ -1394,6 +1394,10 @@ let modelCatalogLoaded = false;
 // the hardcoded model seed was removed, which left `accounts` undeclared and broke
 // every renderer that reads it.
 const accounts = [];
+// Backend-computed dashboard summary (GET /plugins/accounts -> ui_summary).
+// The frontend renders these fields verbatim instead of reducing client-side.
+let uiSummary = {};
+const backendSummary = () => uiSummary || {};
 
 const state = { realm: "all", status: "all", plan: "all", quota: "all", search: "", sort: "recent", sortDir: "desc", tab: "accounts", accountView: "table", page: 1, pageSize: 10, activityPageSize: 10, schedPage: 1, schedPageSize: 10, schedSortKey: "priority", schedSortDir: "desc", growthAccountId: "", growthHydrated: {}, accountModalId: "", accountModalShowZeroPackages: false, creditExpanded: {} };
 const activityPages = { credits: 1, daily: 1, growth: 1, auto: 1, health: 1 };
@@ -1413,24 +1417,13 @@ const providerBadge = (a) => {
   if (r === "cn") return '<span class="prov-tag prov-cn">WB-CN</span>';
   return '<span class="prov-tag prov-intl">WB</span>';
 };
-const effectiveStatus = (a) => {
-  if (a.disabled) return "disabled";
-  if (a.unavailable || a.status === "error" || a.latestRequestStatus === "error") return "error";
-  if (a.status === "pending" || a.status === "refreshing") return "pending";
-  if (a.latestRequestStatus === "success") return "active";
-  if (a.latestRequestStatus === "mixed") return "error";
-  if (a.status === "active" || a.status === "available") return "active";
-  return "unknown";
-};
-const statusText = (a) => {
-  switch (effectiveStatus(a)) {
-    case "disabled": return "已禁用";
-    case "error": return a.latestRequestStatus === "mixed" ? "部分异常" : "异常";
-    case "pending": return "刷新中";
-    case "active": return "可用";
-    default: return "未知";
-  }
-};
+// All status/derived values come from the backend `ui` block; the frontend only
+// maps them to markup. See internal/uiderive.go AccountUI.
+const acctUI = (a) => (a && a.ui) || {};
+const effectiveStatus = (a) => acctUI(a).effective_status || "unknown";
+const statusText = (a) => acctUI(a).status_text || "未知";
+const statusBadgeClass = (a) => acctUI(a).status_class || "badge-plan";
+const statusPillClass = (a) => acctUI(a).status_pill || "ok";
 const autoActionLabels = {
   checkin: "Buddy 签到",
   growth_tasks: "成长任务",
@@ -1440,8 +1433,8 @@ const autoActionLabels = {
   daily_bonus: "每日活跃奖励"
 };
 const autoActionLabel = (action) => autoActionLabels[String(action || "").trim()] || String(action || "");
-const quotaRisk = (a) => a.credits.remain <= 0 || a.credits.percent <= 0;
-const quotaLow = (a) => !quotaRisk(a) && a.credits.percent <= 20;
+const quotaRisk = (a) => acctUI(a).quota_risk === true;
+const quotaLow = (a) => acctUI(a).quota_low === true;
 const activityAccounts = () => filtered().filter((a) => !a.disabled);
 const filtered = () => accounts.filter((a) => {
   if (state.realm !== "all" && a.region !== state.realm) return false;
@@ -1565,31 +1558,22 @@ function renderActivityLists() {
 }
 
 function renderSummary() {
-  const cn = accounts.filter(a => a.region === "cn");
-  const intl = accounts.filter(a => a.region === "intl");
-  const ca = accounts.filter(a => a.region === "codearts");
-  const healthy = accounts.filter(a => !a.disabled && effectiveStatus(a) === "active").length;
-  const attention = accounts.filter(a => !a.disabled && effectiveStatus(a) === "error").length;
-  const lowQuota = accounts.filter(a => quotaRisk(a) || quotaLow(a)).length;
-  const disabled = accounts.filter(a => a.disabled).length;
-  const unknown = accounts.filter(a => !a.credits || a.credits.size == null).length;
-  document.getElementById("sumAccounts").textContent = accounts.length;
-  document.getElementById("sumCn").textContent = cn.length;
-  document.getElementById("sumIntl").textContent = intl.length;
-  const _sumCa = document.getElementById("sumCa");
-  if (_sumCa) _sumCa.textContent = ca.length;
-  document.getElementById("sumHealthy").textContent = healthy;
-  document.getElementById("sumAttention").textContent = attention;
-  document.getElementById("sumLowQuota").textContent = lowQuota;
-  document.getElementById("sumDisabled").textContent = disabled;
-  document.getElementById("sumUnknown").textContent = unknown;
-  document.getElementById("accountsTabCount").textContent = accounts.length;
-  document.getElementById("realmCountAll").textContent = accounts.length;
-  document.getElementById("realmCountIntl").textContent = intl.length;
-  document.getElementById("realmCountCn").textContent = cn.length;
-  const caCount = accounts.filter(a => a.region === "codearts").length;
-  const caEl = document.getElementById("realmCountCodearts");
-  if (caEl) caEl.textContent = caCount;
+  const sum = backendSummary();
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  set("sumAccounts", sum.account_count || 0);
+  set("sumCn", sum.cn_count || 0);
+  set("sumIntl", sum.intl_count || 0);
+  set("sumCa", sum.ca_count || 0);
+  set("sumHealthy", sum.healthy || 0);
+  set("sumAttention", sum.attention || 0);
+  set("sumLowQuota", sum.low_quota || 0);
+  set("sumDisabled", sum.disabled || 0);
+  set("sumUnknown", sum.unknown || 0);
+  set("accountsTabCount", sum.account_count || 0);
+  set("realmCountAll", sum.account_count || 0);
+  set("realmCountIntl", sum.intl_count || 0);
+  set("realmCountCn", sum.cn_count || 0);
+  set("realmCountCodearts", sum.ca_count || 0);
 }
 
 function localDateString(date) {
@@ -1603,67 +1587,23 @@ function localDateString(date) {
 function renderActivitySummary() {
   const box = document.getElementById("activitySummary");
   if (!box) return;
-  const active = accounts.filter(a => !a.disabled);
-  const cn = active.filter(a => a.region === "cn");
-  const intl = active.filter(a => a.region === "intl");
-  const ca = active.filter(a => a.region === "codearts");
-  const cnRemain = cn.reduce((sum, a) => sum + a.credits.remain, 0);
-  const intlRemain = intl.reduce((sum, a) => sum + a.credits.remain, 0);
-  // CodeArts 也支持签到，与国内版一并计入"今日已签"
-  const checked = cn.concat(ca).filter(a => a.checkin.done).length;
-  const lit = intl.filter(a => a.daily && a.daily.lit).length;
-  const auto = active.filter(a => a.autoClaim && a.autoClaim.enabled).length;
-  const todo = active.reduce((count, a) => {
-    const tasks = (a.growth && Array.isArray(a.growth.tasks)) ? a.growth.tasks : [];
-    return count + tasks.filter(t => !t.manual && !t.desktop && t.status !== "claimed" && (t.status === "completed" || Number(t.current) >= Number(t.target))).length;
-  }, 0);
-  const taskTotal = cn.length + intl.length;
-  const taskDone = checked + lit;
-  // credit_history entry times are written in the host's LOCAL timezone. Prefer
-  // the host-reported server_date (they bucket in the same clock); fall back to
-  // the browser-local date only when the server has not reported one yet.
-  const today = state.serverDate || localDateString(new Date());
-  const consumeToday = (list) => list.reduce((sum, a) => {
-    // Prefer the server-computed value (same response as the balance, same
-    // clock); fall back to client-side bucketing only if it is absent.
-    if (typeof a.todayConsumed === "number") return sum + a.todayConsumed;
-    const hist = Array.isArray(a.creditHistory) ? a.creditHistory : [];
-    return sum + hist.filter(e => e.type === "consume" && String(e.time || "").slice(0, 10) === today)
-                      .reduce((s, e) => s + Math.abs(Number(e.amount) || 0), 0);
-  }, 0);
-  const cnConsume = consumeToday(cn);
-  const intlConsume = consumeToday(intl);
-  // 今日到期积分（口径 A）：积分包中「今天到期且尚未过期」(expired=false && days===0)
-  // 的剩余积分之和。按 region 分 CN/INTL 累加。
-  const todayExpiring = (list) => list.reduce((sum, a) => {
-    const pkgs = (a.credits && Array.isArray(a.credits.packages)) ? a.credits.packages : [];
-    return sum + pkgs.reduce((s, p) => {
-      const remain = Number(p.remain != null ? p.remain : p.Remain) || 0;
-      if (remain <= 0) return s;
-      const expired = pkgIsExpired(p);
-      const days = Number(p.days != null ? p.days : p.Days);
-      if (!expired && days === 0) return s + remain;
-      return s;
-    }, 0);
-  }, 0);
-  const cnExpiring = todayExpiring(cn);
-  const intlExpiring = todayExpiring(intl);
-  const caRemain = ca.reduce((sum, a) => sum + a.credits.remain, 0);
-  const caConsume = consumeToday(ca);
-  const caExpiring = todayExpiring(ca);
+  const sum = backendSummary();
+  const cnRemain = Number(sum.cn_remain || 0), intlRemain = Number(sum.intl_remain || 0), caRemain = Number(sum.codearts_remain || 0);
+  const cnConsume = Number(sum.cn_consume || 0), intlConsume = Number(sum.intl_consume || 0), caConsume = Number(sum.codearts_consume || 0);
+  const cnExpiring = Number(sum.cn_expiring || 0), intlExpiring = Number(sum.intl_expiring || 0), caExpiring = Number(sum.codearts_expiring || 0);
+  const taskDone = Number(sum.task_done || 0), taskTotal = Number(sum.task_total || 0);
+  const auto = Number(sum.auto_on || 0), activeCount = Number(sum.account_count || 0) - Number(sum.disabled || 0);
+  const todo = Number(sum.todo || 0);
   const coinIcon = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>`;
-  // Unified credit card (same layout as CodeArts): left=可用积分, right=今日到期,
-  // bottom-left caption shows 可用积分·今日消耗, bottom-right caption 今日到期积分.
   const creditCard = (label, accent, iconColor, remain, consume, expiring) =>
     `<article class="summary-card" style="--summary-accent:${accent}"><div class="summary-top"><span class="summary-label">${label}</span><span class="summary-icon"${iconColor ? ` style="color:${iconColor}"` : ""}>${coinIcon}</span></div><div class="expb2-row"><div class="expb2-lv">${money(remain)}</div><div class="expb2-rv" style="color:${accent}">${money(expiring)}</div><div class="expb2-lk">可用积分 · 今日消耗 ${money(consume)}</div><div class="expb2-rk">今日到期积分</div></div>${SC_WAVE}</article>`;
   box.innerHTML = `
     ${creditCard("WorkBuddy/CodeBuddy CN", "var(--success-color)", "", cnRemain, cnConsume, cnExpiring)}
     ${creditCard("WorkBuddy/CodeBuddy", "var(--primary-color)", "", intlRemain, intlConsume, intlExpiring)}
     ${creditCard("CodeArts", "#00a8a0", "#00a8a0", caRemain, caConsume, caExpiring)}
-    <article class="summary-card" style="--summary-accent: #8b5cf6"><div class="summary-top"><span class="summary-label">今日任务</span><span class="summary-icon violet"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/><path d="m9 16 2 2 4-4"/></svg></span></div><div class="expb2-row"><div class="expb2-lv">${taskDone} / ${taskTotal}</div><div class="expb2-rv" style="color:#8b5cf6">${auto} / ${active.length}</div><div class="expb2-lk">签到 / 活跃</div><div class="expb2-rk">自动领取</div></div>${SC_WAVE}</article>
+    <article class="summary-card" style="--summary-accent: #8b5cf6"><div class="summary-top"><span class="summary-label">今日任务</span><span class="summary-icon violet"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/><path d="m9 16 2 2 4-4"/></svg></span></div><div class="expb2-row"><div class="expb2-lv">${taskDone} / ${taskTotal}</div><div class="expb2-rv" style="color:#8b5cf6">${auto} / ${activeCount}</div><div class="expb2-lk">签到 / 活跃</div><div class="expb2-rk">自动领取</div></div>${SC_WAVE}</article>
     <article class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">待领取奖励</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3 2.7 5.5 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1-4.4-4.3 6.1-.9L12 3Z"/></svg></span></div><div class="expb2-row"><div class="expb2-lv">${todo}</div><div class="expb2-rv" style="color:var(--primary-color)">${todo > 0 ? "可领取" : "—"}</div><div class="expb2-lk">成长任务可领取</div><div class="expb2-rk">状态</div></div>${SC_WAVE}</article>`;
 }
-
 
 // 凭证有效期单元格：徽章(剩余天数/已过期) + 绝对时刻。
 // 所有 provider 的「凭证有效期」统一表示 refresh_token / 长期凭证的过期时间
@@ -1697,10 +1637,11 @@ function renderAccountTable() {
     return;
   }
   const rows = list.map((a) => {
-    // Bar + label both express REMAINING quota, matching the card view and the
-    // official client ("剩余 N%"): 100% remaining = full bar. Percent (floor
-    // remain/size) is the label; clamped to 0..100 for the bar width.
-    const p = Math.max(0, Math.min(100, a.credits.percent || 0));
+    // All quota percentages/classes/widths are precomputed by the backend ui
+    // block; this only maps them into markup.
+    const ui = acctUI(a);
+    const p = ui.progress_width != null ? Number(ui.progress_width) : 0;
+    const progressCls = ui.progress_class || "";
     const product = a.product || "workbuddy";
     // 出口类型：CodeArts 只有一个出口，名字就叫 CodeArts，不给切换按钮。
     const productButtons = (a.region === "codearts")
@@ -1713,13 +1654,13 @@ function renderAccountTable() {
       <td><div class="product-switch compact">${productButtons}</div></td>
       <td><div class="row-actions"><span class="switch-state ${a.disabled ? "off" : "on"}">${a.disabled ? "已停用" : "已启用"}</span><label class="switch" title="${a.disabled ? "启用凭证" : "停用凭证"}"><input type="checkbox" data-toggle-account="${a.id}" ${a.disabled ? "" : "checked"}><span class="slider"></span></label><button class="btn small" data-action="test-account" data-id="${a.id}">测试</button><button class="btn small" data-action="renew-account" data-id="${a.id}">续期</button></div></td>
       <td><span class="badge ${a.plan.trial ? "badge-trial" : "badge-plan"}">${a.plan.name}</span></td>
-      <td><span class="badge ${a.disabled ? "badge-disabled" : (effectiveStatus(a) === "error" ? "badge-error" : "badge-active")}">${statusText(a)}</span></td>
+      <td><span class="badge ${statusBadgeClass(a)}">${statusText(a)}</span></td>
       <td>${renderTokenExpiry(a)}</td>
       <td><span class="muted">${a.lastRequestAt || "—"}</span></td>
       <td class="right"><span class="num" title="总积分">${money(a.credits.size)}</span></td>
       <td class="right"><span class="num" title="已用量（历史累计）">${money(a.credits.used)}</span></td>
       <td class="right"><span class="num" title="剩余量">${money(a.credits.remain)}</span></td>
-      <td><div class="quota-cell"><div class="num">剩余 ${(a.credits.percent || 0).toFixed(0)}%</div><div class="mini-bar ${progressClass(p)}"><i style="width:${Math.min(100, Math.max(0, p))}%"></i></div></div></td>
+      <td><div class="quota-cell"><div class="num">剩余 ${Math.floor(ui.remain_percent || 0)}%</div><div class="mini-bar ${progressCls}"><i style="width:${p}%"></i></div></div></td>
       <td><button class="btn small" data-action="detail" data-id="${a.id}">详情</button></td>
     </tr>`;
   }).join("");
@@ -1738,144 +1679,64 @@ const SCHED_BANDS = [
   { key: "20",  min: 20,  max: 39,  color: "#8ec5ff", label: "≤30天" },
   { key: "0",   min: -1e9, max: 19, color: "#a5b4c3", label: "无临期" },
 ];
+// Scheduling values, expiry stats and badges are all precomputed by the backend
+// (internal/uiderive.go AccountUI). The helpers below only select fields.
 function schedBand(pri) {
   const p = Number(pri) || 0;
   for (const b of SCHED_BANDS) if (p >= b.min && p <= b.max) return b;
   return SCHED_BANDS[SCHED_BANDS.length - 1];
 }
-// 最近临期天数：取该账号所有套餐里 cycle_end_time 最近且未过期的天数
+function schedPriorityFor(a) {
+  const ui = acctUI(a);
+  return ui.priority != null ? Number(ui.priority) : (Number(a.priority) || 0);
+}
+function schedWeightFor(a) {
+  const ui = acctUI(a);
+  return ui.weight != null ? Number(ui.weight) : (Number(a.weight) || 0);
+}
+function schedExpiryDays(a) {
+  const ui = acctUI(a);
+  const d = ui.near_expiry_days;
+  return (d === null || d === undefined || ui.near_expiry_known === false) ? null : Number(d);
+}
+function schedExpiringCredits(a) {
+  const ui = acctUI(a);
+  return {
+    total: Number(ui.expiring_credits ?? 0) || 0,
+    tightest: Number(ui.expiring_tightest ?? 0) || null,
+    amount: Number(ui.expiring_amount ?? 0) || 0
+  };
+}
+function accountHasExpiredPackage(a) {
+  return acctUI(a).has_expired_package === true;
+}
 function pkgIsExpired(p) {
   if (!p) return false;
   if (p.expired === true || p.Expired === true) return true;
-  // Fallback for older payloads without the flag: only a strictly negative day
-  // count means already expired (days===0 is "expires today", still valid).
-  const d = schedPkgDays(p);
-  return Number.isFinite(d) && d < 0;
+  return p.expiry_cls === "badge-error" && p.expiry_text === "已过期";
 }
-// pkgExpiryBadge mirrors the official client's expiry labelling
-// (SubscriptionUsagePanel: resolveExpiryLevel).
-//
-// The desktop client does NOT print "还剩 N 天". It prints the expiry timestamp
-// and adds a tag only when the deadline is close:
-//   <= 1 day  -> "24小时内到期" (critical)
-//   <= 3 days -> "3天内到期"    (warning)
-//   otherwise -> no tag
-// Already-expired packages are labelled explicitly instead.
 function pkgExpiryBadge(p) {
   if (!p) return { cls: "muted", text: "—" };
-  if (pkgIsExpired(p)) return { cls: "badge-error", text: "已过期" };
-  // Prefer a real deadline; fall back to the day count when it is absent.
-  const end = p.cycleEnd ? Date.parse(String(p.cycleEnd).replace(" ", "T")) : NaN;
-  const msLeft = Number.isFinite(end) ? end - Date.now() : null;
-  if (msLeft !== null) {
-    if (msLeft <= 86400000) return { cls: "badge-error", text: "24小时内到期" };
-    if (msLeft <= 3 * 86400000) return { cls: "tag-expiring", text: "3天内到期" };
-    return { cls: "muted", text: "" };
+  if (p.expiry_cls !== undefined || p.expiry_text !== undefined) {
+    return { cls: p.expiry_cls || "muted", text: p.expiry_text || "" };
   }
-  const d = schedPkgDays(p);
-  if (!Number.isFinite(d)) return { cls: "muted", text: "" };
-  if (d <= 1) return { cls: "badge-error", text: "24小时内到期" };
-  if (d <= 3) return { cls: "tag-expiring", text: "3天内到期" };
   return { cls: "muted", text: "" };
 }
-
-// pkgCycleText renders the package period. Upstream sends CycleStartTime next
-// to CycleEndTime, so the panel can show "12-02 → 12-09（7 天）" instead of a
-// bare end timestamp — matching how the official detail row presents a package.
 function pkgCycleText(p) {
   if (!p) return "—";
+  if (p.cycle_text) return p.cycle_text;
   const end = p.cycleEnd || "";
   const start = p.cycleStart || "";
   const total = Number(p.totalDays) || 0;
   if (!start) return end || "—";
-  const short = (s) => String(s).slice(5, 16); // MM-DD HH:mm
+  const short = (s) => String(s).slice(5, 16);
   return total > 0 ? `${short(start)} → ${short(end)}（${total} 天）` : `${short(start)} → ${short(end)}`;
 }
-
-function accountHasExpiredPackage(a) {
-  const pkgs = (a.credits && Array.isArray(a.credits.packages)) ? a.credits.packages : [];
-  return pkgs.some((p) => (Number(p && (p.remain != null ? p.remain : p.Remain)) || 0) > 0 && pkgIsExpired(p));
-}
-function schedExpiryDays(a) {
-  const pkgs = (a.credits && Array.isArray(a.credits.packages)) ? a.credits.packages : [];
-  let best = null;
-  for (const pkg of pkgs) {
-    const remain = Number(pkg && (pkg.remain != null ? pkg.remain : pkg.Remain)) || 0;
-    if (remain <= 0) continue;
-    if (pkgIsExpired(pkg)) continue; // 真正已过期的包不计入“剩余临期天数”
-    const days = schedPkgDays(pkg);
-    if (!Number.isFinite(days)) continue;
-    const d = days < 0 ? 0 : days;
-    if (best === null || d < best) best = d;
-  }
-  return best; // null 表示无临期信息
-}
-// 临期积分：与账号明细弹窗 amExpirySummary 同口径（按 ≤3/≤7/≤15 天累计 remain）。
-// 返回 { total: ≤15天内到期积分合计, tightest: 最紧急档天数(3/7/15/null), amount: 最紧急档金额 }
-function schedPkgDays(p) {
-  if (!p) return NaN;
-  // 与账号明细同口径：优先用天数字段（days_left / days / Days）。
-  for (const key of ["days_left", "days", "Days"]) {
-    if (p[key] != null && p[key] !== "") {
-      const v = Number(p[key]);
-      if (Number.isFinite(v)) return v;
-    }
-  }
-  // 兜底：解析到期时间。
-  const t = p.cycleEnd || p.cycle_end_time || p.CycleEnd || p.expire_time;
-  if (t) {
-    const ms = Date.parse(String(t).replace(" ", "T"));
-    if (!isNaN(ms)) return (ms - Date.now()) / 86400000;
-  }
-  return NaN;
-}
-function schedExpiringCredits(a) {
-  const pkgs = (a.credits && Array.isArray(a.credits.packages)) ? a.credits.packages : [];
-  let total = 0, tightest = null, amount = 0;
-  const buckets = [3, 7, 15];
-  const sums = { 3: 0, 7: 0, 15: 0 };
-  for (const p of pkgs) {
-    const remain = Number(p.remain != null ? p.remain : p.Remain) || 0;
-    if (remain <= 0) continue;
-    const days = schedPkgDays(p);
-    if (!Number.isFinite(days) || days < 0) continue;
-    for (const b of buckets) if (days <= b) sums[b] += remain;
-  }
-  total = sums[15];
-  for (const b of buckets) { if (sums[b] > 0) { tightest = b; amount = sums[b]; break; } }
-  return { total, tightest, amount };
-}
-
-// 调度中心显示实时计算的优先级/权重（按当前积分现算，随消耗/过期实时变化）。
-// 开启智能调度时后端会把同一套算法算出的值写入 auth 文件供 CLIProxyAPI 真正调度，
-// 因此展示值 == 写入文件值 == 实际调度值。
-// Priority / weight shown here MUST equal what the backend actually writes into
-// the credential (auth doc .priority/.weight) — that is what CLIProxyAPI's WRR
-// selector really schedules on. The backend uses 10 priority tiers (not the
-// linear form), so we read the persisted a.priority/a.weight and only fall back
-// to a local estimate when the credential has no value yet (never scheduled).
-function schedPriorityFor(a) {
-  if (typeof a.priority === "number" && a.priority >= 0) return a.priority;
-  // Fallback estimate (matches backend tier shape loosely) if unscheduled.
-  if (accountHasExpiredPackage(a)) return 100;
-  const d = schedExpiryDays(a);
-  if (d === null) return 0;
-  if (d <= 0) return 100;
-  if (d >= 30) return 0;
-  return Math.round(100 * (1 - d / 30));
-}
-function schedWeightFor(a) {
-  if (typeof a.weight === "number") return a.weight;
-  const exp = schedExpiringCredits(a);
-  const val = Math.round((exp.total || 0) / 300);
-  return Math.max(1, Math.min(64, val));
-}
-
 function schedDaysLabel(days) {
-  if (days === null) return { text: "—", cls: "muted" };
-  if (days <= 3) return { text: days.toFixed(1) + " 天", cls: "badge-error" };
-  if (days <= 7) return { text: days.toFixed(1) + " 天", cls: "badge-trial" };
-  return { text: days.toFixed(0) + " 天", cls: "muted" };
+  if (days === null || days === undefined) return { text: "—", cls: "muted" };
+  if (days <= 3) return { text: Number(days).toFixed(1) + " 天", cls: "badge-error" };
+  if (days <= 7) return { text: Number(days).toFixed(1) + " 天", cls: "badge-trial" };
+  return { text: Number(days).toFixed(0) + " 天", cls: "muted" };
 }
 
 function renderScheduling() {
@@ -1883,15 +1744,17 @@ function renderScheduling() {
   const body = document.getElementById("schedTableBody");
   if (!sumBox || !body) return;
 
-  const active = accounts.filter(a => !a.disabled && effectiveStatus(a) === "active");
+  const sum = backendSummary();
+  const activeCount = Number(sum.sched_active ?? 0);
   // 调度候选：禁用账号不参与调度，直接排除
   const schedMetric = (a, key) => {
+    const ui = acctUI(a);
     switch (key) {
       case "weight": return schedWeightFor(a);
-      case "remain": return Number(a.credits && a.credits.remain) || 0;
-      case "expiry": { const d = schedExpiryDays(a); return d === null ? Infinity : d; } // 越小越临期
-      case "expiring": return schedExpiringCredits(a).amount || 0;
-      case "requests": return (Number(a.success) || 0) + (Number(a.failed) || 0);
+      case "remain": return Number(ui.credits_remain ?? 0) || 0;
+      case "expiry": { const d = schedExpiryDays(a); return d === null ? Infinity : d; }
+      case "expiring": return Number(ui.expiring_amount ?? 0) || 0;
+      case "requests": return Number(ui.requests ?? 0) || 0;
       case "priority": default: return schedPriorityFor(a);
     }
   };
@@ -1915,21 +1778,19 @@ function renderScheduling() {
   // 当前最优先账号（list 已按实时优先级降序）
   const top = list.length ? list[0] : null;
   const topDays = top ? schedExpiryDays(top) : null;
-  const totalReqs = accounts.reduce((s, a) => s + (Number(a.success) || 0) + (Number(a.failed) || 0), 0);
-  const expiringCount = list.filter(a => { const d = schedExpiryDays(a); return d !== null && d <= 15; }).length;
+  const totalReqs = Number(sum.sched_requests ?? 0);
 
   // 统计卡
   const wave = SC_WAVE;
   sumBox.innerHTML = `
-    <article class="summary-card" style="--summary-accent: var(--danger-color)"><div class="summary-top"><span class="summary-label">当前最优先账号</span></div><div class="summary-value" style="font-size:22px">${top ? top.nickname : "—"}</div><div class="summary-sub">${top ? `优先级 ${schedPriorityFor(top)} · 临期 ${topDays===null?"—":topDays.toFixed(1)+" 天"}` : "暂无可用账号"}</div><div class="summary-sub" style="margin-top:2px"><span class="badge badge-error">最先被调度</span></div>${wave}</article>
-    <article class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">参与调度账号</span></div><div class="summary-value">${active.length}</div><div class="summary-sub">活跃且可用</div>${wave}</article>
+    <article class="summary-card" style="--summary-accent: var(--danger-color)"><div class="summary-top"><span class="summary-label">当前最优先账号</span></div><div class="summary-value" style="font-size:22px">${top ? top.nickname : "—"}</div><div class="summary-sub">${top ? `优先级 ${schedPriorityFor(top)} · 临期 ${topDays===null?"—":(topDays.toFixed(1)+" 天")}` : "暂无可用账号"}</div><div class="summary-sub" style="margin-top:2px"><span class="badge badge-error">最先被调度</span></div>${wave}</article>
+    <article class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">参与调度账号</span></div><div class="summary-value">${activeCount}</div><div class="summary-sub">活跃且可用</div>${wave}</article>
     <article class="summary-card" style="--summary-accent: var(--success-color)"><div class="summary-top"><span class="summary-label">累计请求数</span></div><div class="summary-value">${totalReqs.toLocaleString("en-US")}</div><div class="summary-sub">成功+失败（CPAMP 同源）</div>${wave}</article>
     <article class="summary-card" style="--summary-accent: #8b5cf6"><div class="summary-top"><span class="summary-label">调度模式</span></div><div class="summary-value" style="font-size:22px">智能调度</div><div class="summary-sub">临期→优先级 · 积分→权重</div>${wave}</article>`;
 
-  // 优先级分布（按 band 统计账号数）
+  // 优先级分布（后端汇总的分档计数）
   const counts = {};
-  SCHED_BANDS.forEach(b => counts[b.key] = 0);
-  list.forEach(a => { counts[schedBand(schedPriorityFor(a)).key]++; });
+  SCHED_BANDS.forEach(b => counts[b.key] = Number((sum.sched_band_counts || {})[b.key] || 0));
   const total = list.length || 1;
   // SVG 环形
   const cx = 66, cy = 66, rOut = 62, rIn = 40;
@@ -1954,7 +1815,7 @@ function renderScheduling() {
   if (lg) lg.innerHTML = legend;
 
   // 请求分布
-  const reqs = list.map(a => ({ a, n: (Number(a.success) || 0) + (Number(a.failed) || 0) }));
+  const reqs = list.map(a => ({ a, n: Number(acctUI(a).requests ?? 0) || 0 }));
   const maxReq = Math.max(1, ...reqs.map(r => r.n));
   const dist = document.getElementById("schedDist");
   if (dist) dist.innerHTML = reqs.length
@@ -1977,30 +1838,22 @@ function renderScheduling() {
   renderSchedPager({ page: state.schedPage, pages, start: list.length ? start + 1 : 0, end: Math.min(list.length, state.schedPage * size), total: list.length, size });
 
   body.innerHTML = pageList.map(a => {
+    const ui = acctUI(a);
     const pri = schedPriorityFor(a);
-    const band = schedBand(pri); // 只取颜色
     const days = schedExpiryDays(a);
-    // 到期描述必须按「真实最近临期天数」生成 —— 不能按优先级档位反推：优先级
-    // 100 既可能是"已过期/今天到期"，也可能因残留过期包而误置；且中间档位
-    // (tier 每 3 天) 与 ≤3/7/15 天的 label 并不一一对应。这里统一用 days 判定。
-    let expiryLabel;
-    if (accountHasExpiredPackage(a)) expiryLabel = "已过期";
-    else if (days === null) expiryLabel = "无临期";
-    else if (days <= 0) expiryLabel = "今天到期";
-    else if (days < 1) expiryLabel = days.toFixed(1) + "天后到期";
-    else expiryLabel = Math.round(days) + "天后到期";
+    const expiryLabel = ui.expiry_label || "无临期";
     const wt = schedWeightFor(a);
-    const dl = schedDaysLabel(days);
+    const dl = ui.days_label || { text: "—", cls: "muted" };
     const exp = schedExpiringCredits(a);
-    const reqN = (Number(a.success) || 0) + (Number(a.failed) || 0);
+    const reqN = Number(ui.requests ?? ((Number(a.success) || 0) + (Number(a.failed) || 0))) || 0;
     const lastAt = a.lastRequestAt || "—";
     const disabled = a.disabled ? "badge-disabled" : (effectiveStatus(a) === "error" ? "badge-error" : "badge-active");
-    const basis = `${pri > 0 ? ("优先级 " + pri + "（" + expiryLabel + "）") : "无临期"} · ${wt > 0 ? ("权重 " + wt) : "默认权重"}`;
+    const basis = ui.priority_basis_text || "";
     return `<tr>
       <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : (a.region === "codearts" ? "codearts" : "")}">${initials(a.nickname)}</div><div class="account-cell"><strong>${a.nickname}${providerBadge(a)}</strong><small>${a.provider || "workbuddy"} · ${categoryName(a.region)}</small></div></div></td>
       <td><span class="badge ${disabled}">${statusText(a)}</span></td>
       <td><div class="quota-cell"><div class="num" style="font-weight:700">${pri}</div><div class="muted" style="font-size:11px">${expiryLabel}</div></div></td>
-      <td><div class="quota-cell"><div class="num">${wt}</div><div class="mini-bar"><i style="width:${Math.min(100, Math.round(wt / 64 * 100))}%"></i></div></div></td>
+      <td><div class="quota-cell"><div class="num">${wt}</div><div class="mini-bar"><i style="width:${ui.weight_bar_width || 0}%"></i></div></div></td>
       <td><span class="num">${money(a.credits.remain)}</span></td>
       <td>${dl.cls === "muted" ? `<span class="muted">${dl.text}</span>` : `<span class="badge ${dl.cls}">${dl.text}</span>`}</td>
       <td>${exp.total > 0 ? `<div class="quota-cell"><div class="num" style="font-weight:600">${money(exp.total)}</div><div class="muted" style="font-size:11px">${exp.tightest ? ("≤" + exp.tightest + "天 " + money(exp.amount)) : ""}</div></div>` : '<span class="muted">—</span>'}</td>
@@ -2054,12 +1907,12 @@ function renderHealth() {
   const pageData = pagedActivityList(filtered(), "health");
   const list = pageData.list;
   renderActivityPager("health", pageData);
-  const healthy = accounts.filter(a => !a.disabled && effectiveStatus(a) === "active").length;
-  const attention = accounts.filter(a => !a.disabled && effectiveStatus(a) === "error").length;
-  const lowQuota = accounts.filter(a => quotaRisk(a) || quotaLow(a)).length;
-  const disabled = accounts.filter(a => a.disabled).length;
+  const sum = backendSummary();
+  const healthy = Number(sum.healthy ?? 0);
+  const attention = Number(sum.attention ?? 0);
+  const lowQuota = Number(sum.low_quota ?? 0);
   box.innerHTML = `
-    <article class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">巡检账号</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg></span></div><div class="summary-value">${accounts.length}</div><div class="summary-sub">本轮检查范围</div>${SC_WAVE}</article>
+    <article class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">巡检账号</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg></span></div><div class="summary-value">${Number(sum.account_count ?? 0)}</div><div class="summary-sub">本轮检查范围</div>${SC_WAVE}</article>
     <article class="summary-card" style="--summary-accent: var(--success-color)"><div class="summary-top"><span class="summary-label">正常可用</span><span class="summary-icon green"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 12 2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg></span></div><div class="summary-value">${healthy}</div><div class="summary-sub">账号与额度正常</div>${SC_WAVE}</article>
     <article class="summary-card" style="--summary-accent: var(--danger-color)"><div class="summary-top"><span class="summary-label">需要处理</span><span class="summary-icon red"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg></span></div><div class="summary-value">${attention}</div><div class="summary-sub">异常或待处理</div>${SC_WAVE}</article>
     <article class="summary-card" style="--summary-accent: var(--warning-color)"><div class="summary-top"><span class="summary-label">额度风险</span><span class="summary-icon amber"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span></div><div class="summary-value">${lowQuota}</div><div class="summary-sub">低额度或已耗尽</div>${SC_WAVE}</article>`;
@@ -2068,10 +1921,9 @@ function renderHealth() {
     return;
   }
   body.innerHTML = list.map((a) => {
-    const risk = quotaRisk(a) || quotaLow(a);
-    const bad = a.disabled || effectiveStatus(a) === "error";
-    const resultClass = bad || risk ? "warn" : "ok";
-    const resultText = bad ? "需要处理" : (risk ? "额度风险" : "正常");
+    const hr = acctUI(a).health_result || { cls: "ok", text: "正常" };
+    const resultClass = hr.cls || "ok";
+    const resultText = hr.text || "正常";
     return `<tr class="account-row" data-id="${a.id}">
       <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div class="account-cell"><strong>${a.nickname}</strong><small>UID ${a.uid}</small></div></div></td>
       <td><span class="badge badge-region-${a.region}">${categoryName(a.region)}</span></td>
@@ -2084,11 +1936,6 @@ function renderHealth() {
   }).join("");
 }
 
-function progressClass(percent) {
-  if (percent <= 20) return "danger";
-  if (percent <= 45) return "warn";
-  return "";
-}
 
 function renderAccounts() {
   const all = filtered();
@@ -2100,7 +1947,9 @@ function renderAccounts() {
     return;
   }
   grid.innerHTML = list.map((a) => {
-    const p = a.credits.percent;
+    const ui = acctUI(a);
+    const p = Number(ui.remain_percent || 0);
+    const progressCls = ui.progress_class || "";
     let checkinLine;
     if (a.checkin.supported) {
       checkinLine = `<span class="dot ${a.checkin.done ? "ok" : "warn"}"></span>${a.checkin.done ? "今日已签到" : "今日未签到"} · 已连签 ${a.checkin.streak} 天`;
@@ -2120,7 +1969,7 @@ function renderAccounts() {
         <div class="account-badges">
           <span class="badge badge-region-${a.region}">${categoryName(a.region)}</span>
           <span class="badge badge-plan">${a.region === "codearts" ? "CodeArts" : productLabelOf(a.product)}</span>
-          <span class="badge ${a.disabled ? "badge-disabled" : (effectiveStatus(a) === "error" ? "badge-error" : "badge-active")}">${statusText(a)}</span>
+          <span class="badge ${statusBadgeClass(a)}">${statusText(a)}</span>
         </div>
       </div>
       <div class="plan-line">
@@ -2132,7 +1981,7 @@ function renderAccounts() {
           <div><div class="credit-remain">${money(a.credits.remain)}</div><div class="credit-label">可用积分</div></div>
           <div class="credit-detail">已用 <strong>${money(a.credits.used)}</strong><br>总积分 <strong>${money(a.credits.size)}</strong></div>
         </div>
-        <div class="bar ${progressClass(p)}"><i style="width:${Math.min(100, Math.max(0, p))}%"></i></div>
+        <div class="bar ${progressCls}"><i style="width:${p}%"></i></div>
         <div class="bar-meta"><span>可用率 ${p.toFixed(1)}%</span><span>更新 ${normalizeTimeShort(a.credits.updated)}</span></div>
       </div>
       <div class="checkin-line">${checkinLine}</div>
@@ -2169,7 +2018,7 @@ function renderCredits() {
       <td class="num right">${money(a.credits.remain)}</td>
       <td class="num right">${money(a.credits.used)}</td>
       <td class="num right">${money(a.credits.size)}</td>
-      <td><div>剩余 ${a.credits.percent.toFixed(0)}%</div><div class="mini-bar ${progressClass(a.credits.usedPercent)}"><i style="width:${Math.min(100, Math.max(0, a.credits.usedPercent))}%"></i></div></td>
+      <td><div>剩余 ${Math.floor(acctUI(a).remain_percent || 0)}%</div><div class="mini-bar ${acctUI(a).used_progress_class || ""}"><i style="width:${acctUI(a).used_progress_width || 0}%"></i></div></td>
       <td>${normalizeTimeShort(a.credits.updated)}</td>
     </tr>
     ${packageRows}`;
@@ -2555,7 +2404,10 @@ const modelTagMap = {
 
 const reasoningEffortMap = { low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };
 
+// Model display fields are precomputed by the backend (feature/model modelUI);
+// these helpers are pure field selections.
 function formatTokens(value) {
+  // Backend also emits max_input_text/max_output_text; this is only a fallback.
   const n = Number(value) || 0;
   if (!n) return "—";
   if (n >= 1000000) return (n / 1000000).toFixed(n % 1000000 === 0 ? 0 : 1) + "M";
@@ -2571,15 +2423,17 @@ function modelPromoLabel(label) {
   return modelPromoLabelMap[label] || label || "";
 }
 
+function modelUI(model) { return (model && model.ui) || {}; }
+
 function modelAccess(model) {
-  if (model.proOnly) return { label: "Pro 专属", cls: "access-pro" };
-  if ((model.promotions || []).some((p) => p.factor === 0)) return { label: "限时免费", cls: "access-promo" };
-  if (model.creditsValue === 0 || model.freeTier) return { label: "免费", cls: "access-free" };
-  return { label: "付费", cls: "access-paid" };
+  const ui = modelUI(model);
+  return { label: ui.access_label || "付费", cls: ui.access_cls || "access-paid" };
 }
 
 function modelPlanText(model, realm, paid, planName) {
-  const plan = planName || (realm === "cn" ? "体验版" : "Free 套餐");
+  const ui = modelUI(model);
+  if (ui.plan_text) return ui.plan_text;
+  const plan = planName || "";
   if (model.proOnly) return plan + (paid ? " · 可用" : " · 需 Pro 套餐");
   if (model.variant && model.variant.role === "paid") return plan + " · 付费版本";
   if (model.variant && model.variant.role === "free") return plan + " · 免费版本";
@@ -2587,61 +2441,28 @@ function modelPlanText(model, realm, paid, planName) {
 }
 
 function modelCreditText(model) {
-  if (!model.credits) return "按任务浮动";
-  if (model.creditsValue === 0) return "免费";
-  const base = String(model.credits).replace(/\s*credits?$/i, "");
-  const promo = (model.promotions || []).find((p) => p.factor > 0 && p.factor < 1);
-  if (promo) {
-    const discounted = (model.creditsValue * promo.factor).toFixed(2);
-    return base + " → x" + discounted;
-  }
-  return base;
+  const ui = modelUI(model);
+  return ui.credit_text || "";
 }
 
 function modelPromoText(model) {
-  const labels = [...new Set((model.promotions || []).map((p) => modelPromoLabel(p.label)).filter(Boolean))];
-  return labels.length ? labels.join(" · ") : "—";
+  const ui = modelUI(model);
+  return ui.promo_text || "—";
 }
 
 function modelTagText(model) {
-  const tags = [];
-  (model.tags || []).forEach((tag) => {
-    const label = modelTagMap[tag];
-    if (label) tags.push(label);
-  });
-  (model.labels || []).forEach((label) => {
-    const text = modelTagMap[label];
-    if (text) tags.push(text);
-  });
-  return [...new Set(tags)];
+  const ui = modelUI(model);
+  return Array.isArray(ui.tag_labels) ? ui.tag_labels : [];
 }
 
 function modelReasoningText(model) {
-  const efforts = (model.reasoningEfforts || []).map((effort) => reasoningEffortMap[effort] || effort);
-  if (efforts.length) {
-    const defaultEffort = model.defaultReasoningEffort
-      ? (reasoningEffortMap[model.defaultReasoningEffort] || model.defaultReasoningEffort)
-      : "";
-    return efforts.join(" / ") + (defaultEffort ? " · 默认" + defaultEffort : "");
-  }
-  return model.supportsReasoning ? "默认" : "—";
+  return modelUI(model).reasoning_text || "—";
 }
 
 function modelPromoDetail(model) {
-  const items = (model.promotions || []).filter((promo) => {
-    return promo.factor !== null || (promo.schedule && promo.schedule.validFrom);
-  }).map((promo) => {
-    const label = modelPromoLabel(promo.label) || "活动";
-    const rate = promo.factor === 0 ? (label.includes("免费") ? "" : "免费") : (promo.factor ? promo.factor + " 倍积分" : "");
-    let period = "";
-    if (promo.schedule && promo.schedule.validFrom) {
-      period = "有效期 " + String(promo.schedule.validFrom).slice(0, 10) + " 至 " + String(promo.schedule.validUntil || "").slice(0, 10);
-    } else if (promo.schedule && promo.schedule.daily) {
-      period = "每日 " + promo.schedule.daily.map((slot) => slot.start + "–" + slot.end).join("，");
-    }
-    return [label, rate, period].filter(Boolean).join(" · ");
-  });
-  return items.length ? items.join("<br>") : "暂无活动";
+  const ui = modelUI(model);
+  if (Array.isArray(ui.promo_details) && ui.promo_details.length) return ui.promo_details.join("<br>");
+  return "暂无活动";
 }
 
 function renderModels() {
@@ -2663,10 +2484,11 @@ function renderModels() {
     : "—";
   document.getElementById("modelListTitle").textContent = modelState.realm === "cn" ? "Workbuddy CN 模型" : (modelState.realm === "codearts" ? "CodeArts 模型" : "Workbuddy-AI 模型");
   const all = data.models || [];
-  const freeCount = all.filter((m) => m.creditsValue === 0 || m.freeTier || (m.promotions || []).some((p) => p.factor === 0)).length;
-  const paidCount = all.filter((m) => m.creditsValue > 0).length;
-  const proCount = all.filter((m) => m.proOnly).length;
-  const promoCount = all.filter((m) => (m.promotions || []).length > 0).length;
+  const counts = data.counts || {};
+  const freeCount = Number(counts.free || 0);
+  const paidCount = Number(counts.paid || 0);
+  const proCount = Number(counts.pro || 0);
+  const promoCount = Number(counts.promo || 0);
   document.getElementById("modelSummary").innerHTML = `
     <div class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">模型总数</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg></span></div><div class="summary-value">${all.length}</div><div class="summary-sub">${modelState.realm === "cn" ? "WorkBuddy/CodeBuddy CN 可用模型" : "WorkBuddy/CodeBuddy 可用模型"}</div>${SC_WAVE}</div>
     <div class="summary-card" style="--summary-accent: var(--success-color)"><div class="summary-top"><span class="summary-label">免费 / 限时免费</span><span class="summary-icon green"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg></span></div><div class="summary-value">${freeCount}</div><div class="summary-sub">积分为 0 或当前活动免费</div>${SC_WAVE}</div>
@@ -2693,13 +2515,10 @@ function renderModels() {
     return;
   }
   body.innerHTML = filtered.map((m) => {
+    const mui = modelUI(m);
     const access = modelAccess(m);
-    const caps = [];
-    if (m.supportsImages) caps.push("图片");
-    if (m.supportsToolCall) caps.push("工具");
-    if (m.supportsReasoning) caps.push("推理");
-    if (m.isDefault) caps.push("默认");
-    const variant = (m.variant && m.variant.other) ? `${m.variant.role === "free" ? m.id : m.variant.other}<span class="arrow">↔</span>${m.variant.role === "paid" ? m.id : m.variant.other}` : "—";
+    const caps = Array.isArray(mui.capabilities) ? mui.capabilities : [];
+    const variant = (mui.variant_text || "—").replace("↔", '<span class="arrow">↔</span>');
     return `<tr class="model-row" data-model-id="${m.id}">
       <td><div class="model-name">${m.name}</div><div class="model-id">${m.id}</div><div class="model-desc" title="${modelDescription(m)}">${modelDescription(m)}</div></td>
       <td><span class="access-pill ${access.cls}">${access.label}</span></td>
@@ -2707,7 +2526,7 @@ function renderModels() {
       <td><span class="muted">${modelPlanText(m, modelState.realm, !!data.paid, plan)}</span></td>
       <td><div class="cap-badges">${caps.length ? caps.map((c) => `<span class="cap-badge">${c}</span>`).join("") : '<span class="muted">—</span>'}</div></td>
       <td><span class="model-reasoning">${modelReasoningText(m)}</span></td>
-      <td><span class="muted">${formatTokens(m.maxInput)} / ${formatTokens(m.maxOutput)}</span></td>
+      <td><span class="muted">${mui.capacity_text || "—"}</span></td>
       <td><span class="model-variant">${variant}</span></td>
       <td>${modelPromoText(m) === "—" ? '<span class="muted">—</span>' : `<span class="promo-chip">${modelPromoText(m)}${(m.promotions || []).some((p) => p.factor === 0) ? '<span class="sub">当前限时免费</span>' : ""}</span>`}</td>
     </tr>`;
@@ -2722,15 +2541,16 @@ function openModelDrawer(id) {
   document.getElementById("modelDrawerAvatar").textContent = (m.name || "M").replace(/\s+/g, "").slice(0, 2).toUpperCase();
   document.getElementById("modelDrawerName").textContent = m.name;
   document.getElementById("modelDrawerId").textContent = `${m.id} · ${modelState.realm === "cn" ? "WorkBuddy/CodeBuddy CN" : "WorkBuddy/CodeBuddy"}`;
+  const mui = modelUI(m);
   const access = modelAccess(m);
-  const variant = (m.variant && m.variant.other) ? `${m.variant.role === "free" ? m.id : m.variant.other} ↔ ${m.variant.role === "paid" ? m.id : m.variant.other}` : "无";
+  const variant = mui.variant_text ? mui.variant_text.replace("↔", " ↔ ") : "无";
   const tags = modelTagText(m);
-  const caps = [m.supportsImages ? "图片输入" : "", m.supportsToolCall ? "工具调用" : "", m.supportsReasoning ? "推理" : "", m.onlyReasoning ? "仅推理模式" : ""].filter(Boolean).join(" · ") || "文本";
+  const caps = Array.isArray(mui.capabilities) && mui.capabilities.length ? mui.capabilities.join(" · ") : "文本";
   document.getElementById("modelDrawerBody").innerHTML = `
     <div class="detail-section"><h3>基础信息</h3><div class="model-detail-grid">
       <div><div class="k">模型 ID</div><div class="v">${m.id}</div></div>
-      <div><div class="k">上下文长度</div><div class="v">${formatTokens(m.maxInput)}</div></div>
-      <div><div class="k">最大输出</div><div class="v">${formatTokens(m.maxOutput)}</div></div>
+      <div><div class="k">上下文长度</div><div class="v">${mui.max_input_text || "—"}</div></div>
+      <div><div class="k">最大输出</div><div class="v">${mui.max_output_text || "—"}</div></div>
       <div><div class="k">默认模型</div><div class="v">${m.isDefault ? "是" : "否"}</div></div>
     </div><p class="muted" style="font-size:11.5px;margin-top:8px">${modelDescription(m)}</p></div>
     <div class="detail-section"><h3>权限与套餐</h3><div class="model-detail-grid">
@@ -2919,6 +2739,9 @@ function amTokenQuota(a) {
     cached: Number(raw.cached_tokens ?? raw.cachedTokens ?? 0) || 0,
     period: raw.period || "monthly",
     periodKey: raw.period_key || "",
+    usedPercent: Number(raw.used_percent ?? 0) || 0,
+    remainingPercent: Number(raw.remaining_percent ?? 0) || 0,
+    statusText: raw.status_text || "",
     models,
     modelLimits
   };
@@ -3007,13 +2830,11 @@ function amModelRows(a) {
         cached: Number(item.cached_tokens ?? item.cachedTokens ?? 0) || 0,
         total,
         limit,
-        // When a model has no per-model limit it is still bounded by the
-        // account total, so show usage against the account limit instead of 0%.
         baseline: limit > 0 ? limit : q.limit,
-        percent: (limit > 0 ? total / limit : (q.limit > 0 ? total / q.limit : 0)) * 100,
-        status: item.status || (limit > 0 && total >= limit ? "exhausted" : "ok")
+        percent: Math.min(100, Number(item.used_percent ?? 0) || 0),
+        status: item.status_key || item.status || "ok",
+        statusText: item.status_text || ""
       });
-      rows[rows.length - 1].percent = Math.min(100, rows[rows.length - 1].percent || 0);
     });
     return rows;
   }
@@ -3031,8 +2852,9 @@ function amModelRows(a) {
         output: Number(value.output_tokens ?? 0) || 0,
         total: used,
         limit,
-        percent: limit > 0 ? Math.min(100, used / limit * 100) : 0,
-        status: limit > 0 && used >= limit ? "exhausted" : "ok"
+        percent: Math.min(100, Number(value.used_percent ?? 0) || 0),
+        status: value.status_key || "ok",
+        statusText: value.status_text || ""
       });
     });
     return rows;
@@ -3053,7 +2875,9 @@ function amModelRows(a) {
 
 function amModelCount(a) {
   const data = modelCatalogDemo[a.region] || {};
-  return (data.models || []).filter((model) => !(model.proOnly && !a.plan.paid)).length;
+  const counts = data.counts || {};
+  if (a.plan && a.plan.paid) return Number(counts.available_paid ?? counts.total ?? 0) || 0;
+  return Number(counts.available_free ?? counts.total ?? 0) || 0;
 }
 
 function amStatusClass(a) {
@@ -3080,20 +2904,15 @@ function amProductButtons(a) {
 function amExpirySummary(a) {
   const packages = (a.credits && Array.isArray(a.credits.packages)) ? a.credits.packages : [];
   if (!packages.length) return '<div class="am-expiry"><div class="am-expiry-head"><span>临期积分</span><span>占可用余额</span></div><div class="am-empty" style="padding:14px 12px">暂无积分包数据</div></div>';
+  const exp = acctUI(a).expiry_summary || {};
   const total = Number(a.credits && a.credits.remain) || 0;
   const buckets = [
-    { label: "3 天内到期", days: 3, cls: "danger" },
-    { label: "7 天内到期", days: 7, cls: "amber" },
-    { label: "15 天内到期", days: 15, cls: "" },
+    { label: "3 天内到期", amount: Number(exp.bucket_3 || 0), cls: "danger" },
+    { label: "7 天内到期", amount: Number(exp.bucket_7 || 0), cls: "amber" },
+    { label: "15 天内到期", amount: Number(exp.bucket_15 || 0), cls: "" },
   ];
   const rows = buckets.map((bucket) => {
-    let amount = 0;
-    packages.forEach((p) => {
-      const remain = Number(p.remain) || 0;
-      if (remain <= 0) return;
-      const days = Number(p.days);
-      if (Number.isFinite(days) && days <= bucket.days) amount += remain;
-    });
+    const amount = bucket.amount;
     const percent = total > 0 ? Math.min(100, amount / total * 100) : 0;
     return `<div class="am-expiry-row"><div class="am-expiry-top"><span>${bucket.label}</span><span><strong>${money(amount)}</strong> 积分 <span class="pct">· ${percent.toFixed(1)}%</span></span></div><div class="am-progress ${bucket.cls}"><i style="width:${percent}%"></i></div></div>`;
   }).join("");
@@ -3102,7 +2921,7 @@ function amExpirySummary(a) {
 
 function amCreditSummaryCard(a, showExpiry = true) {
   const badge = a.checkin && a.checkin.done ? "今日已签到" : (a.daily && a.daily.lit ? "今日已点亮" : "每日任务");
-  return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">积分账户</h3><div class="am-card-sub">${a.region === "codearts" ? "CodeArts credits" : "WorkBuddy credits"}</div></div><span class="badge badge-plan">${badge}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">${money(a.credits.remain)}<small>积分</small></div><div class="am-credit-total">总额 ${money(a.credits.size)}<br>已用 ${money(a.credits.used)}</div></div><div class="am-progress green"><i style="width:${Math.min(100, Math.max(0, a.credits.percent || 0))}%"></i></div><div class="am-progress-meta"><span>可用 ${Number(a.credits.percent || 0).toFixed(1)}%</span><span>更新 ${amEscape(normalizeTimeShort(a.credits.updated))}</span></div>${showExpiry ? amExpirySummary(a) : ""}</div></div>`;
+  return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">积分账户</h3><div class="am-card-sub">${a.region === "codearts" ? "CodeArts credits" : "WorkBuddy credits"}</div></div><span class="badge badge-plan">${badge}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">${money(a.credits.remain)}<small>积分</small></div><div class="am-credit-total">总额 ${money(a.credits.size)}<br>已用 ${money(a.credits.used)}</div></div><div class="am-progress green"><i style="width:${acctUI(a).progress_width || 0}%"></i></div><div class="am-progress-meta"><span>可用 ${Number(acctUI(a).remain_percent || 0).toFixed(1)}%</span><span>更新 ${amEscape(normalizeTimeShort(a.credits.updated))}</span></div>${showExpiry ? amExpirySummary(a) : ""}</div></div>`;
 }
 
 function amPackageTable(a) {
@@ -3111,10 +2930,8 @@ function amPackageTable(a) {
   const zeroPackages = packages.filter((p) => Number(p.remain) <= 0);
   const visiblePackages = state.accountModalShowZeroPackages ? packages : packages.filter((p) => Number(p.remain) > 0);
   const rows = visiblePackages.map((p) => {
-    const days = Number(p.days) || 0;
-    const expired = pkgIsExpired(p);
-    const statusCls = expired ? "danger" : (days <= 3 ? "danger" : (days <= 7 ? "warn" : "ok"));
-    const expiry = expired ? "已过期" : (days <= 0 ? "今日到期" : `${days} 天后到期`);
+    const statusCls = p.status_cls || "ok";
+    const expiry = p.expiry_label || "—";
     return `<tr>
       <td><strong>${amEscape(p.name)}</strong></td>
       <td class="am-num"><strong>${money(p.remain)}</strong> / ${money(p.size)}</td>
@@ -3216,7 +3033,7 @@ function renderAccountModalPanels(a) {
   const successRate = totalRequests ? (Number(a.success || 0) / totalRequests * 100) : 0;
   const modelRows = amModelRows(a);
   const topRows = modelRows.slice(0, 4);
-  const quotaPercent = q.limit > 0 ? Math.min(100, q.used / q.limit * 100) : 0;
+  const quotaPercent = q.usedPercent || 0;
   // Model sub-quota rows reflect the user's CONFIGURED limits (model_limits),
   // not usage records (q.models). Default is empty — a model with usage but no
   // configured limit must NOT auto-appear. Deleting a row (removing it from
@@ -3267,7 +3084,7 @@ function renderAccountModalPanels(a) {
     </div>
   </section>
   <section class="am-panel" data-am-panel="floor">
-    <div class="am-card" style="margin-bottom:14px"><div class="am-card-head"><div><h3 class="am-card-title">保底积分</h3><div class="am-card-sub">触底自动换号</div></div><span class="badge ${a.creditsFloor > 0 && (a.credits.remain <= a.creditsFloor) ? "badge-error" : (a.creditsFloor > 0 ? "badge-active" : "badge-plan")}">${a.creditsFloor > 0 ? (a.credits.remain <= a.creditsFloor ? "已触底" : "保护中") : "未启用"}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>保底积分（credit）</label><input data-am-floor value="${a.creditsFloor || 0}"><span class="hint">剩余积分 ≤ 此值时，执行器返回 429 让 CPA 换号；0 表示不保护。当前剩余 ${amInt(a.credits.remain)}</span></div></div><div class="am-quota-note" style="margin-top:14px">保底只是“停放”：账号不会被禁用，充值后把保底改回 0 或提高保底即可恢复派单。</div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-floor-save>保存保底</button></div></div></div>
+    <div class="am-card" style="margin-bottom:14px"><div class="am-card-head"><div><h3 class="am-card-title">保底积分</h3><div class="am-card-sub">触底自动换号</div></div><span class="badge ${acctUI(a).floor_triggered ? "badge-error" : (acctUI(a).floor_active ? "badge-active" : "badge-plan")}">${acctUI(a).floor_active ? (acctUI(a).floor_triggered ? "已触底" : "保护中") : "未启用"}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>保底积分（credit）</label><input data-am-floor value="${a.creditsFloor || 0}"><span class="hint">剩余积分 ≤ 此值时，执行器返回 429 让 CPA 换号；0 表示不保护。当前剩余 ${amInt(a.credits.remain)}</span></div></div><div class="am-quota-note" style="margin-top:14px">保底只是“停放”：账号不会被禁用，充值后把保底改回 0 或提高保底即可恢复派单。</div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-floor-save>保存保底</button></div></div></div>
   </section>
   <section class="am-panel" data-am-panel="proxy">
     <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">代理设置</h3><div class="am-card-sub">该账号出网代理，留空表示直连</div></div><span class="badge ${a.proxy ? "badge-active" : "badge-plan"}">${a.proxy ? "已配置" : "直连"}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>代理地址</label><input data-am-proxy value="${amEscape(a.proxy || "")}" placeholder="http:// 或 socks5:// 主机:端口"><span class="hint">支持 http / https / socks5 / socks5h；导出文件展开的账号同样可保存。留空保存即恢复直连。</span></div></div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-proxy-save>保存代理</button><button class="btn small" type="button" data-am-proxy-save data-am-proxy-clear>清空并直连</button></div></div></div>
@@ -3966,8 +3783,9 @@ async function doCheckin(id, force = false) {
       a.checkin.today = credit;
       a.checkin.streak = streak;
       if (!already) {
-        a.credits.remain += credit;
-        a.credits.percent = a.credits.size > 0 ? Math.min(100, a.credits.remain / a.credits.size * 100) : 0;
+        // Balance/percent are recomputed by the backend; refresh the detail
+        // instead of doing arithmetic in the browser.
+        refreshAccountDetail(id).catch(() => {});
       }
       renderAll();
       toast(already ? "今日已签到" : "签到成功", `${a.nickname} 获得 ${credit} 积分，已连签 ${a.checkin.streak} 天`);
@@ -3978,8 +3796,7 @@ async function doCheckin(id, force = false) {
       a.checkin.done = true;
       if (credit > 0) {
         a.checkin.today = credit;
-        a.credits.remain += credit;
-        a.credits.percent = a.credits.size > 0 ? Math.min(100, a.credits.remain / a.credits.size * 100) : 0;
+        refreshAccountDetail(id).catch(() => {});
       }
       renderAll();
       toast("签到成功", `${a.nickname} · ${msg}${credit ? "（+" + credit + " 积分）" : ""}`);
@@ -4606,8 +4423,7 @@ document.addEventListener("click", async (e) => {
     const credit = Number(data.credit) || 0;
     task.status = "claimed";
     if (credit > 0) {
-      a.credits.remain += credit;
-      a.credits.percent = a.credits.size > 0 ? Math.min(100, a.credits.remain / a.credits.size * 100) : 0;
+      refreshAccountDetail(a.id).catch(() => {});
     }
     renderAll();
     toast("领取成功", `${task.name} +${credit || task.reward || 0} 积分`);
@@ -5201,6 +5017,7 @@ function mapAccountItem(item, prev) {
   // and CodeArts accounts get mislabeled as WorkBuddy international.
   const region = item.region === "codearts" ? "codearts" : (item.region === "cn" ? "cn" : "intl");
   const id = item.auth_index || item.auth_id || item.name;
+  const displayUI = (item && item.ui) || {};
   return {
     id,
     nickname: item.nickname || item.label || item.name || "WorkBuddy",
@@ -5245,26 +5062,10 @@ function mapAccountItem(item, prev) {
       remain: Number(credits.remain) || 0,
       used: Number(credits.used) || 0,
       size: Number(credits.size) || 0,
-      // Accept both aliases: the list endpoint emits remain_percent, while the
-      // detail endpoint (and older caches) may carry "percent". If neither is
-      // present, derive from remain/size so a detail refresh can never show 0%
-      // next to a non-zero remaining balance.
-      percent: (() => {
-        const r = credits.remain_percent ?? credits.percent;
-        if (r !== undefined && r !== null && Number.isFinite(Number(r))) return Number(r);
-        const sz = Number(credits.size) || 0;
-        const rm = Number(credits.remain) || 0;
-        return sz > 0 ? Math.floor(rm / sz * 100) : 0;
-      })(),
-      // Official client draws the bar from round(used/size*100), NOT the
-      // "剩余N%" label value. Without this the bar filled with "remaining",
-      // so a nearly-empty account looked nearly-full.
-      usedPercent: (() => {
-        const u = credits.usedPercent;
-        if (u !== undefined && u !== null && Number.isFinite(Number(u))) return Number(u);
-        const sz = Number(credits.size) || 0;
-        return sz > 0 ? Math.round((Number(credits.used) || 0) / sz * 100) : 0;
-      })(),
+      // Percentages are computed by the backend (ui.remain_percent /
+      // ui.used_percent, or the credits aliases). No client-side arithmetic.
+      percent: Number(displayUI.remain_percent ?? credits.remain_percent ?? credits.percent ?? 0) || 0,
+      usedPercent: Number(displayUI.used_percent ?? credits.usedPercent ?? 0) || 0,
       // updated_at may be a float unix-seconds value (e.g. 1794018999.29) OR an
       // ISO string; normalize both to HH:mm:ss. Never string-slice a number.
       updated: (credits.updated_at ?? credits.updated) ? normalizeTimeShort(credits.updated_at ?? credits.updated) : "—",
@@ -5317,6 +5118,7 @@ function mapAccountItem(item, prev) {
     note: item.note || "",
     priority: Number(item.priority) || 0,
     weight: Number(item.weight) || 0,
+    ui: displayUI,
     _ord: accounts.length,
     models: []
   };
@@ -5501,6 +5303,7 @@ async function hydrateFromManagement(force = false) {
     if (!response.ok) return false;
     const data = await response.json();
     if (!data || !Array.isArray(data.accounts) || data.accounts.length === 0) return false;
+    if (data.ui_summary && typeof data.ui_summary === "object") uiSummary = data.ui_summary;
     // Carry forward the previously hydrated autoClaim so the rebuild doesn't
     // flash the default 09:00 before hydrateAutoClaim returns.
     const existingById = new Map(accounts.map((a) => [a.id, a]));
@@ -5550,7 +5353,7 @@ async function syncAccountStatuses() {
       const status = item.status || "unknown";
       const statusMessage = item.status_message || "";
       const unavailable = !!item.unavailable;
-      const latestStatus = item.latest_request_status || account.latestRequestStatus || "";
+      const latestStatus = item.latest_request_status || item.last_status || account.latestRequestStatus || "";
       // Normalize here too: the status poll may return an ISO timestamp while
       // a legacy cached row held a bucket label; both become one point-in-time
       // "MM-DD HH:mm" string before comparison/storage.
@@ -5575,6 +5378,11 @@ async function syncAccountStatuses() {
         account.unavailable = unavailable;
         account.latestRequestStatus = latestStatus;
         account.lastRequestAt = lastRequestAt;
+        changed = true;
+      }
+      // Status-derived ui fields from health.StatusUI (pure mapping).
+      if (item.ui && typeof item.ui === "object") {
+        account.ui = Object.assign({}, account.ui || {}, item.ui);
         changed = true;
       }
       if (nextPriority !== account.priority || nextWeight !== account.weight) {
@@ -5668,19 +5476,11 @@ async function syncAccountCredits() {
         const remain = Number(item.remain) || 0;
         const used = Number(item.used) || 0;
         const size = Number(item.size) || 0;
-        // Accept both remain_percent (poll) and percent (detail/legacy); when
-        // neither is present derive from remain/size so the label never shows
-        // 0% next to a non-zero balance.
-        const rawPct = item.remain_percent ?? item.percent;
-        const percent = (rawPct !== undefined && rawPct !== null && Number.isFinite(Number(rawPct)))
-          ? Number(rawPct)
-          : (size > 0 ? Math.floor(remain / size * 100) : 0);
-        // usedPercent drives the 额度 column's percentage + progress bar. The
-        // backend poll now sends it; fall back to computing from used/size for
-        // older payloads so the bar never sticks at 0 after a fresh balance.
-        const usedPercent = item.usedPercent !== undefined && item.usedPercent !== null
-          ? Number(item.usedPercent) || 0
-          : (size > 0 ? Math.round(used / size * 100) : 0);
+        // Percentages are backend-provided (ui.remain_percent / ui.used_percent);
+        // no client-side arithmetic.
+        const iui = (item.ui && typeof item.ui === "object") ? item.ui : {};
+        const percent = Number(iui.remain_percent ?? item.remain_percent ?? item.percent ?? 0) || 0;
+        const usedPercent = Number(iui.used_percent ?? item.usedPercent ?? 0) || 0;
         if (account.credits.remain !== remain || account.credits.used !== used || account.credits.size !== size || account.credits.usedPercent !== usedPercent || account.credits.percent !== percent) {
           account.credits.remain = remain;
           account.credits.used = used;
@@ -5699,6 +5499,10 @@ async function syncAccountCredits() {
             changed = true;
           }
         }
+      }
+      if (item.ui && typeof item.ui === "object") {
+        account.ui = Object.assign({}, account.ui || {}, item.ui);
+        changed = true;
       }
       if (item.plan) {
         const nextPlan = {

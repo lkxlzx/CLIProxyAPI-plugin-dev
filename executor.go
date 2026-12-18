@@ -10,11 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/cooldown"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/floor"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/schedule"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
@@ -128,6 +129,21 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 		internal.RecordRequestStatus(authIndex, "", internal.ClassifyStatus(429), 429, msg)
 		return shared.UpstreamErr(429, retryAfter, msg), nil
 	}
+	// Cooldown admission: if this (account, model) is cooling down from an
+	// upstream-supplied hint (retry_after / resetAt), return 429 with the exact
+	// remaining seconds so the host fails over to another account instead of
+	// sending the request upstream or making the client wait.
+	if active, remaining, entry := cooldown.Check(authIndex, model, time.Now()); active {
+		ra := cooldown.SecondsUntil(remaining)
+		reason := "model cooling down until " + entry.Until.In(shared.CSTLoc).Format("2006-01-02 15:04:05") +
+			" UTC+8 (" + entry.Category
+		if entry.Code != "" {
+			reason += " code=" + entry.Code
+		}
+		reason += ")"
+		internal.RecordRequestStatus(authIndex, "", internal.ClassifyStatus(429), 429, reason)
+		return shared.UpstreamErr(429, ra, reason), nil
+	}
 	// Attach the discovered model catalogue (if cached) so the core can clamp
 	// max_tokens to the model's real advertised output limit. Non-blocking: a
 	// cold cache leaves it nil and the request is sent unclamped.
@@ -158,6 +174,7 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 		}
 		if status >= 400 {
 			st2, ra, msg := mapQuotaStatus(status, out)
+			recordUpstreamCooldown(authIndex, model, status, out)
 			internal.RecordRequestStatus(authIndex, "", internal.ClassifyStatus(st2), st2, string(out))
 			return shared.UpstreamErr(st2, ra, msg), nil
 		}
@@ -175,6 +192,7 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 		// through the SAME status mapper the HTTP-error path uses.
 		if code, msg := embeddedError(out); code != "" {
 			st2, ra, m := mapQuotaStatus(200, out)
+			recordUpstreamCooldown(authIndex, model, 200, out)
 			internal.RecordRequestStatus(authIndex, "", internal.ClassifyStatus(st2), st2, code+": "+msg)
 			return shared.UpstreamErr(st2, ra, m), nil
 		}
@@ -261,14 +279,14 @@ func nonzeroErrorCode(raw json.RawMessage) string {
 // mapQuotaStatus rewrites an upstream error into the status CPA should act on,
 // plus a per-error cooldown hint. Returns (status, retryAfterSeconds, message).
 //
-// CodeArts 400s are reclassified to 429 so CPA's built-in failover moves the
-// request to another credential instead of surfacing the 400 to the client:
-//   - TM.00001041 并发会话数已达上限(3): TRANSIENT — brief cooldown (5s), CPA
-//     quickly retries on a different account. chat_id reuse (prompt-cache hits)
-//     is left untouched.
-//   - TM.00001050 积分已耗尽 (credits exhausted): the account is out of quota —
-//     a longer cooldown (300s) so CPA does not keep hammering a credential that
-//     cannot succeed until its credits refresh, but still fails over fast.
+// Cooldown hints come ONLY from the upstream response itself (retry_policy.retry_after
+// or resetAt); when the upstream supplies no time hint the retryAfter is 0 and no
+// cooldown is recorded. The mapping only reclassifies statuses so CPA fails over
+// instead of surfacing the upstream error to the client:
+//   - CodeArts 400 concurrent-session / credits-exhausted → 429 (failover).
+//   - Caller-shape 400s (bad params, etc.) stay 400 — every account would reject
+//     the same body, so failover is useless.
+//   - Overloaded 502/503/504 → 429.
 func mapQuotaStatus(status int, body []byte) (mappedStatus int, retryAfter int, message string) {
 	// Classification may replace the human summary (e.g. overload -> 429), but
 	// must retain the gateway's original msg/code/extError for diagnosis. Apply
@@ -281,12 +299,20 @@ func mapQuotaStatus(status int, body []byte) (mappedStatus int, retryAfter int, 
 			}
 		}
 	}()
+	now := time.Now()
+	parsed := cooldown.Parse(status, body, "", now)
+	retryFromUpstream := func() int {
+		if parsed.UntilSet {
+			return cooldown.SecondsUntil(parsed.Until.Sub(now))
+		}
+		return 0
+	}
 	s := string(body)
 	low := strings.ToLower(s)
 	if strings.Contains(s, "TM.00001041") ||
 		strings.Contains(s, "并发会话数已达上限") ||
 		strings.Contains(low, "concurrent session") {
-		return 429, 5, "codearts concurrent session limit — failing over"
+		return 429, retryFromUpstream(), "codearts concurrent session limit — failing over"
 	}
 	if strings.Contains(s, "TM.00001050") ||
 		strings.Contains(s, "积分已耗尽") ||
@@ -296,13 +322,7 @@ func mapQuotaStatus(status int, body []byte) (mappedStatus int, retryAfter int, 
 		strings.Contains(low, "insufficient credit") ||
 		strings.Contains(low, "out of quota") ||
 		strings.Contains(low, "quota exhausted") {
-		// Credits exhausted is account-level and NOT transient: the account cannot
-		// succeed until credits are topped up. A long cooldown keeps CPA from
-		// hammering it while it still fails over to another account. NOTE: match
-		// only credit-specific phrases — a bare "insufficient" would also match
-		// "insufficient permission"/"insufficient quota" and wrongly park a healthy
-		// account for 300s (hub CREDIT_COOLDOWN=600s semantics).
-		return 429, 300, "codearts credits exhausted — failing over (long cooldown)"
+		return 429, retryFromUpstream(), "codearts credits exhausted — failing over"
 	}
 	// Client-request-shape errors (bad params, wrong max_tokens, bad tool schema,
 	// non-multimodal model, ...) are deterministic: every account rejects the SAME
@@ -333,23 +353,17 @@ func mapQuotaStatus(status int, body []byte) (mappedStatus int, retryAfter int, 
 	//    "extError":{"code":"502001",
 	//                "message":"Upstream service temporarily unavailable",
 	//                "type":"overloaded_error"}}
-	// The official client classifies 502/503/504 plus overload/capacity wording
-	// as "server_overloaded" and treats it as TRANSIENT. Reclassify to 429 so
-	// CPA's failover engages, and carry the server's own retry_after: passing 0
-	// would let the host retry immediately and burn through every credential
-	// while the backend is still saturated.
+	// Reclassify to 429 so CPA fails over, carrying the server's own retry_after
+	// (0 when absent — no invented cooldown).
 	if status == 502 || status == 503 || status == 504 ||
 		strings.Contains(low, "overloaded_error") ||
 		strings.Contains(low, "upstream service temporarily unavailable") ||
 		strings.Contains(low, "502001") {
-		if ra, ok := parseRetryAfterBody(body); ok {
-			return 429, ra, "upstream overloaded — backing off"
-		}
-		return 429, upstreamOverloadDefaultRetryAfter, "upstream overloaded — backing off"
+		return 429, retryFromUpstream(), "upstream overloaded — backing off"
 	}
 	switch status {
 	case 429:
-		return 429, 1, shared.Truncate(shared.RedactSecrets(s), 300)
+		return 429, retryFromUpstream(), shared.Truncate(shared.RedactSecrets(s), 300)
 	case 401, 403:
 		return status, 0, shared.Truncate(shared.RedactSecrets(s), 300)
 	}
@@ -364,10 +378,17 @@ func mapQuotaStatus(status int, body []byte) (mappedStatus int, retryAfter int, 
 	return status, 0, shared.Truncate(shared.RedactSecrets(s), 300)
 }
 
-// upstreamOverloadDefaultRetryAfter is the fallback cooldown when the upstream
-// signals overload but omits a concrete hint. 10s matches the value the
-// WorkBuddy gateway ships in retry_policy.retry_after for 502001.
-const upstreamOverloadDefaultRetryAfter = 10
+// recordUpstreamCooldown parses the upstream error and, when it carries an
+// explicit cooldown hint, records a per-(account,model) cooldown so subsequent
+// requests for that same model on this account fail over without hitting
+// upstream. Safe to call for any error body; a no-op when no hint is present.
+func recordUpstreamCooldown(authIndex, model string, status int, body []byte) {
+	now := time.Now()
+	parsed := cooldown.Parse(status, body, model, now)
+	if parsed.UntilSet {
+		cooldown.Mark(authIndex, model, parsed, now)
+	}
+}
 
 // parseRetryAfterBody extracts a retry hint from an error body. It looks, in
 // order, at:
@@ -381,62 +402,16 @@ const upstreamOverloadDefaultRetryAfter = 10
 // Only integer seconds are accepted; fractional or absurd values are rejected so
 // a malformed body can never park an account for an unbounded time.
 func parseRetryAfterBody(body []byte) (int, bool) {
-	const (
-		minSeconds = 1
-		maxSeconds = 600 // 10 min ceiling: longer parks the credential outright
-	)
-	accept := func(v float64) (int, bool) {
-		n := int(v)
-		if n < minSeconds || n > maxSeconds || float64(n) != v {
-			return 0, false
-		}
-		return n, true
+	now := time.Now()
+	p := cooldown.Parse(0, body, "", now)
+	if !p.UntilSet {
+		return 0, false
 	}
-
-	var root map[string]any
-	if json.Unmarshal(body, &root) == nil {
-		// Containers tried in priority order; first hit wins.
-		containers := []map[string]any{root}
-		for _, k := range []string{"retry_policy", "data", "error", "extError"} {
-			if m, ok := root[k].(map[string]any); ok {
-				containers = append(containers, m)
-				if inner, ok := m["data"].(map[string]any); ok {
-					containers = append(containers, inner)
-				}
-			}
-		}
-		keys := []string{"retry_after", "retryAfter", "retry-after", "Retry-After"}
-		for _, c := range containers {
-			for _, k := range keys {
-				switch v := c[k].(type) {
-				case float64:
-					if n, ok := accept(v); ok {
-						return n, true
-					}
-				case string:
-					if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
-						if n, ok := accept(f); ok {
-							return n, true
-						}
-					}
-				}
-			}
-		}
+	sec := cooldown.SecondsUntil(p.Until.Sub(now))
+	if sec <= 0 {
+		return 0, false
 	}
-
-	// Plain-text fallback: "Retry-After: 10".
-	if i := strings.Index(strings.ToLower(string(body)), "retry-after:"); i >= 0 {
-		rest := strings.TrimSpace(string(body)[i+len("retry-after:"):])
-		if j := strings.IndexAny(rest, "\r\n,}"); j >= 0 {
-			rest = rest[:j]
-		}
-		if f, err := strconv.ParseFloat(strings.TrimSpace(rest), 64); err == nil {
-			if n, ok := accept(f); ok {
-				return n, true
-			}
-		}
-	}
-	return 0, false
+	return sec, true
 }
 
 // containsAny reports whether s contains any of the lowercase substrings.
@@ -604,7 +579,7 @@ func runStream(streamID string, spec *engine.RequestSpec, authID, model string) 
 	st, err := internal.Eng.OpenStream(ctx, *spec)
 	if err != nil {
 		cancel()
-		st2, ra, msg := recordStreamError(authID, err)
+		st2, ra, msg := recordStreamError(authID, model, err)
 		return shared.UpstreamErr(st2, ra, msg), nil
 	}
 	// Probe the first event BEFORE announcing the stream to the host. This
@@ -624,7 +599,7 @@ func runStream(streamID string, spec *engine.RequestSpec, authID, model string) 
 	if firstErr != nil {
 		st.Close()
 		cancel()
-		st2, ra, msg := recordStreamError(authID, firstErr)
+		st2, ra, msg := recordStreamError(authID, model, firstErr)
 		return shared.UpstreamErr(st2, ra, msg), nil
 	}
 	internal.RecordRequestStatus(authID, "", "ok", 200, "")
@@ -641,7 +616,7 @@ func runStream(streamID string, spec *engine.RequestSpec, authID, model string) 
 				st.Close()
 				cancel()
 				if err != io.EOF {
-					st2, ra, msg := recordStreamError(authID, err)
+					st2, ra, msg := recordStreamError(authID, model, err)
 					return shared.UpstreamErr(st2, ra, msg), nil
 				}
 				break
@@ -649,7 +624,7 @@ func runStream(streamID string, spec *engine.RequestSpec, authID, model string) 
 		}
 		return shared.OK(executorStreamResponse{Chunks: chunks})
 	}
-	go pumpStream(streamID, st, cancel, first, authID)
+	go pumpStream(streamID, st, cancel, first, authID, model)
 	return shared.OK(executorStreamResponse{})
 }
 
@@ -667,10 +642,11 @@ func nextStreamEvent(st engine.Stream) ([]byte, error) {
 	return ev, err
 }
 
-func recordStreamError(authID string, err error) (int, int, string) {
+func recordStreamError(authID, model string, err error) (int, int, string) {
 	var ue *engine.UpstreamError
 	if errors.As(err, &ue) {
 		st, ra, msg := mapQuotaStatus(ue.Status, ue.Body)
+		recordUpstreamCooldown(authID, model, ue.Status, ue.Body)
 		internal.RecordRequestStatus(authID, "", internal.ClassifyStatus(st), st, string(ue.Body))
 		return st, ra, msg
 	}
@@ -680,14 +656,19 @@ func recordStreamError(authID string, err error) (int, int, string) {
 
 // pumpStream forwards the preflighted event and closes the host stream with a
 // structured failure if any later payload or decoder reports an error.
-func pumpStream(streamID string, st engine.Stream, cancel context.CancelFunc, first []byte, authID string) {
-	pumpStreamTo(st, cancel, first, authID,
+func pumpStream(streamID string, st engine.Stream, cancel context.CancelFunc, first []byte, authID, model string) {
+	pumpStreamToModel(st, cancel, first, authID, model,
 		func(payload []byte) error { return emitHostStream(streamID, payload) },
 		func(msg string, detail map[string]any) { closeHostStream(streamID, msg, detail) })
 }
 
 // Callbacks keep stream lifetime/error handling testable without host RPC.
 func pumpStreamTo(st engine.Stream, cancel context.CancelFunc, first []byte, authID string,
+	emit func([]byte) error, closeStream func(string, map[string]any)) {
+	pumpStreamToModel(st, cancel, first, authID, "", emit, closeStream)
+}
+
+func pumpStreamToModel(st engine.Stream, cancel context.CancelFunc, first []byte, authID, model string,
 	emit func([]byte) error, closeStream func(string, map[string]any)) {
 	var errMsg string
 	var errDetail map[string]any
@@ -697,7 +678,7 @@ func pumpStreamTo(st engine.Stream, cancel context.CancelFunc, first []byte, aut
 		closeStream(errMsg, errDetail)
 	}()
 	fail := func(err error) {
-		st2, ra, msg := recordStreamError(authID, err)
+		st2, ra, msg := recordStreamError(authID, model, err)
 		errMsg = msg
 		errDetail = map[string]any{
 			"code": "upstream_http_error", "message": msg,

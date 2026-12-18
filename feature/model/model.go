@@ -64,12 +64,18 @@ func HandleModelsGet() internal.ManagementResponse {
 	//    (anon failed) and for CodeArts (which has no public config). Unfiltered.
 	focus := internal.UIFocusAccount()
 	files, _ := hostauth.ListAuthFiles()
+	realmPlan := map[string]string{}
+	realmPaid := map[string]bool{}
 	for _, e := range files {
 		acc, err := internal.AccountFromEntry(e)
 		if err != nil || acc == nil {
 			continue
 		}
 		region := internal.ProviderRegion(acc.Provider)
+		if _, ok := realmPlan[region]; !ok {
+			realmPlan[region] = acc.PackageName
+			realmPaid[region] = acc.PlanPaid
+		}
 		// Skip CN/intl once the public catalogue already populated them.
 		if region != "codearts" && len(seen[region]) > 0 {
 			// Still trigger the focused account's background refresh for liveness.
@@ -86,9 +92,65 @@ func HandleModelsGet() internal.ManagementResponse {
 	}
 	for _, region := range []string{"cn", "intl", "codearts"} {
 		known := seen[region]
-		realms[region]["models"] = renderRegion([]any{}, known, collected[region])
+		planName := realmPlan[region]
+		if planName == "" {
+			if region == "cn" {
+				planName = "体验版"
+			} else {
+				planName = "Free 套餐"
+			}
+		}
+		paid := realmPaid[region]
+		rendered := renderRegionWithPlan([]any{}, known, collected[region], planName, paid)
+		realms[region]["models"] = rendered
+		realms[region]["counts"] = realmCounts(rendered)
+		realms[region]["plan"] = planName
+		realms[region]["paid"] = paid
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{"object": "list", "realms": realms})
+}
+
+// realmCounts precomputes the model-centre summary card numbers so the panel
+// does not filter/count models client-side.
+func realmCounts(models []any) map[string]any {
+	total, free, paid, pro, promo := 0, 0, 0, 0, 0
+	for _, raw := range models {
+		m, _ := raw.(map[string]any)
+		if m == nil {
+			continue
+		}
+		total++
+		cv, _ := m["creditsValue"].(*float64)
+		zeroCredit := cv != nil && *cv == 0
+		proOnly, _ := m["proOnly"].(bool)
+		freeTier, _ := m["freeTier"].(bool)
+		hasFreePromo := false
+		if promos, ok := m["promotions"].([]map[string]any); ok {
+			for _, p := range promos {
+				if f, ok := p["factor"].(float64); ok && f == 0 {
+					hasFreePromo = true
+				}
+			}
+		}
+		if zeroCredit || freeTier || hasFreePromo {
+			free++
+		}
+		creditPos := cv != nil && *cv > 0
+		if creditPos && !proOnly {
+			paid++
+		}
+		if proOnly {
+			pro++
+		}
+		if promos, ok := m["promotions"].([]map[string]any); ok && len(promos) > 0 {
+			promo++
+		}
+	}
+	nonPro := total - pro
+	return map[string]any{
+		"total": total, "free": free, "paid": paid, "pro": pro, "promo": promo,
+		"available_paid": total, "available_free": nonPro,
+	}
 }
 
 // modelView renders a ModelInfo into the panel's model-card shape.
@@ -116,7 +178,228 @@ func modelView(m core.ModelInfo) map[string]any {
 	if promos := promotionsView(m.Promotions); len(promos) > 0 {
 		v["promotions"] = promos
 	}
+	if ui := modelUI(v); ui != nil {
+		v["ui"] = ui
+	}
 	return v
+}
+
+// modelUI precomputes every presentation field the model centre / drawer used
+// to derive in JS: access pill, credit/plan/promo/reasoning/tag texts, token
+// formatting and capability badges. The frontend renders these verbatim.
+func modelUI(v map[string]any) map[string]any {
+	str := func(k string) string { s, _ := v[k].(string); return s }
+	boolv := func(k string) bool { b, _ := v[k].(bool); return b }
+	creditsValue := 0.0
+	if cv, ok := v["creditsValue"].(*float64); ok && cv != nil {
+		creditsValue = *cv
+	}
+	promos, _ := v["promotions"].([]map[string]any)
+
+	// access: Pro 专属 / 限时免费 / 免费 / 付费
+	freePromo := false
+	for _, p := range promos {
+		if f, ok := p["factor"].(float64); ok && f == 0 {
+			freePromo = true
+		}
+	}
+	accessLabel, accessCls := "付费", "access-paid"
+	if boolv("proOnly") {
+		accessLabel, accessCls = "Pro 专属", "access-pro"
+	} else if freePromo {
+		accessLabel, accessCls = "限时免费", "access-promo"
+	} else if creditsValue == 0 || boolv("freeTier") {
+		accessLabel, accessCls = "免费", "access-free"
+	}
+
+	// credit text
+	creditText := "按任务浮动"
+	if creditsValue == 0 {
+		creditText = "免费"
+	} else if credits := str("credits"); credits != "" {
+		base := trimCreditSuffix(credits)
+		creditText = base
+		for _, p := range promos {
+			if f, ok := p["factor"].(float64); ok && f > 0 && f < 1 {
+				creditText = base + " → x" + formatTwo(creditsValue*f)
+				break
+			}
+		}
+	}
+
+	// promo labels (deduped)
+	seen := map[string]bool{}
+	promoLabels := make([]string, 0)
+	for _, p := range promos {
+		rawLabel, _ := p["label"].(string)
+		label := promoLabelText(rawLabel)
+		if label != "" && !seen[label] {
+			seen[label] = true
+			promoLabels = append(promoLabels, label)
+		}
+	}
+	promoText := "—"
+	if len(promoLabels) > 0 {
+		promoText = strings.Join(promoLabels, " · ")
+	}
+
+	// reasoning text
+	effortLabel := func(e string) string { return effortName(e) }
+	efforts, _ := v["reasoningEfforts"].([]string)
+	var reasoningText string
+	if len(efforts) > 0 {
+		parts := make([]string, 0, len(efforts))
+		for _, e := range efforts {
+			parts = append(parts, effortLabel(e))
+		}
+		reasoningText = strings.Join(parts, " / ")
+		if de := str("defaultReasoningEffort"); de != "" {
+			reasoningText += " · 默认" + effortLabel(de)
+		}
+	} else if boolv("supportsReasoning") {
+		reasoningText = "默认"
+	} else {
+		reasoningText = "—"
+	}
+
+	// capability labels
+	caps := make([]string, 0, 4)
+	if boolv("supportsImages") {
+		caps = append(caps, "图片")
+	}
+	if boolv("supportsToolCall") {
+		caps = append(caps, "工具")
+	}
+	if boolv("supportsReasoning") {
+		caps = append(caps, "推理")
+	}
+	if boolv("isDefault") {
+		caps = append(caps, "默认")
+	}
+
+	maxInput := int64(0)
+	if n, ok := v["maxInput"].(int); ok {
+		maxInput = int64(n)
+	}
+	maxOutput := int64(0)
+	if n, ok := v["maxOutput"].(int); ok {
+		maxOutput = int64(n)
+	}
+
+	return map[string]any{
+		"access_label":    accessLabel,
+		"access_cls":      accessCls,
+		"credit_text":     creditText,
+		"promo_text":      promoText,
+		"promo_labels":    promoLabels,
+		"reasoning_text":  reasoningText,
+		"capacity_text":   formatTokenCount(maxInput) + " / " + formatTokenCount(maxOutput),
+		"max_input_text":  formatTokenCount(maxInput),
+		"max_output_text": formatTokenCount(maxOutput),
+		"capabilities":    caps,
+	}
+}
+
+// trimCreditSuffix removes a trailing " credits?" (case-insensitive), mirroring
+// the panel's original String(credits).replace(/\s*credits?$/i, "").
+func trimCreditSuffix(s string) string {
+	t := strings.TrimSpace(s)
+	low := strings.ToLower(t)
+	for _, suf := range []string{"credits", "credit"} {
+		if strings.HasSuffix(low, suf) {
+			t = strings.TrimSpace(t[:len(t)-len(suf)])
+			low = strings.ToLower(t)
+			break
+		}
+	}
+	return t
+}
+
+func formatTwo(v float64) string {
+	// two decimal places
+	scaled := int64(v*100 + 0.5)
+	if v < 0 {
+		scaled = int64(v*100 - 0.5)
+	}
+	whole := scaled / 100
+	frac := scaled % 100
+	if frac < 0 {
+		frac = -frac
+	}
+	return itoa64(whole) + "." + string([]byte{byte('0' + frac/10), byte('0' + frac%10)})
+}
+
+func itoa64(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+func formatTokenCount(n int64) string {
+	if n <= 0 {
+		return "—"
+	}
+	if n >= 1000000 {
+		if n%1000000 == 0 {
+			return itoa64(n/1000000) + "M"
+		}
+		// one decimal
+		v := float64(n) / 1000000
+		return formatTwo1(v) + "M"
+	}
+	if n >= 1000 {
+		return itoa64((n+500)/1000) + "K"
+	}
+	return itoa64(n)
+}
+
+func formatTwo1(v float64) string {
+	scaled := int64(v*10 + 0.5)
+	return itoa64(scaled/10) + "." + string([]byte{byte('0' + scaled%10)})
+}
+
+func promoLabelText(label string) string {
+	switch label {
+	case "Free now", "Limited-time free":
+		return "限时免费"
+	case "Night discount":
+		return "夜间折扣"
+	default:
+		return strings.TrimSpace(label)
+	}
+}
+
+func effortName(e string) string {
+	switch e {
+	case "low":
+		return "低"
+	case "medium":
+		return "中"
+	case "high":
+		return "高"
+	case "xhigh":
+		return "超高"
+	case "max":
+		return "最高"
+	default:
+		return e
+	}
 }
 
 // promotionsView maps the live campaign data into the panel's promotions shape
@@ -171,14 +454,156 @@ func variantPair(id string, known map[string]bool) map[string]any {
 // renderRegion appends rendered model views for one realm, attaching the
 // free↔paid variant pairing computed from the region's full id set.
 func renderRegion(list []any, known map[string]bool, models []core.ModelInfo) []any {
+	return renderRegionWithPlan(list, known, models, "", false)
+}
+
+func renderRegionWithPlan(list []any, known map[string]bool, models []core.ModelInfo, planName string, paid bool) []any {
 	for _, m := range models {
 		view := modelView(m)
 		if vp := variantPair(m.ID, known); vp != nil {
 			view["variant"] = vp
 		}
+		attachModelDisplayUI(view, planName, paid)
 		list = append(list, view)
 	}
 	return list
+}
+
+// attachModelDisplayUI adds the realm-contextual display fields to a rendered
+// model view's ui block: plan/权益 text, promo detail lines and tag labels.
+func attachModelDisplayUI(view map[string]any, planName string, paid bool) {
+	ui, _ := view["ui"].(map[string]any)
+	if ui == nil {
+		return
+	}
+	// plan / 权益 text (realm-contextual)
+	basePlan := planName
+	if basePlan == "" {
+		basePlan = ""
+	}
+	if proOnly, _ := view["proOnly"].(bool); proOnly {
+		if paid {
+			ui["plan_text"] = basePlan + " · 可用"
+		} else {
+			ui["plan_text"] = basePlan + " · 需 Pro 套餐"
+		}
+	} else if vp, ok := view["variant"].(map[string]any); ok {
+		if role, _ := vp["role"].(string); role == "paid" {
+			ui["plan_text"] = basePlan + " · 付费版本"
+		} else if role == "free" {
+			ui["plan_text"] = basePlan + " · 免费版本"
+		} else {
+			ui["plan_text"] = basePlan + " · 可用"
+		}
+	} else {
+		ui["plan_text"] = basePlan + " · 可用"
+	}
+	// variant text
+	if vp, ok := view["variant"].(map[string]any); ok {
+		role, _ := vp["role"].(string)
+		other, _ := vp["other"].(string)
+		id, _ := view["id"].(string)
+		if role == "free" {
+			ui["variant_text"] = id + "↔" + other
+		} else {
+			ui["variant_text"] = other + "↔" + id
+		}
+	} else {
+		ui["variant_text"] = "—"
+	}
+	// promo details
+	promos, _ := view["promotions"].([]map[string]any)
+	details := make([]string, 0, len(promos))
+	for _, promo := range promos {
+		label, _ := promo["label"].(string)
+		label = promoLabelText(label)
+		if label == "" {
+			label = "活动"
+		}
+		rate := ""
+		if f, ok := promo["factor"].(float64); ok {
+			if f == 0 {
+				if !strings.Contains(label, "免费") {
+					rate = "免费"
+				}
+			} else {
+				rate = formatTwo1(f) + " 倍积分"
+			}
+		}
+		period := ""
+		if sched, ok := promo["schedule"].(map[string]any); ok {
+			if vf, _ := sched["validFrom"].(string); vf != "" {
+				vu, _ := sched["validUntil"].(string)
+				period = "有效期 " + sliceDate(vf) + " 至 " + sliceDate(vu)
+			} else if daily, ok := sched["daily"].([]any); ok && len(daily) > 0 {
+				parts := make([]string, 0, len(daily))
+				for _, raw := range daily {
+					if slot, ok := raw.(map[string]any); ok {
+						st, _ := slot["start"].(string)
+						en, _ := slot["end"].(string)
+						parts = append(parts, st+"–"+en)
+					}
+				}
+				period = "每日 " + strings.Join(parts, "，")
+			}
+		}
+		parts := make([]string, 0, 3)
+		for _, part := range []string{label, rate, period} {
+			if part != "" {
+				parts = append(parts, part)
+			}
+		}
+		details = append(details, strings.Join(parts, " · "))
+	}
+	if len(details) > 0 {
+		ui["promo_details"] = details
+	}
+	// tag labels (from tags/labels arrays)
+	tagMap := map[string]string{
+		"craft":                  "创作",
+		"enterprise:selfhost":    "企业自部署",
+		"badge:Free now:#FF0000": "限时免费",
+	}
+	seen := map[string]bool{}
+	tags := make([]string, 0)
+	addTag := func(raw any) {
+		s := ""
+		switch t := raw.(type) {
+		case string:
+			s = t
+		}
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		tags = append(tags, s)
+	}
+	if arr, ok := view["tags"].([]any); ok {
+		for _, raw := range arr {
+			if s, ok := raw.(string); ok {
+				if lbl, ok := tagMap[s]; ok {
+					addTag(lbl)
+				}
+			}
+		}
+	}
+	if arr, ok := view["labels"].([]any); ok {
+		for _, raw := range arr {
+			if s, ok := raw.(string); ok {
+				if lbl, ok := tagMap[s]; ok {
+					addTag(lbl)
+				}
+			}
+		}
+	}
+	ui["tag_labels"] = tags
+}
+
+func sliceDate(s string) string {
+	if len(s) > 10 {
+		return s[:10]
+	}
+	return s
 }
 
 // ---- model.static / model.for_auth ABI ----

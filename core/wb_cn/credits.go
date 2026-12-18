@@ -77,15 +77,24 @@ func (Core) FetchCredits(acc *core.Account, do core.ModelDo) (*core.CreditSnapsh
 
 	if body, e := do(creditsSpec(acc, t, creditsSummaryPath, nil, nil)); e == nil {
 		if n, err := parseResourceSummary(body); err == nil {
-			summaryOK = true
-			applySummary(snap, n)
-			// The detail endpoints only return packages whose PackageCode we ask
-			// for. The fixed twelve-code list misses account-specific codes
-			// (TCACA_code_007_* / _030_* on a live account), which made the
-			// package list look empty while the summary total was correct.
-			// Feed it the codes this account actually holds.
-			if codes := n.packageCodes(); len(codes) > 0 {
-				packageCodes = codes
+			// An empty summary (code=0 but no packages / no total) is a malformed
+			// or failed upstream response, NOT a real zero balance. Treat it as a
+			// failed source so the detail endpoints / legacy path can still supply
+			// the balance, and so infoengine falls back to the last-good snapshot
+			// instead of overwriting it with 0.
+			if len(n.Packages) == 0 && n.TotalCredits <= 0 && len(n.Groups) == 0 {
+				lastErr = fmt.Errorf("summary empty (no packages/total)")
+			} else {
+				summaryOK = true
+				applySummary(snap, n)
+				// The detail endpoints only return packages whose PackageCode we ask
+				// for. The fixed twelve-code list misses account-specific codes
+				// (TCACA_code_007_* / _030_* on a live account), which made the
+				// package list look empty while the summary total was correct.
+				// Feed it the codes this account actually holds.
+				if codes := n.packageCodes(); len(codes) > 0 {
+					packageCodes = codes
+				}
 			}
 		} else {
 			lastErr = err
@@ -133,6 +142,28 @@ func (Core) FetchCredits(acc *core.Account, do core.ModelDo) (*core.CreditSnapsh
 		if lastErr != nil {
 			return nil, fmt.Errorf("credits unavailable: %w", lastErr)
 		}
+	}
+
+	// Empty response from the parsing layer: summary with no packages/total OR
+	// paid/free both returning zero rows. A real account always carries at least
+	// one package with a capacity value; an all-zero snapshot is treated as
+	// unusable so the caller (infoengine) falls back to the persisted last-good
+	// balance instead of persisting 0 as the balance. A summary that only names
+	// PackageCode entries without any capacity is a fixture/partial shape and is
+	// still considered "present" (summaryOK), so only zero out when nothing at
+	// all was reported.
+	anyPackageCapacity := false
+	for _, p := range snap.Packages {
+		if p.Size > 0 || p.Remain > 0 || p.Used > 0 {
+			anyPackageCapacity = true
+			break
+		}
+	}
+	if snap.Size == 0 && snap.Remain == 0 && snap.Used == 0 && !anyPackageCapacity && !summaryOK {
+		if lastErr != nil {
+			return nil, fmt.Errorf("credits unavailable: %w", lastErr)
+		}
+		return nil, fmt.Errorf("credits unavailable: empty snapshot")
 	}
 
 	snap.Finalize()
