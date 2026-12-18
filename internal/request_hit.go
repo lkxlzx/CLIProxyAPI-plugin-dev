@@ -220,4 +220,86 @@ func WarmAccountFromAuthIndex(authIndex string) {
 		return
 	}
 	OnAccountRequestHit(authIndex, acc, true)
+	ScheduleSettleRefreshes(authIndex, acc)
+}
+
+// settleRefreshDelays are the follow-up credit refreshes after a request
+// completes. Billing/usage snapshots propagate with a lag (CN's official
+// ledger lags ~60-75s; intl's resource summary lags similarly). The account is
+// only "active" (real-time credit TTL) for activeWindow=1min after a request,
+// so a snapshot settled after that window would never be fetched for an intl
+// account (no official per-request ledger — its only signal is the snapshot
+// delta) and the local credit_history / today_consumed would freeze. These
+// delayed passes re-mark the account active, invalidate the caches and record
+// the settled snapshot into the local ledger.
+var settleRefreshDelays = []time.Duration{5 * time.Second, 15 * time.Second, 45 * time.Second, 90 * time.Second, 150 * time.Second}
+
+var (
+	settleMu     sync.Mutex
+	settleStamps = map[string]time.Time{}
+)
+
+// settlementCoalesce coalesces bursts: a new request within this window after
+// the previous request only extends the existing schedule.
+const settlementCoalesce = 3 * time.Second
+
+// ScheduleSettleRefreshes schedules delayed credit refreshes for the account
+// so a lagging upstream snapshot (settled minutes after the request) is still
+// observed. Safe to call for every provider; only the credit fetch runs.
+func ScheduleSettleRefreshes(authIndex string, acc *core.Account) {
+	if acc == nil || acc.UID == "" {
+		return
+	}
+	authIndex = strings.TrimSpace(authIndex)
+	now := time.Now()
+	settleMu.Lock()
+	if last, ok := settleStamps[string(acc.Provider)+"|"+acc.UID]; ok && now.Sub(last) < settlementCoalesce {
+		settleMu.Unlock()
+		return
+	}
+	settleStamps[string(acc.Provider)+"|"+acc.UID] = now
+	if len(settleStamps) > 512 {
+		for k, t := range settleStamps {
+			if now.Sub(t) > 10*time.Minute {
+				delete(settleStamps, k)
+			}
+		}
+	}
+	settleMu.Unlock()
+	for _, d := range settleRefreshDelays {
+		delay := d
+		time.AfterFunc(delay, func() { settleRefreshOnce(authIndex, acc) })
+	}
+}
+
+// settleRefreshOnce is one delayed pass: re-mark active so the foreground poll
+// keeps real-time TTLs, drop caches, fetch a fresh credit snapshot and record
+// it into the local ledger (so credit_history / today_consumed move even if
+// no UI is polling).
+func settleRefreshOnce(authIndex string, acc *core.Account) {
+	if acc == nil || acc.UID == "" {
+		return
+	}
+	MarkAccountActive(acc.Provider, acc.UID)
+	InvalidateAccountAll(acc, authIndex)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultReqTimeout)
+	defer cancel()
+	cr, err := Info.GetCreditsFresh(ctx, acc)
+	if err != nil || cr == nil {
+		return
+	}
+	RecordCreditSnapshot(acc, authIndex, "", cr.Remain, cr.Used, cr.Size, creditPackageMaps(cr.Packages))
+}
+
+// creditPackageMaps converts packages to the map form stored in credit history
+// (mirrors feature/account.packageMaps; kept here to avoid an import cycle).
+func creditPackageMaps(pkgs []core.CreditPackage) []map[string]any {
+	out := make([]map[string]any, 0, len(pkgs))
+	for _, p := range pkgs {
+		out = append(out, map[string]any{
+			"name": p.Name, "remain": p.Remain, "used": p.Used, "size": p.Size,
+			"days": p.Days, "cycle_end": p.CycleEnd, "expired": p.Expired,
+		})
+	}
+	return out
 }

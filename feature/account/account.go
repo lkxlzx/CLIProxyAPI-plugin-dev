@@ -723,9 +723,12 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				it["data_refreshed_at"] = time.Now().Format(time.RFC3339)
 			}
 			cr, cerr := internal.Info.GetCreditsFresh(ctx, acc)
-			if (cerr != nil || cr == nil) && acc.Provider == core.ProviderWBCN {
+			if (cerr != nil || cr == nil) && acc.Provider != core.ProviderCodeArts {
 				// Sustained upstream failure: keep showing the persisted last-good
 				// balance instead of dropping remain/used/size (which rendered 0).
+				// Applies to intl as well as CN: a failed intl snapshot would
+				// otherwise drop the whole item (no credit_history/today_consumed),
+				// making the cards appear frozen.
 				cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
 				cerr = nil
 			}
