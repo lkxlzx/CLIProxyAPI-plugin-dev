@@ -404,6 +404,7 @@ func parseRemoteConfig(raw []byte) ([]core.ModelInfo, error) {
 				entry := temperatures[id]
 				entry.CanDisableThinking = &canDisable
 				temperatures[id] = entry
+				mi.CanDisableThinking = &canDisable
 			}
 			effs := strSlice(rm["supportedEfforts"])
 			if len(effs) > 0 {

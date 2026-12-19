@@ -608,22 +608,38 @@ func sliceDate(s string) string {
 
 // ---- model.static / model.for_auth ABI ----
 
+// thinkingSupport mirrors pluginapi.ThinkingSupport (no json tags on the host
+// side, so the default Go field names are the wire keys). Declaring it tells
+// the CPA host the model supports thinking so its thinking pass (see
+// internal/thinking in CLIProxyAPI) validates the caller's reasoning_effort /
+// model-suffix level against this model instead of stripping it as
+// "model does not support thinking".
+type thinkingSupport struct {
+	Min            int
+	Max            int
+	ZeroAllowed    bool
+	DynamicAllowed bool
+	DisableType    string
+	Levels         []string
+}
+
 type modelInfo struct {
-	ID                         string   `json:"ID"`
-	Object                     string   `json:"Object"`
-	Created                    int64    `json:"Created"`
-	OwnedBy                    string   `json:"OwnedBy"`
-	Type                       string   `json:"Type"`
-	DisplayName                string   `json:"DisplayName"`
-	Name                       string   `json:"Name"`
-	Version                    string   `json:"Version"`
-	Description                string   `json:"Description"`
-	InputTokenLimit            int64    `json:"InputTokenLimit"`
-	OutputTokenLimit           int64    `json:"OutputTokenLimit"`
-	SupportedGenerationMethods []string `json:"SupportedGenerationMethods"`
-	ContextLength              int64    `json:"ContextLength"`
-	MaxCompletionTokens        int64    `json:"MaxCompletionTokens"`
-	SupportedParameters        []string `json:"SupportedParameters"`
+	ID                         string           `json:"ID"`
+	Object                     string           `json:"Object"`
+	Created                    int64            `json:"Created"`
+	OwnedBy                    string           `json:"OwnedBy"`
+	Type                       string           `json:"Type"`
+	DisplayName                string           `json:"DisplayName"`
+	Name                       string           `json:"Name"`
+	Version                    string           `json:"Version"`
+	Description                string           `json:"Description"`
+	InputTokenLimit            int64            `json:"InputTokenLimit"`
+	OutputTokenLimit           int64            `json:"OutputTokenLimit"`
+	SupportedGenerationMethods []string         `json:"SupportedGenerationMethods"`
+	ContextLength              int64            `json:"ContextLength"`
+	MaxCompletionTokens        int64            `json:"MaxCompletionTokens"`
+	SupportedParameters        []string         `json:"SupportedParameters"`
+	Thinking                   *thinkingSupport `json:"Thinking,omitempty"`
 }
 
 type providerModels struct {
@@ -654,9 +670,53 @@ func toModelInfos(provider string, ms []core.ModelInfo) []modelInfo {
 			ContextLength: int64(m.ContextLen), MaxCompletionTokens: int64(m.MaxOut),
 			SupportedGenerationMethods: []string{"chat"},
 			SupportedParameters:        params,
+			Thinking:                   thinkingSupportFor(m),
 		})
 	}
 	return out
+}
+
+// thinkingSupportFor derives the host-facing thinking capability declaration
+// from the upstream catalogue entry.
+//
+// The CPA host strips reasoning_effort / the model-suffix level from a request
+// when the resolved model has no Thinking declaration ("model does not support
+// thinking, stripping config" in internal/thinking/apply.go), so without this
+// the caller's chosen effort never reaches the plugin.
+//
+// We deliberately advertise capability only (ZeroAllowed / DynamicAllowed) and
+// leave Levels EMPTY. The host validates a caller's level strictly against
+// Levels and fails the request when it is not listed (ValidateConfig:
+// "level not supported") — but CPA clients send levels the upstream catalogue
+// does not name (e.g. "xhigh" on a model with [low, high, max]). Each outlet's
+// own effort pass (core/wb_cn, core/wb_intl, core/codearts modelparams) already
+// implements the catalogue-aware snap/passthrough policy, so the host must not
+// reject the request before it reaches the plugin.
+//
+//   - reasoning-capable (Reasoning true, or an effort menu/fixed effort):
+//     declare Thinking{Levels: nil, ZeroAllowed, DynamicAllowed}
+//   - otherwise: no declaration (host passthrough, as before)
+func thinkingSupportFor(m core.ModelInfo) *thinkingSupport {
+	zeroAllowed, dynamicAllowed := false, false
+	for _, lvl := range m.ReasoningEfforts {
+		switch strings.ToLower(strings.TrimSpace(lvl)) {
+		case "none":
+			zeroAllowed = true
+		case "auto":
+			dynamicAllowed = true
+		}
+	}
+	if m.CanDisableThinking != nil && *m.CanDisableThinking {
+		zeroAllowed = true
+	}
+	reasoningCapable := m.Reasoning || len(m.ReasoningEfforts) > 0 || m.FixedEffort != ""
+	if !reasoningCapable {
+		return nil
+	}
+	return &thinkingSupport{
+		ZeroAllowed:    zeroAllowed,
+		DynamicAllowed: dynamicAllowed,
+	}
 }
 
 // HandleModelStatic registers baseline models for all three providers.

@@ -278,6 +278,9 @@ func parseRemoteConfig(raw []byte) ([]core.ModelInfo, error) {
 				mi.ReasoningEfforts = effs
 			}
 			mi.DefaultEffort = firstNonEmpty(shared.Str(rm["defaultEffort"]), shared.Str(rm["effort"]))
+			if canDisable, ok := rm["canDisableThinking"].(bool); ok {
+				mi.CanDisableThinking = &canDisable
+			}
 		}
 		// relatedModels → variant map.
 		if rel, ok := m["relatedModels"].(map[string]any); ok && len(rel) > 0 {

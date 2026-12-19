@@ -184,6 +184,10 @@ type ModelInfo struct {
 	// with no supportedEfforts). When set, the upstream expects exactly this value
 	// and the picker shows no menu.
 	FixedEffort string
+	// CanDisableThinking mirrors the catalogue's reasoning.canDisableThinking:
+	// true means effort "none" (thinking off) is accepted, false means the model
+	// always thinks. nil when the catalogue did not say.
+	CanDisableThinking *bool
 	// RelatedModels maps a variant role (free/paid/lite/...) to another model id.
 	RelatedModels map[string]string
 	// Promotions are the active marketing campaigns (night discount, limited-time

@@ -46,3 +46,68 @@ func TestRealmCountsAvailable(t *testing.T) {
 		t.Errorf("available_free = %v want 2", c["available_free"])
 	}
 }
+
+func TestThinkingSupportForCatalogue(t *testing.T) {
+	// Reasoning-capable models get a capability-only Thinking declaration
+	// (Levels intentionally empty: the host must not reject a caller level that
+	// is absent from the upstream supportedEfforts list — the outlets'
+	// modelparams pass owns that validation).
+	menu := core.ModelInfo{Reasoning: true, ReasoningEfforts: []string{"low", "high", "max"}, DefaultEffort: "high"}
+	ts := thinkingSupportFor(menu)
+	if ts == nil {
+		t.Fatal("menu model: want Thinking declaration")
+	}
+	if len(ts.Levels) != 0 {
+		t.Errorf("levels must stay empty, got %v", ts.Levels)
+	}
+	if ts.ZeroAllowed || ts.DynamicAllowed {
+		t.Errorf("flags = %+v, want both false", ts)
+	}
+
+	withNoneAuto := core.ModelInfo{Reasoning: true, ReasoningEfforts: []string{"none", "auto", "high"}}
+	ts = thinkingSupportFor(withNoneAuto)
+	if ts == nil || !ts.ZeroAllowed || !ts.DynamicAllowed {
+		t.Fatalf("none/auto split = %+v", ts)
+	}
+
+	fixed := core.ModelInfo{Reasoning: true, FixedEffort: "medium"}
+	ts = thinkingSupportFor(fixed)
+	if ts == nil {
+		t.Fatal("fixed effort model: want Thinking declaration")
+	}
+
+	plain := core.ModelInfo{Reasoning: true}
+	if ts := thinkingSupportFor(plain); ts == nil {
+		t.Fatal("reasoning model without menu: want Thinking declaration")
+	}
+
+	// Non-reasoning model: no declaration (host passthrough, as before).
+	if ts := thinkingSupportFor(core.ModelInfo{}); ts != nil {
+		t.Fatalf("non-reasoning got %+v, want nil", ts)
+	}
+
+	// canDisableThinking drives ZeroAllowed so the host accepts effort "none".
+	no := false
+	ts = thinkingSupportFor(core.ModelInfo{Reasoning: true, ReasoningEfforts: []string{"high"}, CanDisableThinking: &no})
+	if ts == nil || ts.ZeroAllowed {
+		t.Fatalf("canDisableThinking=false should not allow zero: %+v", ts)
+	}
+	yes := true
+	ts = thinkingSupportFor(core.ModelInfo{Reasoning: true, ReasoningEfforts: []string{"high"}, CanDisableThinking: &yes})
+	if ts == nil || !ts.ZeroAllowed {
+		t.Fatalf("canDisableThinking=true should allow zero: %+v", ts)
+	}
+}
+
+func TestToModelInfosCarriesThinking(t *testing.T) {
+	ms := toModelInfos("workbuddy-cn", []core.ModelInfo{
+		{ID: "deepseek-v4.1-flash", Name: "DS", Reasoning: true, ReasoningEfforts: []string{"low", "high", "max"}, DefaultEffort: "high"},
+		{ID: "plain", Name: "Plain"},
+	})
+	if ms[0].Thinking == nil || len(ms[0].Thinking.Levels) != 0 {
+		t.Fatalf("model.for_auth lost thinking support: %+v", ms[0].Thinking)
+	}
+	if ms[1].Thinking != nil {
+		t.Errorf("non-reasoning model declared thinking: %+v", ms[1].Thinking)
+	}
+}
