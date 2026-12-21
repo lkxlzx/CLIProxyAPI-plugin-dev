@@ -134,12 +134,27 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 	if err != nil {
 		return nil
 	}
+	// Bound the status probe: the list poll calls this for every account, so a
+	// black-holed upstream must not hold a poll goroutine for the full 30s.
+	if spec.Timeout <= 0 || spec.Timeout > 10*time.Second {
+		spec.Timeout = 10 * time.Second
+	}
 	data, derr := GrowthDo(spec)
 	if derr != nil {
+		// Negative-cache the failure for one view TTL so a broken/disabled
+		// account's probe is not retried on every 2.5s poll.
+		ckMu.Lock()
+		sweepCkCacheLocked(time.Now())
+		ckCache[ckKey] = ckEntry{val: nil, at: time.Now()}
+		ckMu.Unlock()
 		return nil
 	}
 	st, perr := wb_cn.ParseCheckinStatus(data)
 	if perr != nil {
+		ckMu.Lock()
+		sweepCkCacheLocked(time.Now())
+		ckCache[ckKey] = ckEntry{val: nil, at: time.Now()}
+		ckMu.Unlock()
 		return nil
 	}
 	// The server's week_progress is preferred when present (see below); otherwise

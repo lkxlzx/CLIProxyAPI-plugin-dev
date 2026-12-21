@@ -114,23 +114,40 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 	// (e.g. an unreachable CodeArts /snap-manager host) is warmed in the
 	// background and its value shows up on a later poll. Blocking here made
 	// the CodeArts tab show 0 until a 30s upstream timeout completed.
-	if acc != nil && !e.Disabled {
-		cr, cerr := internal.Info.GetCachedCredits(acc)
-		if (cerr != nil || cr == nil) && acc.Provider == core.ProviderWBCN {
-			// Cold cache / sustained upstream failure: restore the persisted
-			// last-good snapshot (if any) so the row never shows 0 for an
-			// enabled account whose balance was fetched before.
+	// Read-only status (credits, check-in, daily activity, plan, models) is
+	// populated for DISABLED accounts too: disabling an account only stops CPA
+	// from routing model requests to it — it must not blank the panel's view
+	// of that account. The account may still be used in the official client
+	// (e.g. a check-in there), and the panel should reflect that. Side effects
+	// that only matter for routed accounts (smart scheduling writes) stay
+	// gated on !e.Disabled below.
+	if acc != nil {
+		var cr *core.CreditSnapshot
+		var cerr error
+		if e.Disabled {
+			// Disabled accounts are not routed, so do not trigger any upstream
+			// read for them: show the persisted last-good snapshot (if any).
 			cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
-			cerr = nil
+		} else {
+			cr, cerr = internal.Info.GetCachedCredits(acc)
+			if (cerr != nil || cr == nil) && acc.Provider == core.ProviderWBCN {
+				// Cold cache / sustained upstream failure: restore the persisted
+				// last-good snapshot (if any) so the row never shows 0 for an
+				// enabled account whose balance was fetched before.
+				cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
+				cerr = nil
+			}
 		}
 		if cerr == nil && cr != nil {
-			if recordLedger {
+			if recordLedger && !e.Disabled {
 				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
 			}
 			view["credits"] = creditSnapshotView(cr)
 			view["credit_history"] = internal.CreditHistoryFor(acc)
 			view["today_consumed"] = todayConsumedFor(acc)
-			internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
+			if !e.Disabled {
+				internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
+			}
 		}
 		if acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderCodeArts {
 			view["welfare_granted"] = internal.RoundCredit(internal.WelfareGrantedFor(acc))
@@ -150,7 +167,14 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 			view["package"] = pkg
 			view["plan"] = map[string]any{"name": pkg, "paid": acc.PlanPaid, "trial": acc.PlanTrial}
 		}
-		if ai := internal.Info.GetCachedAccountInfo(acc); ai != nil {
+		// Disabled accounts must not trigger background upstream account-info
+		// fetches either; only use what is already cached (the call below would
+		// spawn refreshAsync on a cache miss).
+		var cachedInfo *core.AccountInfo
+		if !e.Disabled {
+			cachedInfo = internal.Info.GetCachedAccountInfo(acc)
+		}
+		if ai := cachedInfo; ai != nil {
 			if _, has := view["plan"]; !has && ai.Package != "" {
 				view["package"] = ai.Package
 				view["plan"] = map[string]any{"name": ai.Package, "paid": ai.PlanPaid, "trial": ai.PlanTrial}
@@ -225,7 +249,7 @@ func HandleAccountsList() internal.ManagementResponse {
 		}
 		region := internal.ProviderRegion(prov)
 		view := buildAccountView(e, acc, prov, region, true)
-		if c, ok := view["credits"].(map[string]any); ok {
+		if c, ok := view["credits"].(map[string]any); ok && !e.Disabled {
 			totalRemain += shared.ToFloat(c["remain"])
 			totalUsed += shared.ToFloat(c["used"])
 			totalSize += shared.ToFloat(c["size"])
@@ -686,11 +710,14 @@ func HandleAccountsCredits() internal.ManagementResponse {
 	ctx, cancel := internal.ReqCtxFor(20 * time.Second)
 	defer cancel()
 
+	// Include disabled accounts in the poll: their read-only status (check-in,
+	// daily activity, cached credits) must stay visible and live. Only the
+	// credit fetch differs: disabled accounts use the non-blocking cached read
+	// instead of a foreground upstream fetch, so a revoked/expired credential
+	// can never slow the 2.5s poll for everyone else.
 	entries := make([]hostauth.HostAuthEntry, 0, len(files))
 	for _, e := range files {
-		if !e.Disabled {
-			entries = append(entries, e)
-		}
+		entries = append(entries, e)
 	}
 	results := make([]map[string]any, len(entries))
 	views := make([]map[string]any, len(entries))
@@ -714,7 +741,7 @@ func HandleAccountsCredits() internal.ManagementResponse {
 					acc = fresh
 				}
 			}
-			it := map[string]any{"auth_index": e.AuthIndex, "auth_id": e.ID}
+			it := map[string]any{"auth_index": e.AuthIndex, "auth_id": e.ID, "disabled": e.Disabled}
 			// Event-driven flag: set once per request hit (consumed by the
 			// frontend to pull the full account detail), never an always-true
 			// active-window flag that would re-fetch detail on every 2.5s poll.
@@ -722,15 +749,23 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				it["refresh_account"] = true
 				it["data_refreshed_at"] = time.Now().Format(time.RFC3339)
 			}
-			cr, cerr := internal.Info.GetCreditsFresh(ctx, acc)
-			if (cerr != nil || cr == nil) && acc.Provider != core.ProviderCodeArts {
-				// Sustained upstream failure: keep showing the persisted last-good
-				// balance instead of dropping remain/used/size (which rendered 0).
-				// Applies to intl as well as CN: a failed intl snapshot would
-				// otherwise drop the whole item (no credit_history/today_consumed),
-				// making the cards appear frozen.
+			var cr *core.CreditSnapshot
+			var cerr error
+			if e.Disabled {
+				// Disabled accounts are not routed: no foreground upstream fetch,
+				// just the persisted last-good snapshot.
 				cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
-				cerr = nil
+			} else {
+				cr, cerr = internal.Info.GetCreditsFresh(ctx, acc)
+				if (cerr != nil || cr == nil) && acc.Provider != core.ProviderCodeArts {
+					// Sustained upstream failure: keep showing the persisted last-good
+					// balance instead of dropping remain/used/size (which rendered 0).
+					// Applies to intl as well as CN: a failed intl snapshot would
+					// otherwise drop the whole item (no credit_history/today_consumed),
+					// making the cards appear frozen.
+					cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
+					cerr = nil
+				}
 			}
 			if cerr == nil && cr != nil {
 				it["remain"] = cr.Remain
@@ -749,8 +784,12 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				it["packages"] = pkgs
 				// Always persist the refreshed baseline AND surface the updated
 				// local ledger in this same poll response so the frontend's
-				// credit_history follows actual usage changes.
-				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
+				// credit_history follows actual usage changes. Disabled accounts
+				// carry the last-good snapshot only, so never append ledger rows
+				// from it.
+				if !e.Disabled {
+					internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
+				}
 				it["credit_history"] = internal.CreditHistoryFor(acc)
 				it["today_consumed"] = todayConsumedFor(acc)
 			}
