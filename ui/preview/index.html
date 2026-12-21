@@ -5178,6 +5178,15 @@ function applyAccountDetail(rawItem) {
     if (!has("model_usage") && !has("modelUsage")) merged.modelUsage = existing.modelUsage;
     if (!has("today_consumed") && !has("todayConsumed")) merged.todayConsumed = existing.todayConsumed;
     if (!has("credit_history") && !has("creditHistory")) merged.creditHistory = existing.creditHistory;
+    // Credential validity: the detail endpoint is a subset and older hosts may
+    // omit token_expires_at; never let a missing/zero value wipe the date the
+    // account list already rendered (the column flickered to "—" after a
+    // detail refresh or an event-driven hit).
+    if (!has("token_expires_at") && !has("tokenExpiresAt")) {
+      merged.tokenExpiresAt = existing.tokenExpiresAt;
+    } else if (!(Number(merged.tokenExpiresAt) > 0) && Number(existing.tokenExpiresAt) > 0) {
+      merged.tokenExpiresAt = existing.tokenExpiresAt;
+    }
     merged.autoClaim = existing.autoClaim;
     merged.growth = existing.growth;
     merged.models = existing.models || mapped.models;
@@ -5297,6 +5306,7 @@ async function hydrateAccountListFast() {
         nickname: placeholder.nickname && placeholder.nickname !== "WorkBuddy" ? placeholder.nickname : (prev.nickname || placeholder.nickname),
         creditHistory: prev.creditHistory || placeholder.creditHistory,
         todayConsumed: prev.todayConsumed !== undefined ? prev.todayConsumed : placeholder.todayConsumed,
+        tokenExpiresAt: (Number(placeholder.tokenExpiresAt) > 0 ? placeholder.tokenExpiresAt : (Number(prev.tokenExpiresAt) || 0)),
         tokenQuota: prev.tokenQuota || placeholder.tokenQuota,
         modelUsage: prev.modelUsage || placeholder.modelUsage,
         autoClaim: prev.autoClaim || placeholder.autoClaim,
@@ -5483,7 +5493,7 @@ async function syncAccountCredits() {
       if (typeof item.today_consumed === "number") {
         account.todayConsumed = item.today_consumed;
       }
-      if (typeof item.token_expires_at === "number" && item.token_expires_at !== (account.tokenExpiresAt || 0)) {
+      if (typeof item.token_expires_at === "number" && item.token_expires_at > 0 && item.token_expires_at !== (account.tokenExpiresAt || 0)) {
         account.tokenExpiresAt = item.token_expires_at;
         changed = true;
       }

@@ -2,7 +2,6 @@ package account
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -76,26 +75,8 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 		// token expiry (updated on refresh); the top-level expiresAt can be a
 		// stale value from initial import, so auth_meta wins.
 		if v, ok := view["token_expires_at"]; !ok || v == nil {
-			// CodeArts: the credential's real validity is the refresh_token
-			// expiry (~30d), NOT the 2h STS expiration (auto-renewed). Use
-			// refresh_expires_at when present so the column is meaningful.
-			if exp, ok := numericFromAny(acc.Fields["refresh_expires_at"]); ok {
+			if exp := internal.TokenExpiresAt(acc); exp > 0 {
 				view["token_expires_at"] = exp
-			}
-			if v, ok := view["token_expires_at"]; !ok || v == nil {
-				am, _ := acc.Fields["auth_meta"].(map[string]any)
-				if exp, ok := numericFromAny(am["expiresAt"]); ok {
-					view["token_expires_at"] = exp
-				} else if iso, ok := am["expiration"].(string); ok && strings.Contains(iso, "-") {
-					// ISO timestamp (e.g. CodeArts STS) — parse as time, NOT number.
-					if t, e := parseISOUnix(iso); e == nil {
-						view["token_expires_at"] = t
-					}
-				} else if exp, ok := numericFromAny(am["expiration"]); ok {
-					view["token_expires_at"] = exp
-				} else if exp, ok := numericFromAny(acc.Fields["expiresAt"]); ok {
-					view["token_expires_at"] = exp // last resort: top-level expiresAt
-				}
 			}
 		}
 		// Canonical proxy: the UI reads `proxy`; make it authoritative from
@@ -540,6 +521,12 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 			view[k] = v
 		}
 	}
+	// Keep the credential-validity column populated on every detail refresh;
+	// the detail endpoint is used by event-driven refreshes as well as manual
+	// refresh buttons, and omitting this field reset the UI's tokenExpiresAt.
+	if exp := internal.TokenExpiresAt(acc); exp > 0 {
+		view["token_expires_at"] = exp
+	}
 	// The raw token_quota block carries lifetime counters, but the UI displays
 	// period-window usage. Override it with the period-filtered view so a detail
 	// refresh never swaps the modal back to the cumulative total.
@@ -809,6 +796,9 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			// an event-driven hit updates every panel field at once, not only
 			// credits (the frontend merges token_quota/model_usage/plan from
 			// this response).
+			if exp, ok := view["token_expires_at"]; ok && exp != nil {
+				it["token_expires_at"] = exp
+			}
 			if pl, ok := view["plan"]; ok && pl != nil {
 				it["plan"] = pl
 			}
@@ -938,44 +928,6 @@ func HandleAccountProduct(body []byte) internal.ManagementResponse {
 		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "auth_index": req.AuthIndex, "product": req.Product})
-}
-
-func numericFromAny(v any) (int64, bool) {
-	switch n := v.(type) {
-	case float64:
-		return int64(n), n > 0
-	case int64:
-		return n, n > 0
-	case int:
-		return int64(n), n > 0
-	case string:
-		var f float64
-		if _, err := fmt.Sscanf(strings.TrimSpace(n), "%f", &f); err == nil {
-			return int64(f), f > 0
-		}
-	}
-	return 0, false
-}
-
-// parseISOUnix parses an upstream timestamp to unix seconds. Zone-less layouts
-// are CST wall-clock time (the zone Huawei/WorkBuddy report in) — parsing them as
-// UTC shifted every displayed validity 8h late/early.
-func parseISOUnix(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, fmt.Errorf("empty")
-	}
-	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02"} {
-		if t, err := time.ParseInLocation(layout, s, shared.CSTLoc); err == nil {
-			return t.Unix(), nil
-		}
-	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05.000Z", "2006-01-02T15:04:05Z"} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t.Unix(), nil
-		}
-	}
-	return 0, fmt.Errorf("unrecognized time %q", s)
 }
 
 // tokenQuotaModelLimits reads the configured per-model limits from the

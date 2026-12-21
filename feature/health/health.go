@@ -66,6 +66,12 @@ func HandleAccountsStatus() internal.ManagementResponse {
 			if v, ok := acc.Fields["weight"]; ok && v != nil {
 				it["weight"] = v
 			}
+			// Local credential metadata only (no upstream call): the fast
+			// first paint/status poll must carry the credential-validity value,
+			// otherwise hydrateAccountListFast resets tokenExpiresAt to 0.
+			if exp := internal.TokenExpiresAt(acc); exp > 0 {
+				it["token_expires_at"] = exp
+			}
 		}
 		if rs, ok := internal.LookupRequestStatus(e.AuthIndex, e.ID); ok {
 			it["last_status"] = rs.Status

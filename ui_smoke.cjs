@@ -283,7 +283,39 @@ try {
   fail('积分流水刷新检查: ' + e.message);
 }
 
-Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).finally(() => {
+// 9) 凭证有效期：detail 缺 token_expires_at 时不得把已有值清零；携带新值时
+//    必须更新；积分轮询的 token_expires_at 也要合并进账号对象。
+const runExpiryAudit = async () => {
+  const origFetch = sandbox.managementFetch;
+  try {
+    vm.runInContext('accounts.find(a => a.id === "idx1").tokenExpiresAt = 1800000000', sandbox);
+    const detMissing = { ok: true, account: { auth_index: 'idx1', name: '冒烟', region: 'intl', provider: 'workbuddy', status: 'active', credits: { remain: 1, used: 1, size: 2 } } };
+    vm.runInContext('managementFetch = async () => ({ ok: true, json: async () => __detM })', Object.assign(sandbox, { __detM: detMissing }));
+    const ok1 = await vm.runInContext('refreshAccountDetail("idx1")', sandbox);
+    let val = vm.runInContext('accounts.find(a => a.id === "idx1").tokenExpiresAt', sandbox);
+    if (!ok1 || val !== 1800000000) { fail('详情缺有效期时未保留旧值: ' + val); return; }
+
+    const detFresh = { ok: true, account: { auth_index: 'idx1', name: '冒烟', region: 'intl', provider: 'workbuddy', status: 'active', token_expires_at: 1900000000, credits: { remain: 1, used: 1, size: 2 } } };
+    vm.runInContext('managementFetch = async () => ({ ok: true, json: async () => __detF })', Object.assign(sandbox, { __detF: detFresh }));
+    await vm.runInContext('refreshAccountDetail("idx1")', sandbox);
+    val = vm.runInContext('accounts.find(a => a.id === "idx1").tokenExpiresAt', sandbox);
+    if (val !== 1900000000) { fail('详情新有效期未更新: ' + val); return; }
+
+    // 积分轮询携带的新有效期覆盖旧值
+    const cred = { server_date: '2026-12-21', items: [{ auth_index: 'idx1', remain: 1, used: 1, size: 2, remain_percent: 50, usedPercent: 50, token_expires_at: 2000000000 }] };
+    vm.runInContext('managementFetch = async () => ({ ok: true, json: async () => __credE })', Object.assign(sandbox, { __credE: cred }));
+    await vm.runInContext('syncAccountCredits()', sandbox);
+    val = vm.runInContext('accounts.find(a => a.id === "idx1").tokenExpiresAt', sandbox);
+    if (val !== 2000000000) { fail('积分轮询有效期未更新: ' + val); return; }
+    pass('凭证有效期在详情/轮询合并中不丢失');
+  } catch (e) {
+    fail('凭证有效期回归检查: ' + e.message);
+  } finally {
+    sandbox.managementFetch = origFetch;
+  }
+};
+
+Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });
