@@ -380,7 +380,7 @@ func runGrowthTaskAutomation(acc *core.Account, claim bool) (int64, []string, er
 			_ = json.Unmarshal(cdata, &r)
 			if !r.AlreadyClaimed && r.Credit > 0 {
 				earned += r.Credit
-				internal.AddWelfareGrantDeduped(acc, float64(r.Credit), "growth:"+t.TaskCode+":"+shared.TodayCST())
+				internal.AddWelfareGrantTypedDeduped(acc, float64(r.Credit), "growth", "成长任务："+t.TaskCode, "growth:"+t.TaskCode+":"+shared.TodayCST(), true)
 				logs = append(logs, fmt.Sprintf("领取 %s +%d", t.TaskCode, r.Credit))
 			}
 		}
@@ -540,7 +540,7 @@ func HandleGrowthTaskClaim(body []byte) internal.ManagementResponse {
 	var r wb_cn.GrowthClaimResult
 	_ = json.Unmarshal(data, &r)
 	if !r.AlreadyClaimed && r.Credit > 0 {
-		internal.AddWelfareGrantDeduped(acc, float64(r.Credit), "growth:"+strings.TrimSpace(req.TaskCode)+":"+shared.TodayCST())
+		internal.AddWelfareGrantTypedDeduped(acc, float64(r.Credit), "growth", "成长任务："+strings.TrimSpace(req.TaskCode), "growth:"+strings.TrimSpace(req.TaskCode)+":"+shared.TodayCST(), true)
 	}
 	internal.Info.Invalidate(acc)
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "credit": r.Credit, "energy": r.Energy})
@@ -623,7 +623,7 @@ func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
 			// Dedupe by trip record id, NOT by date: the cat can travel multiple
 			// times a day (one trip per ~4h), so a date-only key would drop every
 			// claim after the first into the welfare ledger.
-			internal.AddWelfareGrantDeduped(acc, float64(got), "travel:"+strconv.FormatInt(st.RecordID, 10))
+			internal.AddWelfareGrantTypedDeduped(acc, float64(got), "travel", "猫猫旅行奖励", "travel:"+strconv.FormatInt(st.RecordID, 10), true)
 		}
 		return fmt.Sprintf("猫猫回来，已自动领奖 +%d", got), nil
 	default:

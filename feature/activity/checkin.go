@@ -105,6 +105,18 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 	if sspec, err := c.CheckinStatusSpec(acc); err == nil {
 		if data, derr := internal.GrowthDo(sspec); derr == nil {
 			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil && st.TodayCheckedIn {
+				// The server says today is already checked in (claimed by a
+				// prior run, another client, or before the typed-ledger fix).
+				// Record the typed 签到奖励 entry once per day so the credit
+				// history shows the 100-credit check-in grant even when this
+				// call did not perform the claim itself.
+				credit := st.TodayCredit
+				if credit <= 0 {
+					credit = st.DailyCredit
+				}
+				if credit > 0 {
+					internal.AddWelfareGrantTypedDeduped(acc, float64(credit), "checkin", "签到奖励", "checkin:"+shared.TodayCST(), true)
+				}
 				internal.RecordCheckin(authIndex) // persist today into checkin_history
 				internal.InvalidateCheckinCache(authIndex)
 				internal.Info.Invalidate(acc)
@@ -118,6 +130,24 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 	}
 	if _, err := internal.GrowthDo(aspec); err != nil {
 		if strings.Contains(err.Error(), "已签到") {
+			// Claim rejected as already checked in today: probe once so the
+			// typed 签到奖励 entry can still be recorded for today.
+			if sspec, serr := c.CheckinStatusSpec(acc); serr == nil {
+				if data, derr := internal.GrowthDo(sspec); derr == nil {
+					if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
+						credit := st.TodayCredit
+						if credit <= 0 {
+							credit = st.DailyCredit
+						}
+						if credit > 0 {
+							internal.AddWelfareGrantTypedDeduped(acc, float64(credit), "checkin", "签到奖励", "checkin:"+shared.TodayCST(), true)
+						}
+					}
+				}
+			}
+			internal.RecordCheckin(authIndex)
+			internal.InvalidateCheckinCache(authIndex)
+			internal.Info.Invalidate(acc)
 			return map[string]any{"ok": true, "already": true, "message": "今日已签到"}
 		}
 		return map[string]any{"ok": false, "message": shared.Truncate(err.Error(), 160)}
@@ -129,13 +159,16 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 		if data, derr := internal.GrowthDo(sspec); derr == nil {
 			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
 				credit = int64(st.TodayCredit)
+				if credit <= 0 {
+					credit = int64(st.DailyCredit)
+				}
 				streak = st.StreakDays
 				checkedIn = st.TodayCheckedIn
 			}
 		}
 	}
 	if credit > 0 {
-		internal.AddWelfareGrantDeduped(acc, float64(credit), "checkin:"+shared.TodayCST())
+		internal.AddWelfareGrantTypedDeduped(acc, float64(credit), "checkin", "签到奖励", "checkin:"+shared.TodayCST(), true)
 	}
 	// Persist today into the credential's checkin_history so the weekly dots are
 	// driven by the recorded days, not a streak-derived guess (which can drift

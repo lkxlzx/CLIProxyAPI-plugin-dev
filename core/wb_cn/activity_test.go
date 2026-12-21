@@ -107,8 +107,40 @@ func TestGrowthLegacySpecsUseBrowserIdentity(t *testing.T) {
 	if !strings.HasPrefix(claim.Headers.Get("User-Agent"), "Mozilla/5.0") {
 		t.Error("task claim must use the browser UA")
 	}
-	if !strings.Contains(claim.URL, "/activity/growth/tasks/task-1/claim") {
+	if claim.URL != growthWebBaseCN+"/v2/activity/growth/tasks/task-1/claim" {
 		t.Errorf("claim url = %s", claim.URL)
+	}
+	if string(claim.Body) != "{}" || claim.Headers.Get("Content-Type") != "application/json" {
+		t.Errorf("claim body/content-type = %q / %q", claim.Body, claim.Headers.Get("Content-Type"))
+	}
+	// Growth list/accept/travel/streak all live on the growth host, not the
+	// realm login host (copilot.tencent.com).
+	for _, tc := range []struct {
+		name string
+		make func(*core.Account) (*engine.RequestSpec, error)
+		body string
+	}{
+		{"list", (Core{}).GrowthListTasksSpec, ""},
+		{"streak", (Core{}).GrowthStreakSpec, ""},
+		{"travel-status", (Core{}).GrowthTravelStatusSpec, ""},
+		{"travel-claim", func(a *core.Account) (*engine.RequestSpec, error) { return (Core{}).GrowthTravelClaimSpec(a, 1) }, "{}"},
+		{"energy", (Core{}).GrowthEnergySpec, ""},
+		{"buddy-quota", (Core{}).GrowthBuddyQuotaSpec, ""},
+		{"accept", func(a *core.Account) (*engine.RequestSpec, error) { return (Core{}).GrowthAcceptTasksSpec(a, []string{"RichMeow_Chat"}) }, `{"task_codes":["RichMeow_Chat"]}`},
+	} {
+		s, err := tc.make(acc)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !strings.HasPrefix(s.URL, growthWebBaseCN+"/") {
+			t.Errorf("%s url = %s, want host %s", tc.name, s.URL, growthWebBaseCN)
+		}
+		if s.Headers.Get("X-Domain") != chatXDomain {
+			t.Errorf("%s X-Domain = %q, want %q", tc.name, s.Headers.Get("X-Domain"), chatXDomain)
+		}
+		if tc.body != "" && string(s.Body) != tc.body {
+			t.Errorf("%s body = %s, want %s", tc.name, s.Body, tc.body)
+		}
 	}
 }
 

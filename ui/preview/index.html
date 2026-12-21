@@ -2964,7 +2964,7 @@ function amPackageTable(a) {
 function amCreditHistoryTable(a) {
   const entries = Array.isArray(a.creditHistory) ? a.creditHistory : [];
   if (!entries.length) return '<div class="am-empty">暂无积分流水数据</div>';
-  const typeLabel = { snapshot: "初始快照", grant: "积分增加", consume: "积分消耗", checkin: "签到奖励", daily: "每日活跃", growth: "成长任务" };
+  const typeLabel = { snapshot: "初始快照", grant: "积分增加", consume: "积分消耗", checkin: "签到奖励", daily: "每日活跃", growth: "成长任务", travel: "猫猫旅行" };
   return `<table class="am-credit-table"><thead><tr><th>时间</th><th>类型</th><th>说明</th><th>积分变动</th><th>余额</th></tr></thead><tbody>${entries.slice().reverse().map((entry) => {
     const amount = Number(entry.amount) || 0;
     const amountText = amount > 0 ? "+" + amount.toFixed(2) : amount < 0 ? amount.toFixed(2) : "0.00";

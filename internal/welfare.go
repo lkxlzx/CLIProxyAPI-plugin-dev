@@ -43,6 +43,7 @@ type CreditHistoryAccount struct {
 	LastUsed           float64              `json:"last_used"`
 	LastSize           float64              `json:"last_size"`
 	WelfareGranted     float64              `json:"welfare_granted,omitempty"`
+	PendingGrantCredit float64              `json:"pending_grant_credit,omitempty"`
 	WelfareDedupedKeys []string             `json:"welfare_deduped_keys,omitempty"`
 	Packages           []map[string]any     `json:"packages,omitempty"`
 	Entries            []CreditHistoryEntry `json:"entries,omitempty"`
@@ -221,8 +222,28 @@ func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, u
 		changed = true
 	}
 	if deltaRemain > 0.0001 && deltaUsed <= 0.0001 {
-		account.Entries = append(account.Entries, CreditHistoryEntry{Time: now, Type: "grant", Amount: RoundCredit(deltaRemain), Balance: remain, Used: used, Note: "积分增加"})
-		changed = true
+		grant := RoundCredit(deltaRemain)
+		if account.PendingGrantCredit > 0.0001 {
+			// A typed grant (checkin/growth/travel) was already written for this
+			// balance rise; consume the pending amount instead of emitting a
+			// duplicate generic 积分增加 row.
+			if account.PendingGrantCredit >= grant-0.0001 {
+				account.PendingGrantCredit = RoundCredit(account.PendingGrantCredit - grant)
+				if account.PendingGrantCredit < 0.0001 {
+					account.PendingGrantCredit = 0
+				}
+			} else {
+				grant -= RoundCredit(account.PendingGrantCredit)
+				account.PendingGrantCredit = 0
+				if grant > 0.0001 {
+					account.Entries = append(account.Entries, CreditHistoryEntry{Time: now, Type: "grant", Amount: grant, Balance: remain, Used: used, Note: "积分增加"})
+					changed = true
+				}
+			}
+		} else {
+			account.Entries = append(account.Entries, CreditHistoryEntry{Time: now, Type: "grant", Amount: grant, Balance: remain, Used: used, Note: "积分增加"})
+			changed = true
+		}
 	}
 	account.Packages = packages
 	// Persist the latest baseline on every call (even when no entry crossed the
@@ -245,7 +266,18 @@ func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, u
 
 // AddWelfareGrantDeduped accrues a claim reward into the welfare total, once
 // per dedupeKey (dated), preventing double counting across manual+auto runs.
+// It does not write a credit-history entry (use AddWelfareGrantTypedDeduped for
+// that); kept for callers that only track the welfare total.
 func AddWelfareGrantDeduped(acc *core.Account, amount float64, dedupeKey string) bool {
+	return AddWelfareGrantTypedDeduped(acc, amount, "grant", "积分增加", dedupeKey, false)
+}
+
+// AddWelfareGrantTypedDeduped accrues a claim reward into the welfare total
+// AND appends a typed credit-history entry ("checkin" / "growth" / "travel" /
+// "lottery" ...), once per dedupeKey. Both the total and the ledger row are
+// gated by the same key so repeated manual/auto runs cannot double count.
+// recordEntry=false is the legacy total-only behaviour.
+func AddWelfareGrantTypedDeduped(acc *core.Account, amount float64, kind, note, dedupeKey string, recordEntry bool) bool {
 	if acc == nil || amount <= 0 {
 		return false
 	}
@@ -268,12 +300,25 @@ func AddWelfareGrantDeduped(acc *core.Account, amount float64, dedupeKey string)
 			}
 		}
 	}
+	amount = RoundCredit(amount)
 	account.WelfareGranted = RoundCredit(account.WelfareGranted + amount)
 	if dedupeKey != "" {
 		account.WelfareDedupedKeys = append(account.WelfareDedupedKeys, dedupeKey)
 		if len(account.WelfareDedupedKeys) > 30 {
 			account.WelfareDedupedKeys = account.WelfareDedupedKeys[len(account.WelfareDedupedKeys)-30:]
 		}
+	}
+	if recordEntry {
+		account.Entries = append(account.Entries, CreditHistoryEntry{
+			Time: shared.NowCSTString(), Type: kind, Amount: amount,
+			Balance: account.LastRemain, Used: account.LastUsed, Note: note,
+		})
+		if len(account.Entries) > creditHistoryLimit {
+			account.Entries = account.Entries[len(account.Entries)-creditHistoryLimit:]
+		}
+		// The next snapshot will observe the same balance rise; remember this
+		// grant so it is not written a second time as a generic 积分增加 row.
+		account.PendingGrantCredit = RoundCredit(account.PendingGrantCredit + amount)
 	}
 	st.Accounts[key] = account
 	SaveCreditHistory(st)

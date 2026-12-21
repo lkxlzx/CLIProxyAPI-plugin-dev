@@ -15,12 +15,33 @@ import (
 
 var storePathMu sync.Mutex
 
+// storeDirOverride redirects all sidecar writes to a temp dir during tests.
+// Empty in production. Set via SetStoreDirOverride from TestMain only.
+var storeDirOverride string
+
+// SetStoreDirOverride redirects every sidecar path to dir. Pass "" to restore.
+func SetStoreDirOverride(dir string) {
+	storePathMu.Lock()
+	storeDirOverride = strings.TrimSpace(dir)
+	storePathMu.Unlock()
+}
+
+// StoreDirOverride reports the test override (empty in production).
+func StoreDirOverride() string {
+	storePathMu.Lock()
+	defer storePathMu.Unlock()
+	return storeDirOverride
+}
+
 // ResolveStorePath returns a path for a sidecar file next to the first auth
 // file (the host auth directory). Falls back to the user config dir. The
 // dir/provider args provide a stable base; name is the bare file name.
 func ResolveStorePath(authDir string, name string) string {
 	storePathMu.Lock()
 	defer storePathMu.Unlock()
+	if storeDirOverride != "" {
+		return filepath.Join(storeDirOverride, name)
+	}
 	if strings.TrimSpace(authDir) != "" {
 		return filepath.Join(authDir, name)
 	}

@@ -68,7 +68,7 @@ func browserHeaders(acc *core.Account, t credTokens) http.Header {
 	}
 	domain := hostFromURL(acc.Domain)
 	if domain == "" {
-		domain = realmDomain
+		domain = chatXDomain
 	}
 	h.Set("X-Domain", domain)
 	return h
@@ -186,7 +186,9 @@ func (Core) GrowthTravelClaimSpecDN(acc *core.Account) (*engine.RequestSpec, err
 	if err != nil {
 		return nil, err
 	}
-	return activitySpec(acc, t, "POST", growthTravelClaimPathDN, nil, []byte("{}")), nil
+	spec := activitySpec(acc, t, "POST", growthTravelClaimPathDN, nil, []byte("{}"))
+	spec.Headers.Set("Content-Type", "application/json")
+	return spec, nil
 }
 
 // --- parsers ---

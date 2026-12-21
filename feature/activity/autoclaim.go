@@ -35,6 +35,30 @@ type autoClaimConfig struct {
 	LastRunDate     string   `json:"last_run_date,omitempty"`
 	LastRunAt       string   `json:"last_run_at,omitempty"`
 	LastResult      string   `json:"last_result,omitempty"`
+	// FailCount / RetryAfter let a failed scheduled run retry later the same
+	// day instead of being stamped as "done today". Without them a single
+	// transient failure (expired token, upstream 5xx) silenced the account
+	// until the next calendar day.
+	FailCount  int    `json:"fail_count,omitempty"`
+	RetryAfter string `json:"retry_after,omitempty"`
+}
+
+// maxAutoClaimRetries bounds same-day retries after a failed scheduled run.
+// Backoff doubles per attempt: 15m, 30m, 60m, then give up until tomorrow.
+const (
+	maxAutoClaimRetries = 3
+	autoClaimRetryBase  = 15 * time.Minute
+)
+
+func autoClaimRetryDelay(fails int) time.Duration {
+	if fails <= 0 {
+		return autoClaimRetryBase
+	}
+	d := autoClaimRetryBase << uint(fails-1)
+	if d > autoClaimRetryBase*4 {
+		d = autoClaimRetryBase * 4
+	}
+	return d
 }
 
 type autoTravelState struct {
@@ -246,9 +270,11 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 		if req.ClaimOnly != nil {
 			cfg.ClaimOnly = *req.ClaimOnly
 		}
-		if timeChanged || (cfg.Enabled && !wasEnabled) {
-			cfg.LastRunDate = ""
-		}
+			if timeChanged || (cfg.Enabled && !wasEnabled) {
+				cfg.LastRunDate = ""
+				cfg.FailCount = 0
+				cfg.RetryAfter = ""
+			}
 		st.AutoClaim[authIndex] = cfg
 		return nil
 	}); err != nil {
@@ -271,18 +297,7 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 			go func(authIndex string, acc *core.Account, cfg autoClaimConfig) {
 				defer autoClaimRunMu.Unlock()
 				result, errRun := runAutoClaimForAccount(acc, authIndex, cfg)
-				_ = updatePluginState(func(st *pluginStateFile) error {
-					u := st.AutoClaim[authIndex]
-					u.LastRunDate = shared.TodayCST()
-					u.LastRunAt = time.Now().Format(time.RFC3339)
-					if errRun != nil {
-						u.LastResult = "失败: " + shared.Truncate(errRun.Error(), 160)
-					} else {
-						u.LastResult = result
-					}
-					st.AutoClaim[authIndex] = u
-					return nil
-				})
+				stampAutoClaimResult(authIndex, result, errRun, time.Now())
 				internal.Info.Invalidate(acc)
 			}(authIndex, acc, cfg)
 		}
@@ -431,6 +446,33 @@ func autoOpenBuddy(acc *core.Account) (string, error) {
 		return "", oerr
 	}
 	return fmt.Sprintf("开启盲盒 %d 个", count), nil
+}
+
+// stampAutoClaimResult records the outcome of one auto-claim run. A failed
+// run is NOT stamped as done-today until maxAutoClaimRetries is exhausted;
+// instead a retry backoff is stored so the next tick can try again.
+func stampAutoClaimResult(authIndex, result string, errRun error, now time.Time) {
+	_ = updatePluginState(func(st *pluginStateFile) error {
+		u := st.AutoClaim[authIndex]
+		u.LastRunAt = now.Format(time.RFC3339)
+		if errRun == nil {
+			u.LastRunDate = shared.TodayCST()
+			u.FailCount = 0
+			u.RetryAfter = ""
+			u.LastResult = result
+		} else {
+			u.LastResult = "失败: " + shared.Truncate(errRun.Error(), 160)
+			u.FailCount++
+			if u.FailCount >= maxAutoClaimRetries {
+				u.LastRunDate = shared.TodayCST()
+				u.RetryAfter = ""
+			} else {
+				u.RetryAfter = now.Add(autoClaimRetryDelay(u.FailCount)).Format(time.RFC3339)
+			}
+		}
+		st.AutoClaim[authIndex] = u
+		return nil
+	})
 }
 
 // --- scheduler -------------------------------------------------------------
@@ -653,6 +695,11 @@ func runAutoClaimTick(now time.Time) {
 		if cfg.LastRunDate == today {
 			continue
 		}
+		if cfg.RetryAfter != "" {
+			if ra, perr := time.Parse(time.RFC3339, cfg.RetryAfter); perr == nil && now.Before(ra) {
+				continue
+			}
+		}
 		due := time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(), p.Hour(), p.Minute(), 0, 0, shared.CSTLoc)
 		if nowCST.Before(due) {
 			continue
@@ -663,18 +710,7 @@ func runAutoClaimTick(now time.Time) {
 			continue
 		}
 		result, errRun := runAutoClaimForAccount(acc, authIndex, cfg)
-		lastResult := result
-		if errRun != nil {
-			lastResult = "失败: " + shared.Truncate(errRun.Error(), 160)
-		}
-		_ = updatePluginState(func(st *pluginStateFile) error {
-			u := st.AutoClaim[authIndex]
-			u.LastRunDate = today
-			u.LastRunAt = now.Format(time.RFC3339)
-			u.LastResult = lastResult
-			st.AutoClaim[authIndex] = u
-			return nil
-		})
+		stampAutoClaimResult(authIndex, result, errRun, now)
 	}
 }
 

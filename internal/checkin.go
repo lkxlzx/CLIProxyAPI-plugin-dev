@@ -146,6 +146,16 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 		if !checkinHistoryHas(acc, today) {
 			RecordCheckin(authIndex)
 		}
+		// Same backfill for the local credit ledger: a check-in completed
+		// outside this plugin's claim path (or before typed entries existed)
+		// still gets its 签到奖励 row once per day.
+		credit := st.TodayCredit
+		if credit <= 0 {
+			credit = st.DailyCredit
+		}
+		if credit > 0 {
+			AddWelfareGrantTypedDeduped(acc, float64(credit), "checkin", "签到奖励", "checkin:"+today, true)
+		}
 	}
 	var recent []any
 	streakOut := st.StreakDays

@@ -1,13 +1,15 @@
 package wb_cn
 
-// growth.go: CN growth-center upstream surface (ported from V2 growth.go,
-// endpoints verified against production API). Three upstream hosts cooperate:
-//   - growth domain  https://copilot.tencent.com (realmBaseURL) — task list /
-//     accept, travel, streak, lottery, buddy quota/open, energy, heatmap;
-//   - billing domain https://www.codebuddy.cn (billingBase) — chat activity
-//     report (/v2/report) + gift / compensation claims;
-//   - web domain     https://www.workbuddy.cn (growthWebBaseCN) — the ONLY host
-//     that serves POST /activity/growth/tasks/<code>/claim.
+// growth.go: CN growth-center upstream surface.
+//
+// Evidence (2026-12-08 capture) shows the whole growth-center surface —
+// task list/accept/claim, streak, redeem, lottery, buddy quota/open, energy,
+// heatmap, travel — is served by https://www.workbuddy.cn. The old comment
+// split growth across copilot.tencent.com / codebuddy.cn / workbuddy.cn; using
+// copilot.tencent.com for growth calls sent them to the wrong host and made
+// auto-claim silently fail. Billing calls (resource summary / report) live on
+// the chat/billing base selected by product (see growth.go ReportActivitySpec
+// and credits.go).
 //
 // Realm gating: growth center only exists for CN accounts.
 
@@ -59,7 +61,7 @@ const (
 	billingClaimCompensPath = "/billing/meter/claim-compensation"
 )
 
-// growthWebBaseCN hosts the web growth-center claim endpoint.
+// growthWebBaseCN hosts the growth-center surface (all routes).
 const growthWebBaseCN = "https://www.workbuddy.cn"
 
 // growthBucketKey scopes per-account concurrency.
@@ -82,6 +84,9 @@ func growthSpec(acc *core.Account, base, method, path string, body any) (*engine
 	// Growth paths are driven by the web growth center, so they use the browser
 	// identity the page sends (see activity.go browserHeaders).
 	h := browserHeaders(acc, t)
+	if method == "POST" && body != nil {
+		h.Set("Content-Type", "application/json")
+	}
 	if dept := departmentInfo(acc); dept != "" {
 		h.Set("X-Department-Info", dept)
 	}
@@ -93,61 +98,64 @@ func growthSpec(acc *core.Account, base, method, path string, body any) (*engine
 
 // GrowthListTasksSpec returns the task-list request.
 func (Core) GrowthListTasksSpec(acc *core.Account) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "GET", growthTasksListPath, nil)
+	return growthSpec(acc, growthWebBaseCN, "GET", growthTasksListPath, nil)
 }
 
 // GrowthAcceptTasksSpec enrolls tasks: body {"task_codes":[...]}.
 func (Core) GrowthAcceptTasksSpec(acc *core.Account, codes []string) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "POST", growthTasksAcceptPath, map[string]any{"task_codes": codes})
+	return growthSpec(acc, growthWebBaseCN, "POST", growthTasksAcceptPath, map[string]any{"task_codes": codes})
 }
 
-// GrowthClaimSpec claims ONE task reward. The path lives on the web host but is
-// requested with the DESKTOP identity (no Origin/Referer/x-client-platform:web):
-// advertising as a web page made the gateway see a different client than the
-// rest of the plugin's traffic.
+// GrowthClaimSpec claims ONE task reward. Evidence: POST
+// /v2/activity/growth/tasks/<code>/claim with an empty JSON body, browser
+// identity on www.workbuddy.cn.
 func (Core) GrowthClaimSpec(acc *core.Account, taskCode string) (*engine.RequestSpec, error) {
 	t, err := tokensOf(acc)
 	if err != nil {
 		return nil, err
 	}
 	h := browserHeaders(acc, t)
+	h.Set("Content-Type", "application/json")
 	if dept := departmentInfo(acc); dept != "" {
 		h.Set("X-Department-Info", dept)
 	}
 	return &engine.RequestSpec{
-		Method: "POST", URL: growthWebBaseCN + "/activity/growth/tasks/" + pathEscape(taskCode) + "/claim",
-		Headers: h, ProxyURL: acc.ProxyURL, BucketKey: growthBucketKey(acc),
+		Method: "POST", URL: growthWebBaseCN + "/v2/activity/growth/tasks/" + pathEscape(taskCode) + "/claim",
+		Headers: h, Body: []byte("{}"), ProxyURL: acc.ProxyURL, BucketKey: growthBucketKey(acc),
 	}, nil
 }
 
 // GrowthStreakSpec returns the streak/tier payload request.
 func (Core) GrowthStreakSpec(acc *core.Account) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "GET", growthStreakPath, nil)
+	return growthSpec(acc, growthWebBaseCN, "GET", growthStreakPath, nil)
 }
 
 // GrowthLotteryChancesSpec returns the primary chances endpoint.
 func (Core) GrowthLotteryChancesSpec(acc *core.Account) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "GET", growthLotteryChancesPath, nil)
+	return growthSpec(acc, growthWebBaseCN, "GET", growthLotteryChancesPath, nil)
 }
 
 // GrowthLotterySummarySpec returns the legacy chances fallback endpoint.
 func (Core) GrowthLotterySummarySpec(acc *core.Account) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "GET", growthLotterySummary, nil)
+	return growthSpec(acc, growthWebBaseCN, "GET", growthLotterySummary, nil)
 }
 
 // GrowthTravelStatusSpec returns cat-travel status.
 func (Core) GrowthTravelStatusSpec(acc *core.Account) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "GET", growthTravelStatusPath, nil)
+	return growthSpec(acc, growthWebBaseCN, "GET", growthTravelStatusPath, nil)
 }
 
 // GrowthTravelDepartSpec departs the cat to a location.
 func (Core) GrowthTravelDepartSpec(acc *core.Account, locationID int) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "POST", growthTravelDepartPath, map[string]any{"location_id": locationID})
+	return growthSpec(acc, growthWebBaseCN, "POST", growthTravelDepartPath, map[string]any{"location_id": locationID})
 }
 
-// GrowthTravelClaimSpec claims an arrived trip.
+// GrowthTravelClaimSpec claims an arrived trip. Evidence: POST
+// /activity/growth/buddy/travel/claim with an empty JSON body (the trip is
+// identified server-side by the active arrived record, not by a body field).
 func (Core) GrowthTravelClaimSpec(acc *core.Account, recordID int64) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "POST", growthTravelClaimPath, map[string]any{"record_id": recordID})
+	_ = recordID
+	return growthSpec(acc, growthWebBaseCN, "POST", growthTravelClaimPath, map[string]any{})
 }
 
 // GrowthBuddyQuotaSpec returns the buddy box quota (energy sink).
@@ -156,27 +164,27 @@ func (Core) GrowthTravelClaimSpec(acc *core.Account, recordID int64) (*engine.Re
 // (see GrowthBuddyInfoSpec in activity.go). Kept as a fallback for servers that
 // still serve the old path.
 func (Core) GrowthBuddyQuotaSpec(acc *core.Account) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "GET", growthBuddyQuotaPath, nil)
+	return growthSpec(acc, growthWebBaseCN, "GET", growthBuddyQuotaPath, nil)
 }
 
 // GrowthBuddyOpenSpec spends energy to open buddy boxes.
 func (Core) GrowthBuddyOpenSpec(acc *core.Account, count int) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "POST", growthBuddyOpenPath, map[string]any{"count": count, "client_token": GrowthClientToken()})
+	return growthSpec(acc, growthWebBaseCN, "POST", growthBuddyOpenPath, map[string]any{"count": count, "client_token": GrowthClientToken()})
 }
 
 // GrowthEnergySpec returns the energy balance.
 func (Core) GrowthEnergySpec(acc *core.Account) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "GET", growthEnergyPath, nil)
+	return growthSpec(acc, growthWebBaseCN, "GET", growthEnergyPath, nil)
 }
 
 // GrowthRedeemSpec exchanges one streak tier.
 func (Core) GrowthRedeemSpec(acc *core.Account, tier any) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "POST", growthRedeemPath, map[string]any{"tier": tier, "client_token": GrowthClientToken()})
+	return growthSpec(acc, growthWebBaseCN, "POST", growthRedeemPath, map[string]any{"tier": tier, "client_token": GrowthClientToken()})
 }
 
 // GrowthLotteryDrawSpec spends one lottery chance.
 func (Core) GrowthLotteryDrawSpec(acc *core.Account) (*engine.RequestSpec, error) {
-	return growthSpec(acc, realmBaseURL, "POST", growthLotteryDrawPath, map[string]any{"client_token": GrowthClientToken()})
+	return growthSpec(acc, growthWebBaseCN, "POST", growthLotteryDrawPath, map[string]any{"client_token": GrowthClientToken()})
 }
 
 // --- parsers ---------------------------------------------------------------
