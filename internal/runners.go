@@ -102,6 +102,29 @@ func GrowthDoRaw(spec *engine.RequestSpec) ([]byte, error) {
 	return out, nil
 }
 
+// EnsureFreshCredential refreshes a short-lived credential (CodeArts STS ~2h)
+// before an activity/check-in call. The executor refresh path runs before model
+// requests and the STS ticker runs in the background, but activity calls
+// (delivery/claim/confirm, credit probes) have their own call sites; if the
+// ticker has not rotated the token yet (e.g. right after plugin load, or after
+// a failed rotation), signing with the expired STS returns APIG.0301. Calling
+// this before each signed action keeps the action path off stale credentials.
+// Returns the fresh account on success, or the original account when no refresh
+// is needed / refresh failed (caller still attempts the request).
+func EnsureFreshCredential(c core.Core, acc *core.Account, authIndex string) *core.Account {
+	if c == nil || acc == nil {
+		return acc
+	}
+	rc, ok := c.(core.RefreshableCredential)
+	if !ok || !rc.ExpiresSoon(acc) {
+		return acc
+	}
+	if fresh := RefreshCredentialLocked(c, authIndex, acc); fresh != nil {
+		return fresh
+	}
+	return acc
+}
+
 // RefreshCredentialLocked refreshes acc under the shared per-auth lock. The
 // lock name is the resolved auth_index so every entry point (executor, ticker,
 // manual renew, auth.refresh) serializes on the SAME key — the CA refresh_token

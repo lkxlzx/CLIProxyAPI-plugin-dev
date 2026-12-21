@@ -168,3 +168,85 @@ func TestAddWelfareGrantTypedLegacyNoEntry(t *testing.T) {
 		t.Fatalf("legacy wrapper wrote %d ledger rows, want 0", n)
 	}
 }
+
+// TestRecordCreditSnapshotIgnoresUnlimitedSentinel guards the -1/-1 enterprise
+// unlimited sentinel: recording it as a balance would fabricate a huge consume
+// or grant row (e.g. +500 -> -1 = -501 consume).
+func TestRecordCreditSnapshotIgnoresUnlimitedSentinel(t *testing.T) {
+	acc := &core.Account{Provider: core.ProviderCodeArts, UID: "ca-unlimited-fixture"}
+	key := CreditKey(string(acc.Provider), acc.UID)
+	defer func() {
+		welfareMu.Lock()
+		st := LoadCreditHistory()
+		delete(st.Accounts, key)
+		SaveCreditHistory(st)
+		welfareMu.Unlock()
+	}()
+	welfareMu.Lock()
+	st := LoadCreditHistory()
+	delete(st.Accounts, key)
+	SaveCreditHistory(st)
+	welfareMu.Unlock()
+
+	RecordCreditSnapshot(acc, "idx", "id", 500, 10, 510, nil)
+	entries := CreditHistoryFor(acc)
+	if len(entries) != 1 || entries[0]["type"] != "snapshot" {
+		t.Fatalf("baseline = %+v", entries)
+	}
+	// Unlimited sentinel must be ignored entirely (no entry, baseline intact).
+	if RecordCreditSnapshot(acc, "idx", "id", -1, 0, -1, nil) {
+		t.Fatal("sentinel snapshot reported a change")
+	}
+	if n := len(CreditHistoryFor(acc)); n != 1 {
+		t.Fatalf("sentinel appended entries: %d", n)
+	}
+	// A real later change still diffs against the last real balance.
+	RecordCreditSnapshot(acc, "idx", "id", 480, 30, 510, nil)
+	entries = CreditHistoryFor(acc)
+	if len(entries) != 2 || entries[1]["type"] != "consume" || entries[1]["amount"] != -20.0 {
+		t.Fatalf("after sentinel, real consume = %+v", entries)
+	}
+}
+
+// TestRecordCreditSnapshotCollapsesFlap guards the CodeArts provisional-charge
+// rollback pattern: a consume followed seconds later by a matching balance
+// rise (used rolling back) must collapse to nothing instead of leaving a
+// consume+grant pair that inflates today's consumption.
+func TestRecordCreditSnapshotCollapsesFlap(t *testing.T) {
+	acc := &core.Account{Provider: core.ProviderCodeArts, UID: "ca-flap-fixture"}
+	key := CreditKey(string(acc.Provider), acc.UID)
+	defer func() {
+		welfareMu.Lock()
+		st := LoadCreditHistory()
+		delete(st.Accounts, key)
+		SaveCreditHistory(st)
+		welfareMu.Unlock()
+	}()
+	welfareMu.Lock()
+	st := LoadCreditHistory()
+	delete(st.Accounts, key)
+	SaveCreditHistory(st)
+	welfareMu.Unlock()
+
+	RecordCreditSnapshot(acc, "idx", "id", 1000, 0, 1000, nil)
+	RecordCreditSnapshot(acc, "idx", "id", 977.49, 22.51, 1000, nil)
+	if h := CreditHistoryFor(acc); len(h) != 2 || h[1]["type"] != "consume" {
+		t.Fatalf("consume not recorded: %+v", h)
+	}
+	// Same snapshot reverts to the pre-consume values moments later.
+	RecordCreditSnapshot(acc, "idx", "id", 1000, 0, 1000, nil)
+	h := CreditHistoryFor(acc)
+	if len(h) != 1 {
+		t.Fatalf("flap not collapsed: %+v", h)
+	}
+	if got := TodayConsumedFromLedger(acc); got != 0 {
+		t.Fatalf("today consumed after collapse = %v want 0", got)
+	}
+	// A genuine top-up (rise that does not match the prior consume) still
+	// produces a grant row.
+	RecordCreditSnapshot(acc, "idx", "id", 1050, 0, 1050, nil)
+	h = CreditHistoryFor(acc)
+	if len(h) != 2 || h[1]["type"] != "grant" || h[1]["amount"] != 50.0 {
+		t.Fatalf("real grant = %+v", h)
+	}
+}

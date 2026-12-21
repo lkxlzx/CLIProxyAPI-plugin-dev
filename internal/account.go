@@ -78,6 +78,13 @@ func FindAccountEntry(idx string) (hostauth.HostAuthEntry, *core.Account, error)
 	}
 	e := hostauth.HostAuthEntry{AuthIndex: resp.AuthIndex, Name: resp.Name, Path: resp.Path, Provider: string(ProvForAccountEntry(hostauth.HostAuthEntry{Name: resp.Name}, raw))}
 	acc, perr := core.Dispatch(ProvForAccountEntry(e, raw)).ParseCredential(raw)
+	if acc != nil {
+		// Same proxy lift as AccountFromEntry: ParseCredential does not populate
+		// ProxyURL, so callers of FindAccountEntry (check-in, account detail,
+		// growth) signed through the DIRECT connection, ignoring the account's
+		// configured egress proxy.
+		acc.ProxyURL = shared.FirstNonEmpty(StringFromAuthRaw(raw, "proxy_url"), StringFromAuthRaw(raw, "proxy"))
+	}
 	return e, acc, perr
 }
 

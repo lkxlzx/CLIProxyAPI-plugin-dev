@@ -14,8 +14,8 @@ import (
 // into acc.Raw so the caller can persist it, and (c) leave ExpiresSoon false
 // afterwards (otherwise every tick would refresh again).
 func TestRefreshTokenRotatesExpiration(t *testing.T) {
-	oldExp := time.Now().Add(-10 * time.Minute)   // already expired
-	newExp := time.Now().Add(2 * time.Hour)       // fresh from upstream
+	oldExp := time.Now().Add(-10 * time.Minute) // already expired
+	newExp := time.Now().Add(2 * time.Hour)     // fresh from upstream
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != epOAuthTokens {
@@ -50,12 +50,12 @@ func TestRefreshTokenRotatesExpiration(t *testing.T) {
 		"type": "codearts", "provider": "codearts",
 		"auth": map[string]any{
 			"access_key_id": "ak", "secret_access_key": "sk", "cloud_dragon_token": "st",
-			"expiration":      oldExp.Format(time.RFC3339),
-			"refresh_token":   "rt-old",
+			"expiration":       oldExp.Format(time.RFC3339),
+			"refresh_token":    "rt-old",
 			"dpop_private_key": jwk,
-			"code_verifier":   "verifier",
-			"client_id":       clientID,
-			"updated_at":      oldExp.Add(-2 * time.Hour).Unix(),
+			"code_verifier":    "verifier",
+			"client_id":        clientID,
+			"updated_at":       oldExp.Add(-2 * time.Hour).Unix(),
 		},
 		"account": map[string]any{"uid": "u1", "domain_id": "d1"},
 	})
@@ -98,5 +98,59 @@ func TestRefreshTokenRotatesExpiration(t *testing.T) {
 	}
 	if (Core{}).ExpiresSoon(reparsed) {
 		t.Fatal("re-parsed credential still reports ExpiresSoon — auto-renew would loop")
+	}
+}
+
+// TestRefreshTokenLegacyCredentialFallback covers the legacy `credential`
+// envelope ({access, secret, securitytoken, expires_at}): reading only the
+// modern `credentials` object surfaced a valid rotation as "no security_token".
+func TestRefreshTokenLegacyCredentialFallback(t *testing.T) {
+	newExp := time.Now().Add(2 * time.Hour)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"refresh_token": "rt-legacy-new",
+			"credential": map[string]any{
+				"access":        "ak-legacy",
+				"secret":        "sk-legacy",
+				"securitytoken": "st-legacy",
+				"expires_at":    newExp.Format(time.RFC3339),
+			},
+		})
+	}))
+	defer srv.Close()
+	prev := stsHost
+	stsHost = srv.URL
+	defer func() { stsHost = prev }()
+
+	key, err := generateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"type": "codearts", "provider": "codearts",
+		"auth": map[string]any{
+			"access_key_id": "ak", "secret_access_key": "sk", "cloud_dragon_token": "st",
+			"expiration":       time.Now().Add(-time.Hour).Format(time.RFC3339),
+			"refresh_token":    "rt-old",
+			"dpop_private_key": jwkFromKey(key),
+			"code_verifier":    "verifier", "client_id": clientID,
+			"updated_at": time.Now().Add(-3 * time.Hour).Unix(),
+		},
+		"account": map[string]any{"uid": "u-legacy", "domain_id": "d-legacy"},
+	})
+	acc, err := (Core{}).ParseCredential(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (Core{}).RefreshToken(acc); err != nil {
+		t.Fatalf("RefreshToken legacy envelope: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(acc.Raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	auth, _ := doc["auth"].(map[string]any)
+	if auth["cloud_dragon_token"] != "st-legacy" || auth["refresh_token"] != "rt-legacy-new" || auth["access_key_id"] != "ak-legacy" {
+		t.Fatalf("legacy refresh not persisted: %+v", auth)
 	}
 }

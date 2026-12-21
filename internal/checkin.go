@@ -84,15 +84,32 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 			return v
 		}
 		ckMu.Unlock()
+		// Pre-flight STS refresh so the delivery probe does not sign with an
+		// expired token and report "not checked in" (or nil) while the campaign
+		// is actually already confirmed.
+		if fresh := EnsureFreshCredential(core.Dispatch(core.ProviderCodeArts), acc, authIndex); fresh != nil {
+			acc = fresh
+		}
 		v := caCheckinView(acc)
 		if v != nil {
 			// Backfill: the delivery API may already report today as checked-in
 			// (CONFIRMED/CLAIMED/CONSUMED) without this plugin having claimed it
 			// (upstream already done, web UI, or a prior version that didn't
 			// persist). Record today so the weekly dots accumulate from ANY
-			// check-in source, not only our own claim path.
-			if b, _ := v["today_checked_in"].(bool); b && !checkinHistoryHas(acc, shared.TodayCST()) {
-				RecordCheckin(authIndex)
+			// check-in source, not only our own claim path, and backfill the
+			// typed 签到奖励 credit-history row once per day.
+			if b, _ := v["today_checked_in"].(bool); b {
+				today := shared.TodayCST()
+				if !checkinHistoryHas(acc, today) {
+					RecordCheckin(authIndex)
+				}
+				credit := shared.ToFloat(v["today_credit"])
+				if credit <= 0 {
+					credit = shared.ToFloat(v["daily_credit"])
+				}
+				if credit > 0 {
+					AddWelfareGrantTypedDeduped(acc, credit, "checkin", "签到奖励", "checkin:"+today, true)
+				}
 			}
 			ckMu.Lock()
 			sweepCkCacheLocked(time.Now())
@@ -277,16 +294,24 @@ func caCheckinView(acc *core.Account) map[string]any {
 				// Daily check-in credit = the campaign's benefit amount, read from
 				// the linked delivery item regardless of today's status (so the
 				// "每日 X 积分" shows the real value, not a hardcoded 0/100).
-				if amt := int(shared.ToFloat(item["benefitAmount"])); amt > 0 {
-					dailyCredit = amt
-				} else if amt := int(shared.ToFloat(item["pendingTotalAmount"])); amt > 0 {
+				// pendingTotalAmount is what will actually land; benefitAmount is
+				// the nominal figure and the fallback (mirrors codeartsCheckin).
+				amt := int(shared.ToFloat(item["pendingTotalAmount"]))
+				if amt <= 0 {
+					amt = int(shared.ToFloat(item["benefitAmount"]))
+				}
+				if amt > 0 {
 					dailyCredit = amt
 				}
+				// Only CONFIRMED/CONSUMED means the check-in settled. A CLAIMED
+				// item is mid-flight (claim accepted, confirm not yet done) —
+				// reporting it as checked-in hid half-finished campaigns and
+				// suppressed the confirm resume in codeartsCheckin.
 				st := strings.ToUpper(shared.Str(item["status"]))
-				if st == "CONFIRMED" || st == "CLAIMED" || st == "CONSUMED" {
+				if st == "CONFIRMED" || st == "CONSUMED" {
 					checkedIn = true
-					if c := int(shared.ToFloat(item["benefitAmount"])); c > 0 {
-						credit = c
+					if amt > 0 {
+						credit = amt
 					}
 					break
 				}
@@ -312,12 +337,19 @@ func caCheckinView(acc *core.Account) map[string]any {
 	}
 	if checkedIn {
 		histSet[today] = true
+	} else {
+		// The delivery status is authoritative for today. A stale today entry
+		// in checkin_history (e.g. recorded after claim but before confirm on
+		// an older build) must not report today as done while the campaign is
+		// still CLAIMED/ELIGIBLE — that hid the confirm-resume path in
+		// codeartsCheckin and disabled the check-in button.
+		delete(histSet, today)
 	}
 	streak := checkinStreak(histSet, today)
 	recent := checkinRecent(histSet, today, 7)
 	return map[string]any{
 		"supported":        true,
-		"today_checked_in": checkedIn || histSet[today],
+		"today_checked_in": checkedIn,
 		"streak_days":      streak,
 		"daily_credit":     dailyCredit,
 		"today_credit":     credit,
@@ -403,6 +435,12 @@ func ExtractItems(data map[string]any) []map[string]any {
 }
 
 func IsCodeArtsCheckinCampaign(item map[string]any) bool {
+	// A delivery campaign may award a coupon/token instead of credits; only
+	// credit campaigns count as the daily check-in. benefitUnit=="CREDIT" or
+	// absent (older payloads omit the unit) are accepted.
+	if unit := strings.ToUpper(shared.Str(item["benefitUnit"])); unit != "" && unit != "CREDIT" {
+		return false
+	}
 	if strings.EqualFold(shared.Str(item["type"]), "USER_LOGIN") {
 		return true
 	}

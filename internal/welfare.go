@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
@@ -179,6 +180,50 @@ func init() {
 	infoengine.SetCreditLastGoodHooks(CreditLastGoodLoad, CreditLastGoodSave)
 }
 
+// creditReversalWindow bounds how stale the consume row may be for a matching
+// balance rise to be treated as an upstream flap (provisional charge rollback).
+const creditReversalWindow = 2 * time.Minute
+
+// collapseTransientReversal recognizes the upstream flap pattern: a consume
+// row is immediately followed by a balance rise of the same amount while used
+// returns to its pre-consume value. CodeArts sometimes reports a provisional
+// deduction then refunds it seconds later; without collapsing, the ledger
+// shows a consume and an offsetting grant that cancel out on balance but
+// inflate today_consumed. Returns true when a pair was collapsed.
+func collapseTransientReversal(account *CreditHistoryAccount, now string, remain, used, rise float64) bool {
+	if account == nil || len(account.Entries) == 0 {
+		return false
+	}
+	last := account.Entries[len(account.Entries)-1]
+	if last.Type != "consume" || last.Amount >= 0 {
+		return false
+	}
+	// Must be recent (a rollback reported seconds later, not a real top-up
+	// hours after spending).
+	nt, err1 := time.ParseInLocation("2006-01-02 15:04:05", now, shared.CSTLoc)
+	lt, err2 := time.ParseInLocation("2006-01-02 15:04:05", last.Time, shared.CSTLoc)
+	if err1 != nil || err2 != nil || nt.Sub(lt) > creditReversalWindow || nt.Before(lt) {
+		return false
+	}
+	consumed := -last.Amount
+	// The rise must match the just-recorded consume and the balance must return
+	// to the pre-consume value (last.Balance + consumed). An unrelated top-up
+	// has a different magnitude or does not restore the prior balance, so it
+	// stays a real grant row.
+	if rise < consumed-0.01 || rise > consumed+0.01 {
+		return false
+	}
+	preConsume := last.Balance + consumed
+	if remain < preConsume-0.01 || remain > preConsume+0.01 {
+		return false
+	}
+	if used > last.Used+0.01 {
+		return false
+	}
+	account.Entries = account.Entries[:len(account.Entries)-1]
+	return true
+}
+
 // RecordCreditSnapshot diffs the latest balance against the last observed one
 // and appends consume/grant ledger entries. Returns true when the persisted
 // ledger changed (new entry or changed baseline), so callers can know whether
@@ -189,6 +234,14 @@ func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, u
 	}
 	key := CreditKey(string(acc.Provider), acc.UID)
 	if key == "" {
+		return false
+	}
+	// Sentinel guard: enterprise / unlimited plans report -1/-1 (negative
+	// remain/size) as "unlimited", not a numeric balance. Recording it as a real
+	// value would turn the baseline into -1 and fabricate a huge consume/grant
+	// row in the ledger (e.g. from +500 to -1 = -501 consume). Skip those
+	// snapshots so the last real balance and its ledger rows stay intact.
+	if remain < 0 || size < 0 || used < 0 {
 		return false
 	}
 	welfareMu.Lock()
@@ -223,7 +276,13 @@ func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, u
 	}
 	if deltaRemain > 0.0001 && deltaUsed <= 0.0001 {
 		grant := RoundCredit(deltaRemain)
-		if account.PendingGrantCredit > 0.0001 {
+		if collapseTransientReversal(&account, now, remain, used, grant) {
+			// Upstream flapped: the balance returned to its pre-consume value, so
+			// the consume row recorded moments ago was a provisional/rolled-back
+			// charge. Drop that row instead of keeping a consume + grant pair
+			// that double-counts today's consumption.
+			changed = true
+		} else if account.PendingGrantCredit > 0.0001 {
 			// A typed grant (checkin/growth/travel) was already written for this
 			// balance rise; consume the pending amount instead of emitting a
 			// duplicate generic 积分增加 row.

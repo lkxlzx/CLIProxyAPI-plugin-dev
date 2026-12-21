@@ -418,16 +418,24 @@ func (Core) ParseCredits(raw []byte) (*core.CreditSnapshot, error) {
 		if cm == nil || (cm.Amount <= 0 && cm.Remain <= 0) {
 			continue
 		}
-		days := daysUntil(info.EndDate)
+		// The statistics payload has a top-level end_date (often null) AND a
+		// per-metric end_date. Prefer the bucket's own expiry; falling back to
+		// the top-level one only when the row omits it. Reading only top-level
+		// made every bucket show "今日到期" whenever end_date was null.
+		endDate := strings.TrimSpace(cm.EndDate)
+		if endDate == "" {
+			endDate = info.EndDate
+		}
+		days := daysUntil(endDate)
 		// `expired` uses the precise instant, not the calendar-day count: a package
 		// that ended earlier today has days==0 yet is already expired.
 		expired := false
-		if d, ok := parseEndDate(info.EndDate); ok {
+		if d, ok := parseEndDate(endDate); ok {
 			expired = time.Now().After(d)
 		}
 		snap.Packages = append(snap.Packages, core.CreditPackage{
 			Name: key.label, Remain: cm.Remain, Used: cm.Used, Size: cm.Amount,
-			Days: days, CycleEnd: info.EndDate, Expired: expired,
+			Days: days, CycleEnd: endDate, Expired: expired,
 		})
 	}
 	snap.Finalize()

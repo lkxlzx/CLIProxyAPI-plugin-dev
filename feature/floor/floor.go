@@ -97,10 +97,15 @@ func PrecheckCreditsFloor(authIndex string, acc *core.Account) (bool, int, strin
 		// Cold cache or transient upstream failure: pass through and record it.
 		// Parking on unknown would let one upstream hiccup 429 every account.
 		shared.Log("warn", "credits floor: balance unknown, passing through", map[string]any{
-			"auth": string(acc.Provider) + "|" + acc.UID,
+			"auth":  string(acc.Provider) + "|" + acc.UID,
 			"floor": floor,
 			"err":   errStr(err),
 		})
+		return false, 0, ""
+	}
+	// Unlimited plans (sentinel remain/size < 0) have no numeric balance to
+	// compare against the floor; never park them.
+	if snap.Remain < 0 || snap.Size < 0 {
 		return false, 0, ""
 	}
 	if snap.Remain > floor {

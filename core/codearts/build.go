@@ -113,6 +113,9 @@ type creditMetric struct {
 	Used     float64 `json:"used"`
 	Remain   float64 `json:"remain"`
 	Expiring float64 `json:"expiring"`
+	// EndDate is the per-bucket expiry when the gateway includes it; the
+	// top-level end_date is often null while metric rows still carry their own.
+	EndDate string `json:"end_date,omitempty"`
 }
 
 type packageInfo struct {
@@ -168,6 +171,7 @@ func creditByName(metrics []any, name string) *creditMetric {
 			Used:     shared.ToFloat(m["package_credit_used"]),
 			Remain:   shared.ToFloat(m["package_credit_remain"]),
 			Expiring: shared.ToFloat(m["package_credit_expiring_amount"]),
+			EndDate:  shared.Str(m["end_date"]),
 		}
 	}
 	return nil
@@ -248,13 +252,32 @@ func (Core) RefreshToken(acc *core.Account) error {
 		return err
 	}
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("refresh rejected HTTP %d", resp.StatusCode)
+		// Include a redacted excerpt of the upstream body: OAuth error codes
+		// (invalid_grant / expiredRefreshToken / invalidDPoPHeader / token used)
+		// are what tell a refresh failure apart from a transport hiccup, and the
+		// host logs the error string via internal.RefreshCredentialLocked.
+		return fmt.Errorf("refresh rejected HTTP %d: %s", resp.StatusCode, shared.Truncate(shared.RedactSecrets(string(raw)), 200))
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return err
 	}
+	// Accept both the modern `credentials` object and the legacy `credential`
+	// object ({access, secret, securitytoken, expires_at}). Token responses have
+	// used both shapes across gateway versions; reading only `credentials` made
+	// a valid rotation surface as "no security_token" and left the account on
+	// an expired STS until check-in failed with APIG.0301.
 	creds, _ := payload["credentials"].(map[string]any)
+	if shared.Str(creds["security_token"]) == "" {
+		if legacy, ok := payload["credential"].(map[string]any); ok && shared.Str(legacy["securitytoken"]) != "" {
+			creds = map[string]any{
+				"access_key_id":     legacy["access"],
+				"secret_access_key": legacy["secret"],
+				"security_token":    legacy["securitytoken"],
+				"expiration":        legacy["expires_at"],
+			}
+		}
+	}
 	nt := credTokens{
 		AccessKeyID: shared.Str(creds["access_key_id"]), SecretAccessKey: shared.Str(creds["secret_access_key"]),
 		SecurityToken: shared.Str(creds["security_token"]), Expiration: shared.Str(creds["expiration"]),

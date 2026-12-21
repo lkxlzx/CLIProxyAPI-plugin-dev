@@ -276,10 +276,12 @@ func AccountUI(view map[string]any) map[string]any {
 		percent = shared.ToFloat(credits["percent"])
 	}
 	usedPercent := shared.ToFloat(credits["usedPercent"])
+	unlimited := shared.Truthy(credits["unlimited"]) || remain < 0 || size < 0
 
-	// quota risk / low flags (drive the quota filter and badge).
-	quotaRisk := remain <= 0 || percent <= 0
-	quotaLow := !quotaRisk && percent <= 20
+	// quota risk / low flags (drive the quota filter and badge). Unlimited
+	// (sentinel -1) accounts are never low/at risk.
+	quotaRisk := !unlimited && (remain <= 0 || percent <= 0)
+	quotaLow := !unlimited && !quotaRisk && percent <= 20
 
 	// expiry summary
 	exp := ExpirySummary(credits)
@@ -314,6 +316,7 @@ func AccountUI(view map[string]any) map[string]any {
 		"status_pill":         statusPillClass(eff),
 		"quota_risk":          quotaRisk,
 		"quota_low":           quotaLow,
+		"unlimited":           unlimited,
 		"remain_percent":      percent,
 		"used_percent":        usedPercent,
 		"progress_class":      ProgressClass(percent),
@@ -540,6 +543,10 @@ func SumUI(views []map[string]any) map[string]any {
 		}
 		if !isDisabled {
 			remain := shared.ToFloat(ui["credits_remain"])
+			if remain < 0 {
+				// Unlimited-sentinel accounts (-1/-1) must not reduce the pool sum.
+				remain = 0
+			}
 			consume := shared.ToFloat(v["today_consumed"])
 			todayExp := todayExpiringCredits(credits)
 			switch region {
@@ -702,11 +709,13 @@ func AccountCreditsUI(it map[string]any) map[string]any {
 		"packages": it["packages"],
 	}
 	exp := ExpirySummary(credits)
-	quotaRisk := remain <= 0 || percent <= 0
-	quotaLow := !quotaRisk && percent <= 20
+	unlimited := remain < 0 || size < 0
+	quotaRisk := !unlimited && (remain <= 0 || percent <= 0)
+	quotaLow := !unlimited && !quotaRisk && percent <= 20
 	return map[string]any{
 		"quota_risk":          quotaRisk,
 		"quota_low":           quotaLow,
+		"unlimited":           unlimited,
 		"quota_badge_text":    quotaBadgeText(quotaRisk, quotaLow),
 		"remain_percent":      percent,
 		"used_percent":        usedPercent,

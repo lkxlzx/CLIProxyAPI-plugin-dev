@@ -846,10 +846,12 @@ func creditSnapshotView(cr *core.CreditSnapshot) map[string]any {
 	for _, p := range cr.Packages {
 		pkgs = append(pkgs, internal.PackageView(p))
 	}
+	unlimited := cr.Remain < 0 || cr.Size < 0
 	return map[string]any{
 		"remain": cr.Remain, "used": cr.Used, "size": cr.Size, "percent": cr.Percent,
 		"remain_percent": cr.Percent, "usedPercent": cr.UsedPercent,
-		"expiring": cr.Expiring, "unit": cr.Unit,
+		"unlimited": unlimited,
+		"expiring":  cr.Expiring, "unit": cr.Unit,
 		"updated": cr.Updated, "updated_at": cr.Updated, "packages": pkgs,
 		"groups":      cr.Groups,
 		"planName":    cr.PlanName,

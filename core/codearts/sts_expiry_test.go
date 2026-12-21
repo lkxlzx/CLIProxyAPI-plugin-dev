@@ -77,7 +77,7 @@ func TestExpiresSoonWithCSTWallClock(t *testing.T) {
 	// A genuinely fresh token must NOT be flagged, or renewal would loop.
 	fresh := &core.Account{UID: "u-fresh", Opaque: map[string]any{
 		"access_key_id": "ak", "cloud_dragon_token": "st",
-		"expiration": now.Add(2*time.Hour).In(shared.CSTLoc).Format("2006-01-02 15:04:05"),
+		"expiration": now.Add(2 * time.Hour).In(shared.CSTLoc).Format("2006-01-02 15:04:05"),
 		"updated_at": float64(now.Unix()),
 	}}
 	if (Core{}).ExpiresSoon(fresh) {
@@ -108,5 +108,29 @@ func TestExpiresSoonFallsBackToIssuedAt(t *testing.T) {
 	}}
 	if (Core{}).ExpiresSoon(honest) {
 		t.Fatal("recently issued token must not be refreshed")
+	}
+}
+
+// TestParseCreditsUsesPerMetricEndDate guards the statistics payload where
+// top-level end_date is null but each metric row carries its own end_date.
+func TestParseCreditsUsesPerMetricEndDate(t *testing.T) {
+	future := time.Now().AddDate(0, 0, 10).Format("2006-01-02 15:04:05")
+	body := `{"end_date":null,"metrics":[` +
+		`{"name":"usageTotalPackageCredit","package_credit_amount":500,"package_credit_used":100,"package_credit_remain":400,"package_credit_expiring_amount":0,"end_date":"` + future + `"},` +
+		`{"name":"usageBonusPackageCredit","package_credit_amount":100,"package_credit_used":0,"package_credit_remain":100,"package_credit_expiring_amount":0,"end_date":"` + future + `"}]}`
+	snap, err := (Core{}).ParseCredits([]byte(body))
+	if err != nil {
+		t.Fatalf("ParseCredits: %v", err)
+	}
+	if len(snap.Packages) == 0 {
+		t.Fatal("no packages parsed")
+	}
+	for _, p := range snap.Packages {
+		if p.CycleEnd != future {
+			t.Errorf("package %s cycleEnd = %q, want %q", p.Name, p.CycleEnd, future)
+		}
+		if p.Days <= 0 || p.Expired {
+			t.Errorf("package %s days=%d expired=%v, want positive/not expired", p.Name, p.Days, p.Expired)
+		}
 	}
 }
