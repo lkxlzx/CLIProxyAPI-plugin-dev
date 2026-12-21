@@ -299,6 +299,7 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 				result, errRun := runAutoClaimForAccount(acc, authIndex, cfg)
 				stampAutoClaimResult(authIndex, result, errRun, time.Now())
 				internal.Info.Invalidate(acc)
+				invalidateGrowthCache(authIndex)
 			}(authIndex, acc, cfg)
 		}
 	}
@@ -711,6 +712,7 @@ func runAutoClaimTick(now time.Time) {
 		}
 		result, errRun := runAutoClaimForAccount(acc, authIndex, cfg)
 		stampAutoClaimResult(authIndex, result, errRun, now)
+		invalidateGrowthCache(authIndex)
 	}
 }
 

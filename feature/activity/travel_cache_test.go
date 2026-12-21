@@ -1,6 +1,7 @@
 package activity
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -63,5 +64,38 @@ func TestTravelStateCacheEmptyKeyIsNoop(t *testing.T) {
 	storeTravelState("", wb_cn.TravelView{State: wb_cn.TravelStateIdle}, 0)
 	if _, _, ok := loadTravelState(""); ok {
 		t.Error("empty auth_index must not be cached")
+	}
+}
+
+// TestStoreTravelFromResponseUpdatesCacheFromDepart guards the "clicked 猫猫旅行
+// but still shows 在家待命" regression: the depart/claim response carries the
+// new travel state and must replace the cached idle view immediately, not
+// wait for the 15s ticker or the 45s stale window.
+func TestStoreTravelFromResponseUpdatesCacheFromDepart(t *testing.T) {
+	const idx = "test-auth-travel-depart"
+	travelStateMu.Lock()
+	delete(travelStateCache, idx)
+	travelStateMu.Unlock()
+	defer func() {
+		travelStateMu.Lock()
+		delete(travelStateCache, idx)
+		travelStateMu.Unlock()
+	}()
+	storeTravelState(idx, wb_cn.TravelView{State: wb_cn.TravelStateIdle, CanDepart: true}, 0)
+	departResp := json.RawMessage(`{"state":"traveling","buddy_id":3220775,"record_id":97543085,"location":{"id":1,"code":"coffee","name":"咖啡馆","duration_hours":3,"cover_url":""},"depart_at":1796687184,"arrive_at":1796697984,"server_now":1796687184,"letter":null,"use_deeplink":"","daily_limit_reached":false,"duration_hours":3,"reward_credit":0}`)
+	if !storeTravelFromResponse(idx, departResp) {
+		t.Fatal("depart response not stored")
+	}
+	v, rec, ok := loadTravelState(idx)
+	if !ok || v.State != wb_cn.TravelStateTraveling || rec != 97543085 || v.LocationName != "咖啡馆" {
+		t.Fatalf("cached view = %+v rec=%d ok=%v", v, rec, ok)
+	}
+	claimResp := json.RawMessage(`{"state":"idle","record_id":97543085,"letter":{"id":12,"text":"postcard","guide_text":"g"},"reward_credit":7,"use_deeplink":""}`)
+	if !storeTravelFromResponse(idx, claimResp) {
+		t.Fatal("claim response not stored")
+	}
+	v, _, ok = loadTravelState(idx)
+	if !ok || v.State != wb_cn.TravelStateIdle {
+		t.Fatalf("after claim cached view = %+v ok=%v", v, ok)
 	}
 }

@@ -465,6 +465,7 @@ func HandleGrowthTaskRun(body []byte) internal.ManagementResponse {
 			earned, logs, errRun := runGrowthTaskAutomation(acc, claim)
 			job.finish(earned, logs, errRun)
 			internal.Info.Invalidate(acc)
+			invalidateGrowthCache(e.AuthIndex)
 		}()
 		return internal.JSONResp(http.StatusOK, map[string]any{
 			"ok": true, "async": true,
@@ -497,6 +498,7 @@ func HandleGrowthTaskRun(body []byte) internal.ManagementResponse {
 			total += earned
 		}
 		internal.Info.Invalidate(acc)
+		invalidateGrowthCache(e.AuthIndex)
 		results = append(results, row)
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "credit_added": total, "results": results})
@@ -543,6 +545,7 @@ func HandleGrowthTaskClaim(body []byte) internal.ManagementResponse {
 		internal.AddWelfareGrantTypedDeduped(acc, float64(r.Credit), "growth", "成长任务："+strings.TrimSpace(req.TaskCode), "growth:"+strings.TrimSpace(req.TaskCode)+":"+shared.TodayCST(), true)
 	}
 	internal.Info.Invalidate(acc)
+	invalidateGrowthCache(req.AuthIndex)
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "credit": r.Credit, "energy": r.Energy})
 }
 
@@ -572,6 +575,7 @@ func HandleGrowthTravel(body []byte) internal.ManagementResponse {
 			row["error"] = shared.Truncate(errRun.Error(), 160)
 		} else {
 			internal.Info.Invalidate(acc)
+			invalidateGrowthCache(e.AuthIndex)
 		}
 		results = append(results, row)
 	}
@@ -597,15 +601,20 @@ func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
 	// this poll without a second request. Derive from the FULL type, not the
 	// 4-field GrowthTravel above (which cannot see arrive_at). Parse errors are
 	// tolerated: the action path below still works off the subset.
-	if full, perr := wb_cn.ParseTravelStatus(data); perr == nil {
-		storeTravelState(authIndex, wb_cn.DeriveTravelView(full, shared.NowCST().Unix()), full.RecordID)
-	}
+	storeTravelFromResponse(authIndex, data)
 	switch {
 	case st.State == "idle" && !st.DailyLimitReached:
 		dspec, _ := c.GrowthTravelDepartSpec(acc, 4)
-		if _, derr := internal.GrowthDo(dspec); derr != nil {
+		ddata, derr := internal.GrowthDo(dspec)
+		if derr != nil {
 			return "", derr
 		}
+		// The depart response carries the new traveling state (record_id,
+		// depart_at, arrive_at, server_now, location). Store it immediately so
+		// the next growth/tasks read does not serve the pre-depart idle view
+		// from travelStateCache for up to travelCacheStaleAfter.
+		storeTravelFromResponse(authIndex, ddata)
+		invalidateGrowthCache(authIndex)
 		return "猫猫可旅行，已自动出发", nil
 	case st.State == "arrived" && st.RecordID != 0:
 		cspec, _ := c.GrowthTravelClaimSpec(acc, st.RecordID)
@@ -613,6 +622,10 @@ func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
 		if cerr != nil {
 			return "", cerr
 		}
+		// The claim response flips state to idle (with the postcard). Refresh the
+		// cached travel view from it so the panel leaves "待领奖" immediately.
+		storeTravelFromResponse(authIndex, cdata)
+		invalidateGrowthCache(authIndex)
 		var r wb_cn.GrowthTravelReward
 		_ = json.Unmarshal(cdata, &r)
 		got := r.Credit
@@ -629,6 +642,21 @@ func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
 	default:
 		return "猫猫旅行无需操作", nil
 	}
+}
+
+// storeTravelFromResponse parses a travel/status, travel/depart or travel/claim
+// response (envelope or bare data) and stores the derived view in the backend
+// travel cache. Returns true when the payload was a valid travel state.
+func storeTravelFromResponse(authIndex string, raw json.RawMessage) bool {
+	if authIndex == "" || len(raw) == 0 {
+		return false
+	}
+	full, err := wb_cn.ParseTravelStatus(raw)
+	if err != nil {
+		return false
+	}
+	storeTravelState(authIndex, wb_cn.DeriveTravelView(full, shared.NowCST().Unix()), full.RecordID)
+	return true
 }
 
 // --- travel state cache (backend-owned) -----------------------------------
@@ -702,11 +730,7 @@ func refreshTravelState(acc *core.Account, authIndex string) {
 	if err != nil {
 		return
 	}
-	st, err := wb_cn.ParseTravelStatus(data)
-	if err != nil {
-		return
-	}
-	storeTravelState(authIndex, wb_cn.DeriveTravelView(st, shared.NowCST().Unix()), st.RecordID)
+	storeTravelFromResponse(authIndex, data)
 }
 
 // travelSummaryFor builds the panel's travel block from the cache, falling back
@@ -776,6 +800,7 @@ func HandleGrowthStreak(body []byte) internal.ManagementResponse {
 			row["error"] = shared.Truncate(errRun.Error(), 160)
 		} else {
 			internal.Info.Invalidate(acc)
+			invalidateGrowthCache(e.AuthIndex)
 		}
 		results = append(results, row)
 	}
@@ -863,6 +888,7 @@ func HandleGrowthBuddy(body []byte) internal.ManagementResponse {
 		return internal.JSONResp(http.StatusBadGateway, map[string]any{"error": shared.Truncate(oerr.Error(), 200)})
 	}
 	internal.Info.Invalidate(acc)
+	invalidateGrowthCache(req.AuthIndex)
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "opened": count, "data": json.RawMessage(data)})
 }
 
@@ -950,6 +976,7 @@ func HandleDailyBonus(body []byte) internal.ManagementResponse {
 			failed++
 		} else {
 			internal.Info.Invalidate(acc)
+			invalidateGrowthCache(e.AuthIndex)
 			reported++
 		}
 		results = append(results, row)
