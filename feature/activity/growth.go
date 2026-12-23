@@ -19,7 +19,6 @@ import (
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
-	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_intl"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
@@ -93,18 +92,18 @@ func HandleGrowth(req internal.ManagementRequest) internal.ManagementResponse {
 			prov = acc.Provider
 			_ = e
 		}
-			growthCacheMu.Lock()
-			// Lazily sweep entries past the idle TTL so the map stays bounded across
-			// many accounts (V3 #23). The active TTL (5s) entries age out quickly on
-			// their own; we sweep at the longer idle horizon to bound the map.
-			now := time.Now()
-			for k, ce := range growthCache {
-				if now.Sub(ce.at) > growthIdleCacheTTL {
-					delete(growthCache, k)
-				}
+		growthCacheMu.Lock()
+		// Lazily sweep entries past the idle TTL so the map stays bounded across
+		// many accounts (V3 #23). The active TTL (5s) entries age out quickly on
+		// their own; we sweep at the longer idle horizon to bound the map.
+		now := time.Now()
+		for k, ce := range growthCache {
+			if now.Sub(ce.at) > growthIdleCacheTTL {
+				delete(growthCache, k)
 			}
-			growthCache[authIndex] = growthCacheEntry{body: resp.Body, provider: prov, uid: uid, at: now}
-			growthCacheMu.Unlock()
+		}
+		growthCache[authIndex] = growthCacheEntry{body: resp.Body, provider: prov, uid: uid, at: now}
+		growthCacheMu.Unlock()
 	}
 	return resp
 }
@@ -125,37 +124,37 @@ func buildGrowthResponse(authIndex string) internal.ManagementResponse {
 
 	summary := map[string]any{}
 	if spec, e1 := c.GrowthStreakSpec(acc); e1 == nil {
-			if data, e2 := internal.GrowthDo(spec); e2 == nil {
-				var s wb_cn.GrowthStreakFull
-				if json.Unmarshal(data, &s) == nil {
-					summary["streak_days"] = s.Streak.Days
-					summary["makeup_cards"] = s.MakeupCards.Balance
-					// Reward detail per tier, keyed by tier name so the panel can
-					// show "28d: 150 积分" without a second request.
-					rewards := map[string]wb_cn.GrowthTier{}
-					for _, t := range s.RedemptionStatus.Tiers {
-						if t.Tier != "" {
-							rewards[t.Tier] = t
-						}
-					}
-					tierRow := func(name, status string) map[string]any {
-						row := map[string]any{"tier": name, "status": internal.FirstNonEmptyLocal(status, "locked")}
-						if r, ok := rewards[name]; ok {
-							row["days"] = r.Days
-							row["credit"] = r.Credit
-							row["energy"] = r.Energy
-							row["cards"] = r.Cards
-							row["chances"] = r.Chances
-						}
-						return row
-					}
-					summary["tiers"] = []map[string]any{
-						tierRow("7d", s.RedemptionStatus.Tier7dStatus),
-						tierRow("14d", s.RedemptionStatus.Tier14dStatus),
-						tierRow("28d", s.RedemptionStatus.Tier28dStatus),
+		if data, e2 := internal.GrowthDo(spec); e2 == nil {
+			var s wb_cn.GrowthStreakFull
+			if json.Unmarshal(data, &s) == nil {
+				summary["streak_days"] = s.Streak.Days
+				summary["makeup_cards"] = s.MakeupCards.Balance
+				// Reward detail per tier, keyed by tier name so the panel can
+				// show "28d: 150 积分" without a second request.
+				rewards := map[string]wb_cn.GrowthTier{}
+				for _, t := range s.RedemptionStatus.Tiers {
+					if t.Tier != "" {
+						rewards[t.Tier] = t
 					}
 				}
+				tierRow := func(name, status string) map[string]any {
+					row := map[string]any{"tier": name, "status": internal.FirstNonEmptyLocal(status, "locked")}
+					if r, ok := rewards[name]; ok {
+						row["days"] = r.Days
+						row["credit"] = r.Credit
+						row["energy"] = r.Energy
+						row["cards"] = r.Cards
+						row["chances"] = r.Chances
+					}
+					return row
+				}
+				summary["tiers"] = []map[string]any{
+					tierRow("7d", s.RedemptionStatus.Tier7dStatus),
+					tierRow("14d", s.RedemptionStatus.Tier14dStatus),
+					tierRow("28d", s.RedemptionStatus.Tier28dStatus),
+				}
 			}
+		}
 	}
 	if ch, ok := fetchLotteryChances(acc); ok {
 		summary["lottery_chances"] = ch
@@ -210,10 +209,10 @@ func buildGrowthResponse(authIndex string) internal.ManagementResponse {
 		}
 	}
 	summary["task_avail"] = map[string]any{
-		"total":     len(tasks),
-		"accept":    acceptN,
-		"claim":     claimN,
-		"claimed":   doneN,
+		"total":      len(tasks),
+		"accept":     acceptN,
+		"claim":      claimN,
+		"claimed":    doneN,
 		"actionable": acceptN + claimN,
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{
@@ -950,25 +949,11 @@ func HandleDailyBonus(body []byte) internal.ManagementResponse {
 		if wantRegion != "" && internal.ProviderRegion(acc.Provider) != wantRegion {
 			continue
 		}
-		// Skip if already lit today (idempotent batch — re-clicking the button
-		// shouldn't re-fire the report).
-		if dv := internal.ActivityView(acc, e.AuthIndex); dv != nil {
-			if lit, _ := dv["lit"].(bool); lit {
-				already++
-				results = append(results, map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "status": "already", "daily": dv})
-				continue
-			}
-		}
-		// CN: report-only. Intl: one cheap chat + report (its daily-activity flow).
-		var errRun error
-		switch acc.Provider {
-		case core.ProviderWBCN:
-			errRun = reportActivity(acc)
-		case core.ProviderWBIntl:
-			errRun = intlDailyActivity(acc, e.AuthIndex)
-		default:
+		// CN daily chat-activity report only; intl now uses the daily check-in.
+		if acc.Provider != core.ProviderWBCN {
 			continue
 		}
+		errRun := reportActivity(acc)
 		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "status": "ok"}
 		if errRun != nil {
 			row["status"] = "failed"
@@ -978,13 +963,6 @@ func HandleDailyBonus(body []byte) internal.ManagementResponse {
 			internal.Info.Invalidate(acc)
 			invalidateGrowthCache(e.AuthIndex)
 			reported++
-			// Re-read the account so ActivityView sees the freshly persisted
-			// activity_history and the latest cached reward size.
-			if e2, a2, aerr2 := internal.FindAccountEntry(e.AuthIndex); aerr2 == nil && a2 != nil {
-				if dv := internal.ActivityView(a2, e2.AuthIndex); dv != nil {
-					row["daily"] = dv
-				}
-			}
 		}
 		results = append(results, row)
 	}
@@ -1002,91 +980,6 @@ func reportActivity(acc *core.Account) error {
 	}
 	_, err = internal.GrowthDoRaw(spec)
 	return err
-}
-
-// intlDailyActivity runs the international "daily activity" flow: ONE lightweight
-// chat on the lowest-multiplier model (so it costs the least credits), then a
-// chat_request_send report to www.workbuddy.ai/v2/report to light the growth
-// streak — the same continuous-login logic as CN, different host. The report is
-// the thing that actually grants the daily credits; the chat is the activity
-// evidence the report attests to.
-func intlDailyActivity(acc *core.Account, authIndex string) error {
-	if acc == nil {
-		return fmt.Errorf("nil account")
-	}
-	// Refresh an about-to-expire access token before the chat/report calls;
-	// activity paths do not go through the executor's proactive-refresh lane.
-	if fresh := internal.EnsureFreshCredential(core.Dispatch(core.ProviderWBIntl), acc, authIndex); fresh != nil {
-		acc = fresh
-	}
-	c := core.Dispatch(core.ProviderWBIntl)
-
-	// Pick the cheapest model from the live catalogue. If the catalogue is
-	// unavailable, fall back to the report-only path (still lights the streak
-	// when the server accepts it).
-	mctx, mcancel := internal.ReqCtx()
-	models, merr := internal.Info.GetModels(mctx, acc)
-	mcancel()
-	model := ""
-	if merr == nil && len(models) > 0 {
-		model = internal.PickCheapestModel(models)
-	}
-
-	var chatErr error
-	if model != "" {
-		chatBody := []byte(`{"messages":[{"role":"user","content":"Hi"}],"max_tokens":10,"reasoning_effort":"none"}`)
-		acc.Models = models
-		spec, serr := c.SpecChat(acc, chatBody, model, false)
-		if serr != nil {
-			chatErr = serr
-		} else {
-			if spec.Timeout <= 0 || spec.Timeout < 60*time.Second {
-				spec.Timeout = 60 * time.Second
-			}
-			// The spec timeout must drive the request context too; the shared
-			// default ReqCtx() is 30s and cancelled the 60s chat early.
-			cctx, ccancel := internal.ReqCtxFor(spec.Timeout)
-			// Read the response fully; a non-2xx still lets us attempt the report
-			// (the report is the thing that grants credits).
-			if _, status, derr := internal.Eng.Do(cctx, *spec); derr != nil {
-				chatErr = derr
-			} else if status >= 400 {
-				chatErr = fmt.Errorf("daily chat http %d", status)
-			}
-			ccancel()
-		}
-	}
-
-	// Report the activity — this is what the server credits for the streak.
-	ci := wb_intl.Core{}
-	rspec, rerr := ci.ReportActivitySpec(acc)
-	if rerr != nil {
-		if chatErr != nil {
-			return fmt.Errorf("chat: %v; report: %v", chatErr, rerr)
-		}
-		return rerr
-	}
-	raw, derr := internal.GrowthDoRaw(rspec)
-	if derr != nil {
-		return fmt.Errorf("report: %v", derr)
-	}
-	// The intl /v2/report answers {"code":0,"msg":"OK"}. A 200 with code!=0 means
-	// the server silently dropped the event (e.g. missing userId / risk control),
-	// which must NOT be reported as success — otherwise the panel claims the daily
-	// activity ran when no credit was granted.
-	var env struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	}
-	if json.Unmarshal(raw, &env) == nil && env.Code != 0 {
-		return fmt.Errorf("report rejected: code=%d %s", env.Code, shared.Truncate(env.Msg, 120))
-	}
-	// Report succeeded → record today in the credential so the panel's daily
-	// block shows lit/streak immediately (server keeps no history for intl).
-	internal.RecordActivity(authIndex)
-	// A chat error before this is not fatal to the daily credit (the report
-	// already lit the streak).
-	return nil
 }
 
 // resolveGrowthAccount returns the CN account for authIndex ("all"/"" -> first CN).

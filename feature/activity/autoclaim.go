@@ -138,11 +138,9 @@ func defaultAutoActions(prov core.Provider) []string {
 		// a no-op for CA. Default CA to its real action.
 		return []string{"checkin"}
 	default:
-		// Intl WorkBuddy has no check-in but DOES have the daily-activity
-		// programme: run one low-cost chat + report chat_request_send to
-		// www.workbuddy.ai/v2/report (same streak logic as CN, different host).
-		// That is the "daily_bonus" action.
-		return []string{"daily_bonus"}
+		// Intl WorkBuddy now has the same daily check-in as CN (verified by the
+		// 2026-12-23 capture); it replaces the old daily-activity report.
+		return []string{"checkin"}
 	}
 }
 
@@ -270,11 +268,11 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 		if req.ClaimOnly != nil {
 			cfg.ClaimOnly = *req.ClaimOnly
 		}
-			if timeChanged || (cfg.Enabled && !wasEnabled) {
-				cfg.LastRunDate = ""
-				cfg.FailCount = 0
-				cfg.RetryAfter = ""
-			}
+		if timeChanged || (cfg.Enabled && !wasEnabled) {
+			cfg.LastRunDate = ""
+			cfg.FailCount = 0
+			cfg.RetryAfter = ""
+		}
 		st.AutoClaim[authIndex] = cfg
 		return nil
 	}); err != nil {
@@ -325,13 +323,12 @@ func runAutoClaimForAccount(acc *core.Account, authIndex string, cfg autoClaimCo
 	executed := 0
 	for _, action := range actions {
 		key := strings.ToLower(strings.TrimSpace(action))
-		// daily_bonus = daily chat-activity report, valid for BOTH realms (CN
-		// reports to codebuddy.cn, intl to www.workbuddy.ai). Everything else
-		// (checkin/growth/travel/streak/buddy) targets CN or CodeArts only.
-		if key == "daily_bonus" && region != "cn" && region != "intl" {
+		// daily_bonus = CN daily chat-activity report. Intl now uses check-in,
+		// which is handled by the "checkin" action below.
+		if key == "daily_bonus" && region != "cn" {
 			continue
 		}
-		if key != "daily_bonus" && region != "cn" && region != "codearts" {
+		if key != "daily_bonus" && region != "cn" && region != "intl" && region != "codearts" {
 			continue
 		}
 		if executed > 0 && interval > 0 {
@@ -340,7 +337,7 @@ func runAutoClaimForAccount(acc *core.Account, authIndex string, cfg autoClaimCo
 		executed++
 		switch key {
 		case "checkin":
-			if acc.Provider != core.ProviderWBCN && acc.Provider != core.ProviderCodeArts {
+			if acc.Provider != core.ProviderWBCN && acc.Provider != core.ProviderWBIntl && acc.Provider != core.ProviderCodeArts {
 				continue
 			}
 			r := checkinOne(acc, authIndex)
@@ -404,14 +401,8 @@ func runAutoClaimForAccount(acc *core.Account, authIndex string, cfg autoClaimCo
 				parts = append(parts, msg)
 			}
 		case "daily_bonus":
-			// CN: report-only (daily chat is a separate growth action). Intl: the
-			// daily-activity programme is "one cheap chat + report" (no check-in).
-			var berr error
-			if acc.Provider == core.ProviderWBIntl {
-				berr = intlDailyActivity(acc, authIndex)
-			} else {
-				berr = reportActivity(acc)
-			}
+			// CN daily chat-activity report (intl uses check-in instead).
+			berr := reportActivity(acc)
 			if berr != nil {
 				if firstErr == nil {
 					firstErr = berr

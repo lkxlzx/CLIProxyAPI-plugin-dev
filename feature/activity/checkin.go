@@ -13,6 +13,8 @@ import (
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_intl"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
@@ -60,9 +62,8 @@ func HandleCheckin(body []byte) internal.ManagementResponse {
 		if err != nil || acc == nil {
 			continue
 		}
-		// Check-in is CN/CodeArts only — never fire it at intl accounts (they
-		// have no check-in; their daily activity is "daily_bonus").
-		if acc.Provider != core.ProviderWBCN && acc.Provider != core.ProviderCodeArts {
+		// WorkBuddy (CN + intl) and CodeArts all support daily check-in.
+		if acc.Provider != core.ProviderWBCN && acc.Provider != core.ProviderWBIntl && acc.Provider != core.ProviderCodeArts {
 			continue
 		}
 		r := checkinOne(acc, e.AuthIndex)
@@ -94,17 +95,35 @@ func checkinOne(acc *core.Account, authIndex string) map[string]any {
 	switch acc.Provider {
 	case core.ProviderCodeArts:
 		return codeartsCheckin(acc, authIndex)
-	case core.ProviderWBCN:
+	case core.ProviderWBCN, core.ProviderWBIntl:
 		return wbCheckin(acc, authIndex)
 	default:
-		return map[string]any{"ok": false, "message": "签到仅支持国内版/CodeArts 账号"}
+		return map[string]any{"ok": false, "message": "签到仅支持 WorkBuddy/CodeArts 账号"}
 	}
 }
 
-// wbCheckin runs WB CN daily check-in (billing daily-checkin) + welfare accrual.
+// wbCheckin runs WorkBuddy daily check-in (CN + intl, billing daily-checkin) +
+// welfare accrual. The intl realm serves the same paths/schema on
+// www.workbuddy.ai (verified by the 2026-12-23 capture).
 func wbCheckin(acc *core.Account, authIndex string) map[string]any {
-	c := wb_cn.Core{}
-	if sspec, err := c.CheckinStatusSpec(acc); err == nil {
+	// Refresh an about-to-expire access token before the status/claim calls;
+	// activity paths do not go through the executor's proactive-refresh lane.
+	if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, authIndex); fresh != nil {
+		acc = fresh
+	}
+	statusSpec := func(a *core.Account) (*engine.RequestSpec, error) {
+		if a.Provider == core.ProviderWBIntl {
+			return (wb_intl.Core{}).CheckinStatusSpec(a)
+		}
+		return (wb_cn.Core{}).CheckinStatusSpec(a)
+	}
+	actionSpec := func(a *core.Account) (*engine.RequestSpec, error) {
+		if a.Provider == core.ProviderWBIntl {
+			return (wb_intl.Core{}).CheckinActionSpec(a)
+		}
+		return (wb_cn.Core{}).CheckinActionSpec(a)
+	}
+	if sspec, err := statusSpec(acc); err == nil {
 		if data, derr := internal.GrowthDo(sspec); derr == nil {
 			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil && st.TodayCheckedIn {
 				// The server says today is already checked in (claimed by a
@@ -122,11 +141,15 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 				internal.RecordCheckin(authIndex) // persist today into checkin_history
 				internal.InvalidateCheckinCache(authIndex)
 				internal.Info.Invalidate(acc)
-				return map[string]any{"ok": true, "already": true, "today_credit": st.TodayCredit, "streak_days": st.StreakDays, "message": "今日已签到"}
+				return map[string]any{"ok": true, "already": true, "today_credit": st.TodayCredit,
+					"daily_credit": st.DailyCredit, "streak_days": st.StreakDays,
+					"cumulative_days": st.CumulativeDays, "bonus_credit": st.BonusCredit,
+					"tomorrow_credit": st.TomorrowCredit, "total_credits": st.TotalCredits,
+					"milestones": st.Milestones, "recommendation": st.Recommendation, "message": "今日已签到"}
 			}
 		}
 	}
-	aspec, err := c.CheckinActionSpec(acc)
+	aspec, err := actionSpec(acc)
 	if err != nil {
 		return map[string]any{"ok": false, "message": err.Error()}
 	}
@@ -134,7 +157,7 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 		if strings.Contains(err.Error(), "已签到") {
 			// Claim rejected as already checked in today: probe once so the
 			// typed 签到奖励 entry can still be recorded for today.
-			if sspec, serr := c.CheckinStatusSpec(acc); serr == nil {
+			if sspec, serr := statusSpec(acc); serr == nil {
 				if data, derr := internal.GrowthDo(sspec); derr == nil {
 					if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
 						credit := st.TodayCredit
@@ -157,7 +180,7 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 	credit := int64(0)
 	streak := 0
 	checkedIn := true
-	if sspec, err := c.CheckinStatusSpec(acc); err == nil {
+	if sspec, err := statusSpec(acc); err == nil {
 		if data, derr := internal.GrowthDo(sspec); derr == nil {
 			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
 				credit = int64(st.TodayCredit)
@@ -178,7 +201,21 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 	internal.RecordCheckin(authIndex)
 	internal.InvalidateCheckinCache(authIndex)
 	internal.Info.Invalidate(acc)
-	return map[string]any{"ok": true, "checked_in": checkedIn, "today_credit": credit, "streak_days": streak, "message": "签到成功"}
+	res := map[string]any{"ok": true, "checked_in": checkedIn, "today_credit": credit, "streak_days": streak, "message": "签到成功"}
+	if sspec, err := statusSpec(acc); err == nil {
+		if data, derr := internal.GrowthDo(sspec); derr == nil {
+			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
+				res["daily_credit"] = st.DailyCredit
+				res["cumulative_days"] = st.CumulativeDays
+				res["bonus_credit"] = st.BonusCredit
+				res["tomorrow_credit"] = st.TomorrowCredit
+				res["total_credits"] = st.TotalCredits
+				res["milestones"] = st.Milestones
+				res["recommendation"] = st.Recommendation
+			}
+		}
+	}
+	return res
 }
 
 // codeartsCampaignID returns the campaign identifier as a string. The upstream

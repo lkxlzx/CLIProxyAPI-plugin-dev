@@ -97,27 +97,6 @@ func TestRecordCreditSnapshotNoBackfillForExistingDailyPackage(t *testing.T) {
 	}
 }
 
-func TestDailyActiveRewardFromSnapshot(t *testing.T) {
-	if got := dailyActiveRewardFromSnapshot(nil); got != dailyActiveRewardDefault {
-		t.Fatalf("nil snapshot = %v want %v", got, dailyActiveRewardDefault)
-	}
-	if got := dailyActiveRewardFromSnapshot(&core.CreditSnapshot{Packages: []core.CreditPackage{{Name: "x", Size: 100}}}); got != dailyActiveRewardDefault {
-		t.Fatalf("no daily package = %v want %v", got, dailyActiveRewardDefault)
-	}
-	snap := &core.CreditSnapshot{Packages: []core.CreditPackage{
-		{Name: "old", Size: 30, GrantSource: "daily_active_reward"},
-		{Name: "new", Size: 25, GrantSource: "daily_active_reward"},
-		{Name: "other", Size: 100, GrantSource: "daily_checkin"},
-	}}
-	if got := dailyActiveRewardFromSnapshot(snap); got != 30 {
-		t.Fatalf("daily reward = %v want 30 (largest observed package)", got)
-	}
-	only25 := &core.CreditSnapshot{Packages: []core.CreditPackage{{Name: "new", Size: 25, GrantSource: "daily_active_reward"}}}
-	if got := dailyActiveRewardFromSnapshot(only25); got != 25 {
-		t.Fatalf("daily reward = %v want 25", got)
-	}
-}
-
 // A daily_active_reward package arriving in the same poll as a consumption must
 // still produce its typed row; the consume and the grant are independent facts.
 func TestRecordCreditSnapshotDailyActiveWithConcurrentConsume(t *testing.T) {

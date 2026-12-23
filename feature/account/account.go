@@ -140,10 +140,6 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 		if ckv := internal.CheckinView(acc, e.AuthIndex); ckv != nil {
 			view["checkin"] = ckv
 		}
-		// Intl daily-activity block (no check-in; lit/streak from activity_history).
-		if dv := internal.ActivityView(acc, e.AuthIndex); dv != nil {
-			view["daily"] = dv
-		}
 		if pkg := shared.FirstNonEmpty(acc.PackageName); pkg != "" {
 			view["package"] = pkg
 			view["plan"] = map[string]any{"name": pkg, "paid": acc.PlanPaid, "trial": acc.PlanTrial}
@@ -609,9 +605,6 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 	if ckv := internal.CheckinView(acc, e.AuthIndex); ckv != nil {
 		view["checkin"] = ckv
 	}
-	if dv := internal.ActivityView(acc, e.AuthIndex); dv != nil {
-		view["daily"] = dv
-	}
 	if ai, aerr := internal.Info.GetAccountInfo(ctx, acc); aerr == nil && ai != nil {
 		if _, ok := view["package"]; !ok {
 			view["package"] = ai.Package
@@ -784,9 +777,6 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			// "每日任务" board (CheckinView is 8s-cached, no extra upstream load).
 			if ckv := internal.CheckinView(acc, e.AuthIndex); ckv != nil {
 				it["checkin"] = ckv
-			}
-			if dv := internal.ActivityView(acc, e.AuthIndex); dv != nil {
-				it["daily"] = dv
 			}
 			it["ui"] = internal.AccountCreditsUI(it)
 			// Build the summary view AFTER the fresh credits fetch above so the

@@ -17,6 +17,8 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/codearts"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_intl"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
@@ -118,7 +120,7 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 		}
 		return v
 	}
-	if acc.Provider != core.ProviderWBCN {
+	if acc.Provider != core.ProviderWBCN && acc.Provider != core.ProviderWBIntl {
 		return nil
 	}
 	ckKey := "wb|" + authIndex
@@ -129,8 +131,13 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 		return v
 	}
 	ckMu.Unlock()
-	c := wb_cn.Core{}
-	spec, err := c.CheckinStatusSpec(acc)
+	var spec *engine.RequestSpec
+	var err error
+	if acc.Provider == core.ProviderWBIntl {
+		spec, err = (wb_intl.Core{}).CheckinStatusSpec(acc)
+	} else {
+		spec, err = (wb_cn.Core{}).CheckinStatusSpec(acc)
+	}
 	if err != nil {
 		return nil
 	}
@@ -276,6 +283,13 @@ func CheckinView(acc *core.Account, authIndex string) map[string]any {
 		"streak_bonus_days":   st.StreakBonusDays,
 		"streak_bonus_credit": st.StreakBonusCredit,
 		"action_button":       st.ActionButton,
+		// Intl capture fields (2026-12-23): cumulative days, bonus credits,
+		// tomorrow's reward, milestone ladder and the upgrade recommendation.
+		"cumulative_days": st.CumulativeDays,
+		"bonus_credit":    st.BonusCredit,
+		"tomorrow_credit": st.TomorrowCredit,
+		"milestones":      st.Milestones,
+		"recommendation":  st.Recommendation,
 	}
 	ckMu.Lock()
 	sweepCkCacheLocked(time.Now())
@@ -556,11 +570,6 @@ func loadCheckinHistory(acc *core.Account) []string {
 	return out
 }
 
-// activityHistoryKey is the credential field holding the intl "daily activity"
-// dates (YYYY-MM-DD). The intl programme has no server-side history either, so
-// the panel's weekly dots / streak come from this persisted set.
-const activityHistoryKey = "activity_history"
-
 // recordDateHistory persists today's date into the credential's `key` date
 // array (deduped, sorted). Shared by check-in history and daily-activity history.
 func recordDateHistory(authIndex, key string) {
@@ -599,94 +608,3 @@ func recordDateHistory(authIndex, key string) {
 
 // RecordCheckin persists today's date into checkin_history (CN/CodeArts).
 func RecordCheckin(authIndex string) { recordDateHistory(authIndex, checkinHistoryKey) }
-
-// RecordActivity persists today's date into activity_history (intl daily activity).
-func RecordActivity(authIndex string) { recordDateHistory(authIndex, activityHistoryKey) }
-
-// ActivityView builds the panel's `daily` block for an INTERNATIONAL account:
-// {supported, lit, streak, reward, recent_days}, derived from the persisted
-// activity_history (today lit iff today is recorded). Mirrors the CN checkin
-// shape so the front end can render either with the same component.
-func ActivityView(acc *core.Account, authIndex string) map[string]any {
-	if acc == nil || acc.Provider != core.ProviderWBIntl {
-		return nil
-	}
-	histSet := map[string]bool{}
-	if raw, ok := acc.Fields[activityHistoryKey]; ok {
-		if arr, ok2 := raw.([]any); ok2 {
-			for _, v := range arr {
-				if s := shared.Str(v); s != "" {
-					histSet[s] = true
-				}
-			}
-		}
-	}
-	today := shared.TodayCST()
-	lit := histSet[today]
-	streak := checkinStreak(histSet, today)
-	recent := checkinRecent(histSet, today, 7)
-	// lit_days = the actual lit dates (streak == its length); recent_days = the
-	// last-7-days bool window (for the dot row). `streak` is also emitted
-	// explicitly so the front end never has to infer it.
-	litDays := make([]string, 0, len(histSet))
-	var lastLit string
-	for d := range histSet {
-		litDays = append(litDays, d)
-		if d > lastLit {
-			lastLit = d
-		}
-	}
-	sort.Strings(litDays)
-	reward := dailyActiveRewardCredits(acc)
-	return map[string]any{
-		"supported":      true,
-		"lit":            lit,
-		"score":          streak,
-		"streak":         streak,
-		"lit_days":       litDays,
-		"last_lit":       lastLit,
-		"reward_credits": reward,
-		"recent_days":    recent,
-	}
-}
-
-// dailyActiveRewardDefault is the fallback reward shown before the first
-// daily_active_reward package is observed. Upstream changed the intl daily
-// activity reward from 30 to 25 credits (operator-verified 2026-12-23); the
-// live package size always wins when available so the value tracks upstream.
-const dailyActiveRewardDefault = 25
-
-// dailyActiveRewardCredits resolves the intl daily-activity reward size from
-// the most recent daily_active_reward package in the cached credit snapshot.
-// Reads the cache only (no upstream call) so ActivityView stays cheap.
-func dailyActiveRewardCredits(acc *core.Account) float64 {
-	if acc == nil {
-		return dailyActiveRewardDefault
-	}
-	cr, err := Info.GetCachedCredits(acc)
-	if err != nil || cr == nil {
-		return dailyActiveRewardDefault
-	}
-	return dailyActiveRewardFromSnapshot(cr)
-}
-
-// dailyActiveRewardFromSnapshot extracts the latest daily_active_reward package
-// size from a credit snapshot, falling back to the default when none exists.
-func dailyActiveRewardFromSnapshot(cr *core.CreditSnapshot) float64 {
-	if cr == nil {
-		return dailyActiveRewardDefault
-	}
-	best := 0.0
-	for _, p := range cr.Packages {
-		if !strings.EqualFold(strings.TrimSpace(p.GrantSource), "daily_active_reward") {
-			continue
-		}
-		if p.Size > 0 && p.Size >= best {
-			best = p.Size
-		}
-	}
-	if best > 0 {
-		return best
-	}
-	return dailyActiveRewardDefault
-}

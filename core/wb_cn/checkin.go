@@ -24,6 +24,22 @@ const (
 	checkinLegacyPath = "/v2/billing/meter/checkin-status"
 )
 
+// CheckinMilestone is one cumulative check-in milestone (intl 2026-12-23
+// capture: [{days:3,type:"cumulative",credit:50,claimed:false}, ...]).
+type CheckinMilestone struct {
+	Days    int    `json:"days"`
+	Type    string `json:"type"`
+	Credit  int    `json:"credit"`
+	Claimed bool   `json:"claimed"`
+}
+
+// CheckinRecommendation is the plan-upgrade hint attached to the check-in
+// status (intl capture: {plan_label:"Pro+", credits:3400}).
+type CheckinRecommendation struct {
+	PlanLabel string `json:"plan_label"`
+	Credits   int    `json:"credits"`
+}
+
 // CheckinStatus is the check-in state payload. JSON tags mirror the upstream
 // snake_case names; the panel reads the Go fields.
 type CheckinStatus struct {
@@ -43,6 +59,13 @@ type CheckinStatus struct {
 	WeekCheckinDays int    `json:"week_checkin_days"`
 	WeekProgress    []bool `json:"week_progress"`
 	TotalCredits    int    `json:"total_credits"`
+	// Intl (verified 2026-12-23 capture): cumulative check-in days, bonus
+	// credits, next-day reward, milestones and the upgrade recommendation.
+	CumulativeDays int                    `json:"cumulative_days"`
+	BonusCredit    int                    `json:"bonus_credit"`
+	TomorrowCredit int                    `json:"tomorrow_credit"`
+	Milestones     []CheckinMilestone     `json:"milestones"`
+	Recommendation *CheckinRecommendation `json:"recommendation"`
 
 	// Activity presentation. The official client renders these directly; carried
 	// here so the panel can show the same copy and theme without extra calls.
@@ -67,11 +90,16 @@ type CheckinResult struct {
 	// Status is one of the Checkin* constants below.
 	Status            string `json:"status"`
 	Credit            int    `json:"credit,omitempty"`
+	DailyCredit       int    `json:"daily_credit,omitempty"`
+	BonusCredit       int    `json:"bonus_credit,omitempty"`
 	StreakDays        int    `json:"streak_days,omitempty"`
+	CumulativeDays    int    `json:"cumulative_days,omitempty"`
 	IsStreakDay       bool   `json:"is_streak_day,omitempty"`
 	NextStreakDay     int    `json:"next_streak_day,omitempty"`
 	StreakBonusDays   int    `json:"streak_bonus_days,omitempty"`
 	StreakBonusCredit int    `json:"streak_bonus_credit,omitempty"`
+	TomorrowCredit    int    `json:"tomorrow_credit,omitempty"`
+	ServerTime        string `json:"server_time,omitempty"`
 	Message           string `json:"message,omitempty"`
 }
 
@@ -166,12 +194,17 @@ func ParseCheckinEnvelope(raw []byte) (*CheckinStatus, error) {
 // builds nest it under data, so both layouts are accepted.
 func ParseCheckinResult(raw []byte) (*CheckinResult, error) {
 	type claimFields struct {
-		Credit            int  `json:"credit"`
-		StreakDays        int  `json:"streak_days"`
-		IsStreakDay       bool `json:"is_streak_day"`
-		NextStreakDay     int  `json:"next_streak_day"`
-		StreakBonusDays   int  `json:"streak_bonus_days"`
-		StreakBonusCredit int  `json:"streak_bonus_credit"`
+		Credit            int    `json:"credit"`
+		DailyCredit       int    `json:"daily_credit"`
+		BonusCredit       int    `json:"bonus_credit"`
+		StreakDays        int    `json:"streak_days"`
+		CumulativeDays    int    `json:"cumulative_days"`
+		IsStreakDay       bool   `json:"is_streak_day"`
+		NextStreakDay     int    `json:"next_streak_day"`
+		StreakBonusDays   int    `json:"streak_bonus_days"`
+		StreakBonusCredit int    `json:"streak_bonus_credit"`
+		TomorrowCredit    int    `json:"tomorrow_credit"`
+		ServerTime        string `json:"server_time"`
 	}
 	var root struct {
 		Code int    `json:"code"`
@@ -193,8 +226,23 @@ func ParseCheckinResult(raw []byte) (*CheckinResult, error) {
 		if d.Credit != 0 {
 			f.Credit = d.Credit
 		}
+		if d.DailyCredit != 0 {
+			f.DailyCredit = d.DailyCredit
+		}
+		if d.BonusCredit != 0 {
+			f.BonusCredit = d.BonusCredit
+		}
 		if d.StreakDays != 0 {
 			f.StreakDays = d.StreakDays
+		}
+		if d.CumulativeDays != 0 {
+			f.CumulativeDays = d.CumulativeDays
+		}
+		if d.TomorrowCredit != 0 {
+			f.TomorrowCredit = d.TomorrowCredit
+		}
+		if d.ServerTime != "" {
+			f.ServerTime = d.ServerTime
 		}
 		f.IsStreakDay = f.IsStreakDay || d.IsStreakDay
 		if d.NextStreakDay != 0 {
@@ -210,11 +258,16 @@ func ParseCheckinResult(raw []byte) (*CheckinResult, error) {
 	return &CheckinResult{
 		Status:            CheckinClaimed,
 		Credit:            f.Credit,
+		DailyCredit:       f.DailyCredit,
+		BonusCredit:       f.BonusCredit,
 		StreakDays:        f.StreakDays,
+		CumulativeDays:    f.CumulativeDays,
 		IsStreakDay:       f.IsStreakDay,
 		NextStreakDay:     f.NextStreakDay,
 		StreakBonusDays:   f.StreakBonusDays,
 		StreakBonusCredit: f.StreakBonusCredit,
+		TomorrowCredit:    f.TomorrowCredit,
+		ServerTime:        f.ServerTime,
 		Message:           root.Msg,
 	}, nil
 }

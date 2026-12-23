@@ -1125,10 +1125,9 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
     </div></div>
     <div class="activity-section" id="activityDaily"><div class="section-card">
       <div class="section-head">
-        <div><h2 class="section-title">每日任务</h2><div class="section-sub">WorkBuddy/CodeBuddy CN 签到 / WorkBuddy 国际版每日活跃奖励（次日到账）· CodeArts 签到每日 100 积分</div></div>
+        <div><h2 class="section-title">每日任务</h2><div class="section-sub">WorkBuddy（国内版 / 国际版）每日签到 · CodeArts 签到每日 100 积分</div></div>
         <div class="section-tools">
-          <button class="btn small" id="dailyAllBtn">点亮全部 WorkBuddy/CodeBuddy</button>
-          <button class="btn small" id="checkinAllBtn">签到全部 WorkBuddy/CodeBuddy CN</button>
+          <button class="btn small" id="checkinAllBtn">签到全部 WorkBuddy</button>
         </div>
       </div>
       <div class="checkin-list" id="checkinList"></div>
@@ -1967,8 +1966,6 @@ function renderAccounts() {
     let checkinLine;
     if (a.checkin.supported) {
       checkinLine = `<span class="dot ${a.checkin.done ? "ok" : "warn"}"></span>${a.checkin.done ? "今日已签到" : "今日未签到"} · 已连签 ${a.checkin.streak} 天`;
-    } else if (a.daily && a.daily.supported) {
-      checkinLine = `<span class="dot ${a.daily.lit ? "ok" : "warn"}"></span>${a.daily.lit ? "今日活跃已点亮" : "今日活跃未点亮"} · 连续 ${a.daily.streak} 天 · +${a.daily.reward} 积分次日到账`;
     } else {
       checkinLine = '<span class="dot"></span><span class="muted">每日任务未知</span>';
     }
@@ -2002,7 +1999,6 @@ function renderAccounts() {
       <div class="account-actions">
         <button class="btn small" data-action="refresh" data-id="${a.id}">刷新</button>
         ${a.checkin.supported ? `<button class="btn small ${a.checkin.done ? "" : "primary"}" data-action="checkin" data-id="${a.id}" ${a.checkin.done ? "disabled" : ""}>${a.checkin.done ? "已签到" : "签到"}</button>` : ""}
-        ${a.daily && a.daily.supported ? `<button class="btn small ${a.daily.lit ? "" : "primary"}" data-action="daily" data-id="${a.id}" ${a.daily.lit ? "disabled" : ""}>${a.daily.lit ? "已点亮" : "点亮今日"}</button>` : ""}
         <button class="btn small grow" data-action="detail" data-id="${a.id}">详情</button>
       </div>
     </article>`;
@@ -2055,12 +2051,12 @@ function renderCheckin() {
   const pageData = pagedActivityList(activityAccounts(), "daily");
   const list = pageData.list;
   wrap.innerHTML = list.map((a) => {
-    const isCn = a.checkin.supported;
-    const done = isCn ? a.checkin.done : !!(a.daily && a.daily.lit);
+    const supported = !!(a.checkin && a.checkin.supported);
+    const done = supported && !!a.checkin.done;
     // 7-day marks. The server's week_progress is often all-false even after a
     // successful check-in (it doesn't backfill), so trust `done` (from the
     // check-in status API's today_checked_in) for TODAY's mark (the last dot).
-    let recent = (isCn ? a.checkin.recent : (a.daily ? a.daily.recent : [])) || [];
+    let recent = (supported ? a.checkin.recent : []) || [];
     if (recent.length) {
       recent = recent.slice();
       recent[recent.length - 1] = !!recent[recent.length - 1] || done;
@@ -2070,24 +2066,20 @@ function renderCheckin() {
     const days = recent.length
       ? recent.map((ok, i) => `<span class="day-dot ${ok ? "ok" : "miss"}" title="${i === recent.length - 1 ? "今天" : "第 " + (i + 1) + " 天"}">${ok ? "✓" : "·"}</span>`).join("")
       : '<span class="muted">暂无数据</span>';
-    let action = "";
-    if (isCn) {
-      action = `<button class="btn small ${done ? "" : "primary"}" data-action="checkin" data-id="${a.id}" ${done ? "disabled" : ""}>${done ? "已签到" : "立即签到"}</button>`;
-    } else if (a.daily && a.daily.supported) {
-      action = `<button class="btn small ${done ? "" : "primary"}" data-action="daily" data-id="${a.id}" ${done ? "disabled" : ""}>${done ? "已点亮" : "点亮今日"}</button>`;
-    }
-    const todayText = isCn ? (done ? "已签到" : "未签到") : (done ? "已点亮" : "未点亮");
-    const streak = isCn ? a.checkin.streak : (a.daily ? a.daily.streak : 0);
-    const rewardLabel = isCn ? "今日积分" : "活跃奖励";
-    const rewardValue = isCn ? a.checkin.today : (a.daily ? `+${a.daily.reward} 次日到账` : "--");
+    const action = supported
+      ? `<button class="btn small ${done ? "" : "primary"}" data-action="checkin" data-id="${a.id}" ${done ? "disabled" : ""}>${done ? "已签到" : "立即签到"}</button>`
+      : '<span class="muted">不支持签到</span>';
+    const todayText = done ? "已签到" : (supported ? "未签到" : "—");
+    const streak = supported ? a.checkin.streak : 0;
+    const rewardValue = supported ? a.checkin.today : "--";
     return `
       <div class="checkin-row">
-        <div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div><strong>${a.nickname}</strong><small>${categoryName(a.region)} · ${isCn ? "签到" : "每日活跃"} · UID ${a.uid}</small></div></div>
+        <div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div><strong>${a.nickname}</strong><small>${categoryName(a.region)} · 签到 · UID ${a.uid}</small></div></div>
         <div class="checkin-days">${days}</div>
         <div class="checkin-metrics">
           <div class="metric"><div class="k">今日状态</div><div class="v" style="color:${done ? "var(--success-color)" : "var(--app-text-muted)"}">${todayText}</div></div>
-          <div class="metric"><div class="k">${isCn ? "连签" : "连续点亮"}</div><div class="v">${streak} 天</div></div>
-          <div class="metric"><div class="k">${rewardLabel}</div><div class="v">${rewardValue}</div></div>
+          <div class="metric"><div class="k">连签</div><div class="v">${streak} 天</div></div>
+          <div class="metric"><div class="k">今日积分</div><div class="v">${rewardValue}</div></div>
         </div>
         <div class="checkin-actions">${action}</div>
       </div>`;
@@ -2595,7 +2587,7 @@ function renderPlans() {
         <div><div class="k">保护价格</div><div class="v">${a.plan.protectedPrice ? "是" : "否"}</div></div>
       </div>
       <ul class="plan-features">
-        <li>${a.region === "cn" ? "支持每日签到" : `每日活跃奖励 +${Number(a.daily && a.daily.reward) || 25} 积分`}</li>
+        <li>${a.region === "codearts" ? "支持每日签到" : "支持每日签到"}</li>
         <li>${a.plan.paid ? "完整模型目录" : "基础模型目录"}</li>
         <li>积分池 ${money(a.credits.size)}</li>
       </ul>
@@ -2934,7 +2926,7 @@ function amExpirySummary(a) {
 }
 
 function amCreditSummaryCard(a, showExpiry = true) {
-  const badge = a.checkin && a.checkin.done ? "今日已签到" : (a.daily && a.daily.lit ? "今日已点亮" : "每日任务");
+  const badge = a.checkin && a.checkin.done ? "今日已签到" : "每日任务";
   return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">积分账户</h3><div class="am-card-sub">${a.region === "codearts" ? "CodeArts credits" : "WorkBuddy credits"}</div></div><span class="badge badge-plan">${badge}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">${money(a.credits.remain)}<small>积分</small></div><div class="am-credit-total">总额 ${money(a.credits.size)}<br>已用 ${money(a.credits.used)}</div></div><div class="am-progress green"><i style="width:${acctUI(a).progress_width || 0}%"></i></div><div class="am-progress-meta"><span>可用 ${Number(acctUI(a).remain_percent || 0).toFixed(1)}%</span><span>更新 ${amEscape(normalizeTimeShort(a.credits.updated))}</span></div>${showExpiry ? amExpirySummary(a) : ""}</div></div>`;
 }
 
@@ -3062,13 +3054,10 @@ async function exportAccountUsage(id) {
 function amDailyCard(a) {
   if (a.checkin && a.checkin.supported) {
     const recent = a.checkin.recent || [];
-    return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">WorkBuddy/CodeBuddy CN 签到</h3><div class="am-card-sub">每日登录积分</div></div><span class="badge ${a.checkin.done ? "badge-active" : "badge-plan"}">${a.checkin.done ? "今日已签到" : "今日未签到"}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">${a.checkin.done ? "已签到" : "未签到"}<small>今日</small></div><div class="am-credit-total">连签 ${a.checkin.streak} 天<br>每日 ${a.checkin.daily} 积分</div></div><div class="am-progress green"><i style="width:${Math.min(100, (a.checkin.streak || 0) / 7 * 100)}%"></i></div><div class="am-progress-meta"><span>连续签到</span><span>${recent.map((ok) => ok ? "✓" : "·").join(" ")}</span></div></div></div>`;
+    const title = a.region === "intl" ? "WorkBuddy 国际版签到" : "WorkBuddy/CodeBuddy CN 签到";
+    return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">${title}</h3><div class="am-card-sub">每日登录积分</div></div><span class="badge ${a.checkin.done ? "badge-active" : "badge-plan"}">${a.checkin.done ? "今日已签到" : "今日未签到"}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">${a.checkin.done ? "已签到" : "未签到"}<small>今日</small></div><div class="am-credit-total">连签 ${a.checkin.streak} 天<br>每日 ${a.checkin.daily} 积分</div></div><div class="am-progress green"><i style="width:${Math.min(100, (a.checkin.streak || 0) / 7 * 100)}%"></i></div><div class="am-progress-meta"><span>连续签到</span><span>${recent.map((ok) => ok ? "✓" : "·").join(" ")}</span></div></div></div>`;
   }
-  if (a.daily && a.daily.supported) {
-    const recent = a.daily.recent || [];
-    return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">WorkBuddy/CodeBuddy 每日活跃</h3><div class="am-card-sub">每日活跃奖励</div></div><span class="badge ${a.daily.lit ? "badge-active" : "badge-plan"}">${a.daily.lit ? "今日已点亮" : "今日未点亮"}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">+${a.daily.reward}<small>积分</small></div><div class="am-credit-total">连续 ${a.daily.streak} 天<br>次日到账</div></div><div class="am-progress green"><i style="width:${Math.min(100, (a.daily.streak || 0) / 7 * 100)}%"></i></div><div class="am-progress-meta"><span>连续点亮</span><span>${recent.map((ok) => ok ? "✓" : "·").join(" ")}</span></div></div></div>`;
-  }
-  return '<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">每日任务</h3><div class="am-card-sub">签到 / 活跃</div></div></div><div class="am-card-body"><div class="am-empty">暂无每日任务数据</div></div></div>';
+  return '<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">每日任务</h3><div class="am-card-sub">签到</div></div></div><div class="am-card-body"><div class="am-empty">暂无每日任务数据</div></div></div>';
 }
 
 function amSelectHtml(attr, name, options, selectedValue) {
@@ -3880,10 +3869,10 @@ async function doCheckin(id, force = false) {
         toast("签到", `${a.nickname} · ${msg}`);
       }
     } else {
-      const result = (data.results || []).find((item) => item.auth_index === id) || (data.results || [])[0] || {};
+      const result = (data.results || []).find((item) => item.auth_index === id) || (data.results || [])[0] || data || {};
       if (result.status === "failed") throw new Error(result.error || "签到失败");
       ok = result.status !== "failed";
-      credit = Number(result.credit ?? (result.checkin && result.checkin.today_credit) ?? a.checkin.daily) || 0;
+      credit = Number(result.credit ?? result.today_credit ?? (result.checkin && result.checkin.today_credit) ?? a.checkin.daily) || 0;
       streak = Number(result.streak_days ?? a.checkin.streak) || 0;
       const already = result.status === "already";
       a.checkin.done = true;
@@ -3990,52 +3979,25 @@ async function doRenewAccount(id, button) {
   }
 }
 
-async function doDaily(id, force = false) {
-  const a = accounts.find((x) => x.id === id);
-  if (!a || !a.daily || !a.daily.supported || (a.daily.lit && !force)) return;
-  try {
-    const data = await postManagementJSON("/v0/management/plugins/workbuddy/dailybonus", { auth_index: id });
-    const result = (data.results || []).find((item) => item.auth_index === id) || (data.results || [])[0] || {};
-    if (result.status === "failed") throw new Error(result.error || "每日活跃上报失败");
-    if (a.daily) {
-      a.daily.lit = true;
-      a.daily.streak = Number(a.daily.streak || 0) + 1;
-      a.daily.lastLit = localDateString(new Date());
-      if (result.daily && Number(result.daily.reward_credits) > 0) {
-        a.daily.reward = Number(result.daily.reward_credits);
-      }
-    }
-    renderAll();
-    toast(result.status === "already" ? "今日活跃已点亮" : "今日活跃已上报", `${a.nickname} · +${Number(result.daily && result.daily.reward_credits) || Number(a.daily && a.daily.reward) || 25} 积分次日到账`);
-  } catch (err) {
-    toast("点亮失败", err && err.message ? err.message : String(err));
-  }
-}
 
 async function runBatchActivity(kind) {
   const isCheckin = kind === "checkin";
-  // Lock the batch buttons for the duration so the operator sees it's running
-  // (the backend signs serially and can take a while for many accounts).
-  const btn = document.getElementById(isCheckin ? "checkinAllBtn" : "dailyAllBtn");
+  const btn = document.getElementById("checkinAllBtn");
   const origLabel = btn ? btn.textContent : "";
-  if (btn) { btn.disabled = true; btn.textContent = isCheckin ? "签到中…" : "点亮中…"; }
-  toast(isCheckin ? "批量签到进行中" : "批量点亮进行中", "后台串行处理，请稍候…");
-  // Batch check-in/activity runs serially on the backend (one upstream call per
+  if (btn) { btn.disabled = true; btn.textContent = isCheckin ? "签到中…" : "处理中…"; }
+  toast("批量签到进行中", "后台串行处理，请稍候…");
+  // Batch check-in runs serially on the backend (one upstream call per
   // account), so a 15+ account batch easily exceeds the 25s default fetch
   // timeout — aborting mid-run even though the backend finishes successfully.
   // Give batches a generous timeout scaled to the account count.
   const batchTimeout = Math.max(150000, (accounts.length + 2) * 25000);
   try {
     const data = await postManagementJSON(
-      isCheckin ? "/v0/management/plugins/workbuddy/checkin" : "/v0/management/plugins/workbuddy/dailybonus",
-      // Daily-activity batch is intl-only; check-in batch lets the backend pick.
-      isCheckin ? { auth_index: "all" } : { auth_index: "all", region: "intl" },
+      "/v0/management/plugins/workbuddy/checkin",
+      { auth_index: "all" },
       batchTimeout
     );
-    const prefix = isCheckin
-      ? `签到完成：新增 ${data.checked || 0}，已签到 ${data.already || 0}，失败 ${data.failed || 0}`
-      : `活跃上报完成：已上报 ${data.reported || 0}，已点亮 ${data.already || 0}，失败 ${data.failed || 0}`;
-    toast(isCheckin ? "批量签到完成" : "批量点亮完成", prefix);
+    toast("批量签到完成", `新增 ${data.checked || 0}，已签到 ${data.already || 0}，失败 ${data.failed || 0}`);
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = origLabel; }
   }
@@ -4043,23 +4005,13 @@ async function runBatchActivity(kind) {
 }
 
 document.getElementById("checkinAllBtn").addEventListener("click", () => {
-  // Only WorkBuddy 国内版 accounts — CodeArts signs per-account from its own
-  // row (no cross-provider batch). Count only cn so the prompt matches reality.
-  const pending = accounts.filter((a) => a.region === "cn" && a.checkin.supported && !a.checkin.done);
-  if (!pending.length) { toast("无需签到", "WorkBuddy/CodeBuddy CN 账号今天都已签到"); return; }
-  openConfirm("批量签到", `将为 ${pending.length} 个 WorkBuddy/CodeBuddy CN 账号签到（CodeArts 请在各自账号行单独签到），是否继续？`, () => {
+  // WorkBuddy (CN + intl) batch; CodeArts signs per-account from its own row.
+  const pending = accounts.filter((a) => (a.region === "cn" || a.region === "intl") && a.checkin.supported && !a.checkin.done);
+  if (!pending.length) { toast("无需签到", "WorkBuddy 账号今天都已签到"); return; }
+  openConfirm("批量签到", `将为 ${pending.length} 个 WorkBuddy 账号签到（CodeArts 请在各自账号行单独签到），是否继续？`, () => {
     runBatchActivity("checkin").catch((err) => toast("批量签到失败", err.message || String(err)));
   });
 });
-
-function batchDaily() {
-  const pending = accounts.filter((a) => a.daily && a.daily.supported && !a.daily.lit);
-  if (!pending.length) { toast("无需点亮", "WorkBuddy/CodeBuddy 账号今天都已点亮"); return; }
-  openConfirm("批量点亮每日活跃", `将为 ${pending.length} 个 WorkBuddy/CodeBuddy 账号发送活跃报告，奖励次日到账，是否继续？`, () => {
-    runBatchActivity("daily").catch((err) => toast("批量点亮失败", err.message || String(err)));
-  });
-}
-document.getElementById("dailyAllBtn").addEventListener("click", batchDaily);
 
 document.addEventListener("change", (e) => {
   const toggle = e.target.closest("[data-toggle-account]");
@@ -4078,7 +4030,6 @@ document.addEventListener("click", (e) => {
   if (action === "test-account") doTestAccount(id, btn);
   if (action === "renew-account") doRenewAccount(id, btn);
   if (action === "checkin") doCheckin(id);
-  if (action === "daily") doDaily(id);
   if (action === "refresh") {
     busy(btn, true);
     refreshAccountDetail(id)
@@ -5138,7 +5089,6 @@ function mapAccountItem(item, prev) {
   const credits = item.credits || {};
   const plan = item.plan || {};
   const checkin = item.checkin || {};
-  const daily = item.daily;
   // Preserve codearts region explicitly — otherwise it falls through to "intl"
   // and CodeArts accounts get mislabeled as WorkBuddy international.
   const region = item.region === "codearts" ? "codearts" : (item.region === "cn" ? "cn" : "intl");
@@ -5198,7 +5148,7 @@ function mapAccountItem(item, prev) {
       packages: credits.packages || []
     },
     checkin: {
-      supported: region === "cn" || region === "codearts",
+      supported: region === "cn" || region === "intl" || region === "codearts",
       done: !!checkin.today_checked_in,
       streak: Number(checkin.streak_days) || 0,
       daily: Number(checkin.daily_credit) || 0,
@@ -5217,6 +5167,22 @@ function mapAccountItem(item, prev) {
       nextStreakDay: Number(checkin.next_streak_day) || 0,
       streakBonusDays: Number(checkin.streak_bonus_days) || 0,
       streakBonusCredit: Number(checkin.streak_bonus_credit) || 0,
+      // Intl check-in status fields (2026-12-23 capture): cumulative days,
+      // bonus credits, tomorrow's reward, the milestone ladder and the
+      // plan-upgrade recommendation.
+      cumulativeDays: Number(checkin.cumulative_days) || 0,
+      bonusCredit: Number(checkin.bonus_credit) || 0,
+      tomorrowCredit: Number(checkin.tomorrow_credit) || 0,
+      totalCredits: Number(checkin.total_credits) || 0,
+      milestones: Array.isArray(checkin.milestones) ? checkin.milestones.map((m) => ({
+        days: Number(m && m.days) || 0,
+        type: String((m && m.type) || ""),
+        credit: Number(m && m.credit) || 0,
+        claimed: !!(m && m.claimed)
+      })) : [],
+      recommendation: (checkin.recommendation && typeof checkin.recommendation === "object")
+        ? { planLabel: String(checkin.recommendation.plan_label || ""), credits: Number(checkin.recommendation.credits) || 0 }
+        : null,
       // action_button is an OBJECT upstream: {show, text, action}. The official
       // client renders it as the secondary CTA next to the check-in button
       // (e.g. "体验Buddy应用" -> workbuddy://home?openBuddySwitcher=true).
@@ -5227,20 +5193,10 @@ function mapAccountItem(item, prev) {
           }
         : null
     },
-    daily: daily ? {
-      supported: true,
-      lit: !!daily.lit,
-      score: Number(daily.score) || 0,
-      // Prefer the backend's explicit streak; fall back to lit_days length.
-      streak: Number(daily.streak) || (Array.isArray(daily.lit_days) ? daily.lit_days.length : 0),
-      lastLit: daily.last_lit || "",
-      reward: Number(daily.reward_credits) || 25,
-      recent: Array.isArray(daily.recent_days) ? daily.recent_days : []
-    } : undefined,
     growth: null,
     // Preserve an already-hydrated schedule: mapAccountItem is called on every
     // list rebuild, so defaulting here unconditionally reset the row to 09:00.
-    autoClaim: (prev && prev.autoClaim) || { enabled: false, time: "09:00", intervalSeconds: 1, actions: region === "cn" ? "Buddy 签到 / 成长任务 / 猫猫旅行 / 连登抽奖 / Buddy 盲盒" : "每日活跃奖励", next: "未启用", last: "—" },
+    autoClaim: (prev && prev.autoClaim) || { enabled: false, time: "09:00", intervalSeconds: 1, actions: region === "cn" ? "Buddy 签到 / 成长任务 / 猫猫旅行 / 连登抽奖 / Buddy 盲盒" : "每日签到", next: "未启用", last: "—" },
     note: item.note || "",
     priority: Number(item.priority) || 0,
     weight: Number(item.weight) || 0,
@@ -5276,7 +5232,6 @@ function applyAccountDetail(rawItem) {
     }
     if (!has("plan")) merged.plan = existing.plan;
     if (!has("checkin")) merged.checkin = existing.checkin;
-    if (!has("daily")) merged.daily = existing.daily;
     if (!has("priority")) merged.priority = existing.priority;
     if (!has("weight")) merged.weight = existing.weight;
     if (!has("disabled")) merged.disabled = existing.disabled;
@@ -5409,7 +5364,6 @@ async function hydrateAccountListFast() {
         credits: prev.credits || placeholder.credits,
         plan: prev.plan || placeholder.plan,
         checkin: prev.checkin || placeholder.checkin,
-        daily: prev.daily || placeholder.daily,
         nickname: placeholder.nickname && placeholder.nickname !== "WorkBuddy" ? placeholder.nickname : (prev.nickname || placeholder.nickname),
         creditHistory: prev.creditHistory || placeholder.creditHistory,
         todayConsumed: prev.todayConsumed !== undefined ? prev.todayConsumed : placeholder.todayConsumed,
@@ -5713,23 +5667,6 @@ async function syncAccountCredits() {
         };
         if (JSON.stringify(nextCheckin) !== JSON.stringify(account.checkin)) {
           account.checkin = nextCheckin;
-          changed = true;
-        }
-      }
-      if (item.daily && !item.daily.error) {
-        const prevDaily = account.daily || {};
-        const nextDaily = {
-          supported: item.daily.supported !== false,
-          lit: !!item.daily.lit,
-          score: Number(item.daily.score) || 0,
-          // Prefer backend explicit streak; fall back to counting recent true days.
-          streak: Number(item.daily.streak) || (Array.isArray(item.daily.recent_days) ? item.daily.recent_days.filter(Boolean).length : (Number(prevDaily.streak) || 0)),
-          lastLit: item.daily.last_lit || prevDaily.lastLit || "",
-          reward: Number(item.daily.reward_credits) || prevDaily.reward || 25,
-          recent: Array.isArray(item.daily.recent_days) ? item.daily.recent_days.map(Boolean) : (prevDaily.recent || [])
-        };
-        if (JSON.stringify(nextDaily) !== JSON.stringify(account.daily)) {
-          account.daily = nextDaily;
           changed = true;
         }
       }
