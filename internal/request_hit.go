@@ -76,6 +76,7 @@ func InvalidateAccountAll(acc *core.Account, authIndex string) {
 	if acc != nil {
 		Info.Invalidate(acc)
 		InvalidateLedgerCache(acc)
+		InvalidateUsageFlowCache(acc)
 	}
 	if authIndex != "" {
 		InvalidateCheckinCache(authIndex)

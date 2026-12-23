@@ -2643,14 +2643,63 @@ function renderAccountDataViews() {
   renderCheckin();
 }
 
+function amLiveHtml(kind, a) {
+  switch (kind) {
+    case "summary": {
+      const q = amTokenQuota(a);
+      const totalRequests = Number(a.success || 0) + Number(a.failed || 0);
+      const successRate = totalRequests ? (Number(a.success || 0) / totalRequests * 100) : 0;
+      return `
+      <div class="am-summary-card green" data-am-goto="floor" style="cursor:pointer"><div class="am-summary-label"><span>积分余额</span><span>可用</span></div><div class="am-summary-value">${money(a.credits.remain)} <small>积分</small></div><div class="am-summary-sub">总额 ${money(a.credits.size)} · 已用 ${money(a.credits.used)}${a.creditsFloor > 0 ? ` · 保底 ${amInt(a.creditsFloor)}` : ""}</div></div>
+      <div class="am-summary-card"><div class="am-summary-label"><span>Token 已用</span><span>${amEscape(q.period)}</span></div><div class="am-summary-value">${(q.used > 0 || q.enabled) ? amInt(q.used) : "—"} <small>tokens</small></div><div class="am-summary-sub">${q.limit > 0 ? `额度 ${amQuotaLimitText(q.limit)} · 剩余 ${amInt(Math.max(0, q.limit - q.used))}` : (q.used > 0 ? `${amPeriodLabel(q.period)}用量 · 未配置限额` : "尚未配置限额")}</div></div>
+      <div class="am-summary-card violet"><div class="am-summary-label"><span>请求数</span><span>累计</span></div><div class="am-summary-value">${amInt(totalRequests)} <small>次</small></div><div class="am-summary-sub"><span class="${successRate >= 95 ? "ok" : "warn"}">成功率 ${successRate.toFixed(1)}%</span></div></div>
+      <div class="am-summary-card amber"><div class="am-summary-label"><span>最近请求</span><span>状态</span></div><div class="am-summary-value" style="font-size:16px">${amEscape(a.lastRequestAt || "—")}</div><div class="am-summary-sub">${amEscape(a.latestRequestStatus || a.statusMessage || "暂无请求")}</div></div>
+      <div class="am-summary-card"><div class="am-summary-label"><span>可用模型</span><span>当前套餐</span></div><div class="am-summary-value">${amModelCount(a)} <small>个</small></div><div class="am-summary-sub">${amEscape(a.plan.name)} · ${a.plan.paid ? "付费" : "免费"}</div></div>`;
+    }
+    case "credit-summary": return amCreditSummaryCard(a);
+    case "token-overview": return amTokenOverview(a);
+    case "top-models": {
+      const modelRows = amModelRows(a);
+      const topRows = modelRows.slice(0, 4);
+      return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">模型使用 Top ${topRows.length}</h3><div class="am-card-sub">按总 Token 排序</div></div><button class="btn small" data-am-goto="models">查看全部模型</button></div><div class="am-card-body" style="padding-top:12px">${topRows.length ? amModelTable(a, 4) : '<div class="am-empty">暂无模型使用数据</div>'}</div></div>`;
+    }
+    case "models-table": return amModelTable(a);
+    case "credits-cards": return `${amCreditSummaryCard(a, false)}${amDailyCard(a)}`;
+    case "packages": {
+      const pkgs = (a.credits && Array.isArray(a.credits.packages)) ? a.credits.packages : [];
+      return `<div class="am-card-head"><div><h3 class="am-card-title">积分包明细</h3><div class="am-card-sub">WorkBuddy 积分余额与消耗</div></div><span class="badge badge-plan">${amEscape(a.plan.name)} · ${pkgs.length} 个</span></div><div class="am-card-body" style="padding:0">${amPackageTable(a)}</div>`;
+    }
+    case "usage": {
+      const activeRange = (state.usageFlow && state.usageFlow.accountId === a.id && state.usageFlow.range) || "7d";
+      return `<div class="am-card-head"><div><h3 class="am-card-title">积分流水</h3><div class="am-card-sub">官方消耗明细 + 签到/活跃获取积分</div></div><div style="display:flex;gap:6px;align-items:center">${["today", "7d", "30d"].map((r) => `<button class="btn small${activeRange === r ? " primary" : ""}" type="button" data-am-usage-range="${r}">${r === "today" ? "今天" : r === "7d" ? "7天" : "30天"}</button>`).join("")}<button class="btn small" type="button" data-am-usage-export="${amEscape(a.id)}">导出</button></div></div><div class="am-card-body" style="padding:0">${amCreditHistoryTable(a)}</div>`;
+    }
+    default: return null;
+  }
+}
+
+// Patch only the dynamic blocks of the open detail modal in place. Static
+// sections (account info, quota/proxy/floor editors) and the scroll position
+// are untouched, so the 2.5s poll no longer rebuilds the whole panel.
 function refreshOpenAccountModalIfSafe() {
   const mask = document.getElementById("accountModalMask");
   if (!mask || !mask.classList.contains("open") || !state.accountModalId) return;
-  const active = document.querySelector("#accountModalBody .am-panel.active");
-  const tab = active ? active.dataset.amPanel : "overview";
-  if (tab === "quota") return; // keep unsaved quota edits untouched
-  openAccountModal(state.accountModalId);
-  setAccountModalTab(tab);
+  const body = document.getElementById("accountModalBody");
+  const account = accounts.find((item) => item.id === state.accountModalId);
+  if (!body || !account) return;
+  let any = false;
+  body.querySelectorAll("[data-am-live]").forEach((el) => {
+    const kind = el.getAttribute("data-am-live");
+    const html = amLiveHtml(kind, account);
+    if (html == null) return;
+    if (el.innerHTML !== html) {
+      el.innerHTML = html;
+      any = true;
+    }
+  });
+  if (any) {
+    // The summary cards inside a patched block keep their data-am-goto hooks;
+    // nothing else to rewire because listeners are delegated on the body.
+  }
 }
 
 function toast(title, detail = "", kind = "ok") {
@@ -2990,16 +3039,19 @@ function amCreditHistoryTable(a) {
   const { entries, source } = amUsageFlowEntries(a);
   if (!entries.length) {
     if (flow.accountId === a.id && flow.loaded && flow.error) {
-      return `<div class="am-empty">官方流水加载失败：${amEscape(flow.error)}</div>`;
+      return `<div class="am-empty">官方流水加载失败：${amEscape(flow.error)}<br><button class="btn small" type="button" data-am-usage-retry="${amEscape(a.id)}">重试</button></div>`;
     }
     return '<div class="am-empty">暂无积分流水数据</div>';
   }
+  const errHint = (flow.accountId === a.id && flow.loaded && flow.error)
+    ? `<div class="am-usage-meta" style="padding:6px 16px;color:var(--am-danger);font-size:11px">官方流水加载失败（${amEscape(flow.error)}），当前显示本地记录 <button class="btn small" type="button" data-am-usage-retry="${amEscape(a.id)}">重试</button></div>`
+    : "";
   const typeLabel = { snapshot: "初始快照", grant: "积分增加", consume: "积分消耗", free: "免费请求", checkin: "签到奖励", daily: "每日活跃", growth: "成长任务", travel: "猫猫旅行", lottery: "连登抽奖" };
   const clip = (v, n) => {
     const str = String(v == null ? "" : v).replace(/\s+/g, " ").trim();
     return str.length > n ? str.slice(0, n) + "…" : str;
   };
-  return `<div class="am-usage-meta" style="padding:8px 16px;color:var(--am-text-muted);font-size:11px">数据来源：${source === "official" ? "官方消耗明细 + 官方积分包" : "本地记录"} · 共 ${entries.length} 条</div><div class="am-table-scroll"><table class="am-credit-table am-usage-table"><thead><tr><th>时间</th><th>类型</th><th>说明</th><th style="text-align:right">积分变动</th></tr></thead><tbody>${entries.map((entry) => {
+  return `${errHint}<div class="am-usage-meta" style="padding:8px 16px;color:var(--am-text-muted);font-size:11px">数据来源：${source === "official" ? "官方消耗明细 + 官方积分包" : "本地记录"} · 共 ${entries.length} 条</div><div class="am-table-scroll"><table class="am-credit-table am-usage-table"><thead><tr><th>时间</th><th>类型</th><th>说明</th><th style="text-align:right">积分变动</th></tr></thead><tbody>${entries.map((entry) => {
     const amount = Number(entry.amount) || 0;
     const amountText = amount > 0 ? "+" + amount.toFixed(2) : amount < 0 ? amount.toFixed(2) : "0.00";
     const color = amount > 0 ? "var(--am-green)" : (amount < 0 ? "var(--am-danger)" : "var(--am-text-muted)");
@@ -3008,49 +3060,75 @@ function amCreditHistoryTable(a) {
   }).join("")}</tbody></table></div>`;
 }
 
-function amRerenderAccountModal(id) {
+function amRerenderAccountModal(id, full) {
   if (state.accountModalId !== id) return;
   const body = document.getElementById("accountModalBody");
   const account = accounts.find((item) => item.id === id);
+  if (!body || !account) return;
+  if (!full && body.querySelector("[data-am-live]")) {
+    refreshOpenAccountModalIfSafe();
+    return;
+  }
   const active = document.querySelector("#accountModalBody .am-panel.active");
   const activeTab = active ? active.dataset.amPanel : "credits";
-  if (body && account) {
-    body.innerHTML = renderAccountModalPanels(account);
-    setAccountModalTab(activeTab);
-  }
+  body.innerHTML = renderAccountModalPanels(account);
+  setAccountModalTab(activeTab);
 }
 
-async function hydrateAccountUsage(id, range) {
+let usageFlowReqSeq = 0;
+async function hydrateAccountUsage(id, range, opts) {
   const flow = state.usageFlow;
   const nextRange = range || flow.range || "7d";
+  const force = !!(opts && opts.force);
+  // Skip if a fresh result for this account+range already exists.
+  if (!force && flow.accountId === id && flow.range === nextRange && flow.loaded &&
+      flow.loadedAt && Date.now() - flow.loadedAt < 30000) {
+    return;
+  }
+  const reqSeq = ++usageFlowReqSeq;
   flow.accountId = id;
   flow.range = nextRange;
   flow.loading = true;
-  flow.loaded = false;
   flow.error = "";
-  if (state.accountModalId === id) amRerenderAccountModal(id);
+  if (!flow.loaded || flow.items.length === 0) {
+    flow.loaded = false;
+  }
+  if (state.accountModalId === id) {
+    const body = document.getElementById("accountModalBody");
+    const scrollTop = body ? body.scrollTop : 0;
+    amRerenderAccountModal(id);
+    const body2 = document.getElementById("accountModalBody");
+    if (body2) body2.scrollTop = scrollTop;
+  }
   try {
     const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(nextRange)}&_=${Date.now()}`;
-    const response = await managementFetch(url, { credentials: "same-origin" });
+    const response = await managementFetch(url, { credentials: "same-origin", timeoutMs: 15000 });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
-    if (state.usageFlow.accountId !== id || state.usageFlow.range !== nextRange) return;
+    if (state.usageFlow.accountId !== id || state.usageFlow.range !== nextRange || reqSeq !== usageFlowReqSeq) return;
     flow.items = Array.isArray(data.items) ? data.items : [];
     flow.source = data.source || "official";
     flow.loaded = true;
     flow.loadedAt = Date.now();
   } catch (err) {
-    if (state.usageFlow.accountId === id && state.usageFlow.range === nextRange) {
-      flow.items = [];
+    if (state.usageFlow.accountId === id && state.usageFlow.range === nextRange && reqSeq === usageFlowReqSeq) {
+      // Keep whatever rows we already had (local ledger fallback) instead of
+      // blanking the table on a transient network failure.
       flow.source = "local";
       flow.loaded = true;
       flow.loadedAt = Date.now();
       flow.error = String(err && err.message ? err.message : err);
     }
   } finally {
-    if (state.usageFlow.accountId === id && state.usageFlow.range === nextRange) {
+    if (state.usageFlow.accountId === id && state.usageFlow.range === nextRange && reqSeq === usageFlowReqSeq) {
       flow.loading = false;
-      if (state.accountModalId === id) amRerenderAccountModal(id);
+      if (state.accountModalId === id) {
+        const body = document.getElementById("accountModalBody");
+        const scrollTop = body ? body.scrollTop : 0;
+        amRerenderAccountModal(id);
+        const body2 = document.getElementById("accountModalBody");
+        if (body2) body2.scrollTop = scrollTop;
+      }
     }
   }
 }
@@ -3159,7 +3237,7 @@ function renderAccountModalPanels(a) {
   }).join("");
   return `
   <section class="am-panel active" data-am-panel="overview">
-    <div class="am-summary-grid">
+    <div class="am-summary-grid" data-am-live="summary">
       <div class="am-summary-card green" data-am-goto="floor" style="cursor:pointer"><div class="am-summary-label"><span>积分余额</span><span>可用</span></div><div class="am-summary-value">${money(a.credits.remain)} <small>积分</small></div><div class="am-summary-sub">总额 ${money(a.credits.size)} · 已用 ${money(a.credits.used)}${a.creditsFloor > 0 ? ` · 保底 ${amInt(a.creditsFloor)}` : ""}</div></div>
       <div class="am-summary-card"><div class="am-summary-label"><span>Token 已用</span><span>${amEscape(q.period)}</span></div><div class="am-summary-value">${(q.used > 0 || q.enabled) ? amInt(q.used) : "—"} <small>tokens</small></div><div class="am-summary-sub">${q.limit > 0 ? `额度 ${amQuotaLimitText(q.limit)} · 剩余 ${amInt(Math.max(0, q.limit - q.used))}` : (q.used > 0 ? `${amPeriodLabel(q.period)}用量 · 未配置限额` : "尚未配置限额")}</div></div>
       <div class="am-summary-card violet"><div class="am-summary-label"><span>请求数</span><span>累计</span></div><div class="am-summary-value">${amInt(totalRequests)} <small>次</small></div><div class="am-summary-sub"><span class="${successRate >= 95 ? "ok" : "warn"}">成功率 ${successRate.toFixed(1)}%</span></div></div>
@@ -3179,14 +3257,14 @@ function renderAccountModalPanels(a) {
         <div><div class="am-k">Chat Endpoint</div><div class="am-v mono">${amEscape(a.chatEndpoint || "—")}</div></div>
         <div><div class="am-k">代理</div><div class="am-v">${amEscape(a.proxy || "直连")}</div></div>
       </div></div></div>
-      ${amCreditSummaryCard(a)}
+      <div data-am-live="credit-summary">${amCreditSummaryCard(a)}</div>
     </div>
-    ${amTokenOverview(a)}
-    <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">模型使用 Top ${topRows.length}</h3><div class="am-card-sub">按总 Token 排序</div></div><button class="btn small" data-am-goto="models">查看全部模型</button></div><div class="am-card-body" style="padding-top:12px">${topRows.length ? amModelTable(a, 4) : '<div class="am-empty">暂无模型使用数据</div>'}</div></div>
+    <div data-am-live="token-overview">${amTokenOverview(a)}</div>
+    <div data-am-live="top-models"><div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">模型使用 Top ${topRows.length}</h3><div class="am-card-sub">按总 Token 排序</div></div><button class="btn small" data-am-goto="models">查看全部模型</button></div><div class="am-card-body" style="padding-top:12px">${topRows.length ? amModelTable(a, 4) : '<div class="am-empty">暂无模型使用数据</div>'}</div></div></div>
   </section>
   <section class="am-panel" data-am-panel="models">
     <div class="am-filter-row"><input class="input" placeholder="搜索模型 ID 或名称…"><div class="am-seg"><button class="active">全部</button><button>有请求</button><button>接近限额</button></div><span style="margin-left:auto;color:var(--am-text-muted);font-size:11px">共 ${amModelCount(a)} 个模型 · ${amPeriodLabel(q.period)}用量 ${amInt(q.used)} tokens</span></div>
-    <div class="am-table-card">${amModelTable(a)}</div>
+    <div class="am-table-card" data-am-live="models-table">${amModelTable(a)}</div>
   </section>
   <section class="am-panel" data-am-panel="quota">
     <div class="am-quota-editor">
@@ -3205,12 +3283,12 @@ function renderAccountModalPanels(a) {
     <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">代理设置</h3><div class="am-card-sub">该账号出网代理，留空表示直连</div></div><span class="badge ${a.proxy ? "badge-active" : "badge-plan"}">${a.proxy ? "已配置" : "直连"}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>代理地址</label><input data-am-proxy value="${amEscape(a.proxy || "")}" placeholder="http:// 或 socks5:// 主机:端口"><span class="hint">支持 http / https / socks5 / socks5h；导出文件展开的账号同样可保存。留空保存即恢复直连。</span></div></div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-proxy-save>保存代理</button><button class="btn small" type="button" data-am-proxy-save data-am-proxy-clear>清空并直连</button></div></div></div>
   </section>
   <section class="am-panel" data-am-panel="credits">
-    <div class="am-grid-2">
+    <div class="am-grid-2" data-am-live="credits-cards">
       ${amCreditSummaryCard(a, false)}
       ${amDailyCard(a)}
     </div>
-    <div class="am-card" style="margin-top:14px"><div class="am-card-head"><div><h3 class="am-card-title">积分包明细</h3><div class="am-card-sub">WorkBuddy 积分余额与消耗</div></div><span class="badge badge-plan">${amEscape(a.plan.name)} · ${(a.credits.packages || []).length} 个</span></div><div class="am-card-body" style="padding:0">${amPackageTable(a)}</div></div>
-    <div class="am-card" style="margin-top:14px"><div class="am-card-head"><div><h3 class="am-card-title">积分流水</h3><div class="am-card-sub">官方消耗明细 + 签到/活跃获取积分</div></div><div style="display:flex;gap:6px;align-items:center">${["today", "7d", "30d"].map((r) => `<button class="btn small${((state.usageFlow && state.usageFlow.accountId === a.id && state.usageFlow.range === r) || (!(state.usageFlow && state.usageFlow.accountId === a.id && state.usageFlow.range) && r === "7d")) ? " primary" : ""}" type="button" data-am-usage-range="${r}">${r === "today" ? "今天" : r === "7d" ? "7天" : "30天"}</button>`).join("")}<button class="btn small" type="button" data-am-usage-export="${amEscape(a.id)}">导出</button></div></div><div class="am-card-body" style="padding:0">${amCreditHistoryTable(a)}</div></div>
+    <div class="am-card" style="margin-top:14px" data-am-live="packages"><div class="am-card-head"><div><h3 class="am-card-title">积分包明细</h3><div class="am-card-sub">WorkBuddy 积分余额与消耗</div></div><span class="badge badge-plan">${amEscape(a.plan.name)} · ${(a.credits.packages || []).length} 个</span></div><div class="am-card-body" style="padding:0">${amPackageTable(a)}</div></div>
+    <div class="am-card" style="margin-top:14px" data-am-live="usage"><div class="am-card-head"><div><h3 class="am-card-title">积分流水</h3><div class="am-card-sub">官方消耗明细 + 签到/活跃获取积分</div></div><div style="display:flex;gap:6px;align-items:center">${["today", "7d", "30d"].map((r) => `<button class="btn small${((state.usageFlow && state.usageFlow.accountId === a.id && state.usageFlow.range === r) || (!(state.usageFlow && state.usageFlow.accountId === a.id && state.usageFlow.range) && r === "7d")) ? " primary" : ""}" type="button" data-am-usage-range="${r}">${r === "today" ? "今天" : r === "7d" ? "7天" : "30天"}</button>`).join("")}<button class="btn small" type="button" data-am-usage-export="${amEscape(a.id)}">导出</button></div></div><div class="am-card-body" style="padding:0">${amCreditHistoryTable(a)}</div></div>
   </section>`;
 }
 
@@ -3255,9 +3333,13 @@ function openAccountModal(id) {
   }
   modal.classList.add("open");
   modal.setAttribute("aria-hidden", "false");
-  // Always refetch on open: a cached flow from an earlier open would otherwise
-  // keep showing old rows/layout after a check-in, consumption, or upgrade.
-  hydrateAccountUsage(id, state.usageFlow.range || "7d");
+  // Only fetch when the cached flow is missing or older than 30s; the credit
+  // poll invalidates it when a ledger row changes, and opening the 积分明细 tab
+  // refreshes it on demand.
+  const flow = state.usageFlow;
+  if (!flow.loaded || !flow.loadedAt || Date.now() - flow.loadedAt > 30000) {
+    hydrateAccountUsage(id, flow.range || "7d");
+  }
 }
 
 function closeAccountModal() {
@@ -4096,12 +4178,17 @@ document.getElementById("accountModalBody").addEventListener("click", async (e) 
   const usageRange = e.target.closest("[data-am-usage-range]");
   if (usageRange) {
     const range = usageRange.dataset.amUsageRange;
-    if (state.accountModalId) hydrateAccountUsage(state.accountModalId, range);
+    if (state.accountModalId) hydrateAccountUsage(state.accountModalId, range, { force: true });
     return;
   }
   const usageExport = e.target.closest("[data-am-usage-export]");
   if (usageExport) {
     exportAccountUsage(usageExport.dataset.amUsageExport);
+    return;
+  }
+  const usageRetry = e.target.closest("[data-am-usage-retry]");
+  if (usageRetry) {
+    hydrateAccountUsage(usageRetry.dataset.amUsageRetry, state.usageFlow.range || "7d", { force: true });
     return;
   }
   const toggleZero = e.target.closest("[data-am-toggle-zero-packages]");
@@ -5302,7 +5389,12 @@ function applyAccountDetail(rawItem) {
     accounts.push(mapped);
   }
   invalidateAccountUsage(mapped.id);
-  renderAll();
+  // Only redraw the views that depend on account data; the old renderAll()
+  // rebuilt all 12 renderers (including scheduling/models/health) on every
+  // detail refresh and made the modal feel sluggish.
+  renderAccountDataViews();
+  if (state.tab === "activity" || state.tab === "accounts") renderActivitySummary();
+  refreshOpenAccountModalIfSafe();
 }
 
 async function refreshAccountDetail(id) {

@@ -323,23 +323,17 @@ func officialGrantRows(acc *core.Account, start, end string) ([]UsageRow, bool) 
 		return nil, false
 	}
 	// The credit-package snapshot is the source of grant rows (grantSource +
-	// CycleStart + Size). Prefer a foreground refresh so a just-granted package
-	// (e.g. today's check-in) is visible immediately instead of waiting for the
-	// idle 10-minute cache TTL; fall back to the cached / last-good snapshot.
+	// CycleStart + Size). Read the cached snapshot only: the credit poll keeps
+	// it fresh, and a foreground refresh here blocked the modal and stacked up
+	// when the panel re-opened every poll. Fall back to the persisted last-good
+	// snapshot when the cache is cold.
 	var cr *core.CreditSnapshot
-	ctx, cancel := ReqCtxFor(8 * time.Second)
-	if fresh, err := Info.GetCreditsFresh(ctx, acc); err == nil && fresh != nil && len(fresh.Packages) > 0 {
-		cr = fresh
-	}
-	cancel()
-	if cr == nil {
-		if cached, err := Info.GetCachedCredits(acc); err == nil && cached != nil && len(cached.Packages) > 0 {
-			cr = cached
-		} else if lg := CreditLastGoodLoad(string(acc.Provider), acc.UID); lg != nil && len(lg.Packages) > 0 {
-			cr = lg
-		} else {
-			return nil, false
-		}
+	if cached, err := Info.GetCachedCredits(acc); err == nil && cached != nil && len(cached.Packages) > 0 {
+		cr = cached
+	} else if lg := CreditLastGoodLoad(string(acc.Provider), acc.UID); lg != nil && len(lg.Packages) > 0 {
+		cr = lg
+	} else {
+		return nil, false
 	}
 	rows := make([]UsageRow, 0, 16)
 	for _, p := range cr.Packages {

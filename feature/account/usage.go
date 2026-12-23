@@ -38,7 +38,7 @@ func HandleAccountUsage(query map[string][]string) internal.ManagementResponse {
 		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
 	}
 	win := internal.ResolveUsageRange(get("range"), get("start"), get("end"), time.Now())
-	rows, source := internal.MergedCreditHistory(acc, win.Start, win.End)
+	rows, source := internal.CachedMergedCreditHistory(acc, win.Start, win.End)
 	if strings.EqualFold(get("format"), "csv") {
 		return csvUsageResponse(e.Name, acc.Nickname, win, rows)
 	}
