@@ -497,6 +497,37 @@ func WelfareGrantedFor(acc *core.Account) float64 {
 	return 0
 }
 
+// TodayWelfareGrantedFor sums today's (CST) typed welfare grant entries for an
+// account (checkin/daily/growth/travel/lottery rows in the local ledger). Used
+// only as a fallback when the official package snapshot is unavailable.
+func TodayWelfareGrantedFor(acc *core.Account) float64 {
+	key := CreditKey(string(acc.Provider), acc.UID)
+	if key == "" {
+		return 0
+	}
+	today := shared.TodayCST()
+	welfareMu.Lock()
+	defer welfareMu.Unlock()
+	st := LoadCreditHistory()
+	a, ok := st.Accounts[key]
+	if !ok {
+		return 0
+	}
+	total := 0.0
+	for _, e := range a.Entries {
+		if len(e.Time) < 10 || e.Time[:10] != today {
+			continue
+		}
+		switch e.Type {
+		case "checkin", "daily", "growth", "travel", "lottery":
+			if e.Amount > 0 {
+				total += e.Amount
+			}
+		}
+	}
+	return RoundCredit(total)
+}
+
 // CreditHistoryFor returns the ledger entries for an account (UI credit_history).
 func CreditHistoryFor(acc *core.Account) []map[string]any {
 	key := CreditKey(string(acc.Provider), acc.UID)

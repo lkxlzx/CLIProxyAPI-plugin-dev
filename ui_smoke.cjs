@@ -315,7 +315,42 @@ const runExpiryAudit = async () => {
   }
 };
 
-Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).finally(() => {
+// 10) 成长面板按钮门禁与「今日已获取福利积分」口径：
+//     猫猫旅行 idle+dailyLimit 必须禁用（今日已完成）、arrived 才可点；
+//     已签到账号的 Buddy 加油站签到按钮必须禁用；福利积分只累计今天
+//     （CST）grantSource 为福利来源的积分包，不含历史包与付费包。
+const runGrowthAudit = async () => {
+  try {
+    const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    const growthSeed = {
+      streakDays: 1, makeupCards: 0, lotteryChances: 0, energy: 0,
+      buddyQuota: { affordable: 0, cost: 10, maxOpen: 1 },
+      taskAvail: { actionable: 0 },
+      todayGranted: 109, totalGranted: 209,
+      travel: { state: 'idle', dailyLimit: true, canDepart: false, canClaim: false, reward: 0 },
+      tiers: [], tasks: [],
+    };
+    vm.runInContext('accounts[0].checkin.done = true; accounts[0].growth = __g; accounts[0].credits.packages = __p; state.growthAccountId = "idx1"',
+      Object.assign(sandbox, { __g: growthSeed, __p: [
+        { name: 'today-checkin', size: 100, cycleStart: today + ' 08:00:00', grantSource: 'daily_checkin' },
+        { name: 'today-travel', size: 9, cycleStart: today + ' 09:00:00', grantSource: 'growth_travel' },
+        { name: 'old-checkin', size: 100, cycleStart: '2026-12-01 08:00:00', grantSource: 'daily_checkin' },
+        { name: 'paid', size: 500, cycleStart: today + ' 00:00:00', grantSource: 'purchase' },
+      ] }));
+    vm.runInContext('syncGrowthBatchButtons(false)', sandbox);
+    if (!els['growthTravelBtn'].disabled) fail('猫猫旅行今日已完成时按钮仍可点击');
+    if (!els['growthCheckinBtn'].disabled) fail('今日已签到时 Buddy 加油站签到按钮仍可点击');
+    vm.runInContext('accounts[0].growth.travel = {state:"arrived",dailyLimit:false,canDepart:false,canClaim:true,reward:8}; syncGrowthBatchButtons(false)', sandbox);
+    if (els['growthTravelBtn'].disabled) fail('猫猫旅行待领奖时按钮被禁用');
+    const sum = vm.runInContext('welfareCreditFromPackages(accounts[0])', sandbox);
+    if (sum !== 109) fail('今日福利积分口径错误: ' + sum + ' (want 109)');
+    if (!els['growthTravelBtn'].disabled) pass('成长按钮门禁与今日福利积分口径');
+  } catch (e) {
+    fail('成长按钮门禁检查: ' + e.message);
+  }
+};
+
+Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });

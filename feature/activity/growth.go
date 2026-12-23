@@ -166,6 +166,12 @@ func buildGrowthResponse(authIndex string) internal.ManagementResponse {
 	if tv, ok := travelSummaryFor(acc, authIndex); ok {
 		summary["travel"] = tv
 	}
+	// Check-in state rides in the same response so the growth panel's
+	// "今日已签到" card and the Buddy 加油站签到 button share one poll (the
+	// backend CheckinView is cached 8s, so no extra upstream load).
+	if ckv := internal.CheckinView(acc, authIndex); ckv != nil {
+		summary["checkin"] = ckv
+	}
 	if spec, e1 := c.GrowthEnergySpec(acc); e1 == nil {
 		if data, e2 := internal.GrowthDo(spec); e2 == nil {
 			var en wb_cn.GrowthEnergy
@@ -177,13 +183,17 @@ func buildGrowthResponse(authIndex string) internal.ManagementResponse {
 	if affordable, cost, maxOpen, qerr := fetchBuddyQuota(acc); qerr == nil {
 		summary["buddy_quota"] = map[string]any{"affordable": affordable, "cost_per_open": cost, "max_open_count": maxOpen}
 	}
-	// 已获取福利积分: sum the package list by grantSource — the server's own
-	// breakdown. The local WelfareGranted accumulator resets on a new machine
-	// and misses anything granted by another client, so it is only a fallback
-	// for accounts whose packages failed to load.
-	if granted, ok := welfareGrantedFromPackages(acc); ok {
-		summary["total_granted"] = int64(granted + 0.5)
+	// 今日已获取福利积分: sum only packages granted TODAY (CycleStart date ==
+	// today CST) by grantSource — the server's own breakdown. The local
+	// accumulator is only a fallback for accounts whose packages failed to load.
+	// total_granted stays available as the all-time figure.
+	pkgs, hasPkgs := welfarePackages(acc)
+	today := shared.TodayCST()
+	if hasPkgs {
+		summary["today_granted"] = int64(sumWelfarePackages(pkgs, today) + 0.5)
+		summary["total_granted"] = int64(sumWelfarePackages(pkgs, "") + 0.5)
 	} else {
+		summary["today_granted"] = int64(internal.RoundCredit(internal.TodayWelfareGrantedFor(acc)) + 0.5)
 		summary["total_granted"] = int64(internal.RoundCredit(internal.WelfareGrantedFor(acc)) + 0.5)
 	}
 
@@ -224,28 +234,53 @@ func buildGrowthResponse(authIndex string) internal.ManagementResponse {
 	})
 }
 
-// welfareGrantedFromPackages totals every package whose grantSource is a
-// welfare origin (check-in / growth task / travel / lottery), using the
-// package's full Size (granted amount, not what is left).
-//
-// Returns ok=false when the package list is empty — then the caller falls back
-// to the local accumulator rather than reporting 0.
-func welfareGrantedFromPackages(acc *core.Account) (float64, bool) {
-	cr, err := internal.Info.GetCachedCredits(acc)
-	if err != nil || cr == nil || len(cr.Packages) == 0 {
-		return 0, false
+// welfarePackages reads the cached credit-package snapshot (falling back to the
+// persisted last-good snapshot when the cache is cold). It never triggers a
+// foreground upstream fetch: the credit poll keeps the cache warm.
+func welfarePackages(acc *core.Account) ([]core.CreditPackage, bool) {
+	if acc == nil {
+		return nil, false
 	}
+	if cr, err := internal.Info.GetCachedCredits(acc); err == nil && cr != nil && len(cr.Packages) > 0 {
+		return cr.Packages, true
+	}
+	if lg := internal.CreditLastGoodLoad(string(acc.Provider), acc.UID); lg != nil && len(lg.Packages) > 0 {
+		return lg.Packages, true
+	}
+	return nil, false
+}
+
+// sumWelfarePackages totals packages whose grantSource is a welfare origin
+// (check-in / daily active / growth task / travel / lottery) using the
+// package's full Size (granted amount, not what is left). forDate != "" limits
+// the sum to packages whose CycleStart falls on that CST date (today's grants).
+func sumWelfarePackages(pkgs []core.CreditPackage, forDate string) float64 {
 	total := 0.0
-	for _, p := range cr.Packages {
-		if wb_cn.IsWelfareGrantSource(p.GrantSource) {
-			total += p.Size
+	for _, p := range pkgs {
+		if !wb_cn.IsWelfareGrantSource(p.GrantSource) {
+			continue
 		}
+		if forDate != "" && !strings.HasPrefix(p.CycleStart, forDate) {
+			continue
+		}
+		total += p.Size
 	}
-	return internal.RoundCredit(total), true
+	return internal.RoundCredit(total)
 }
 
 func fetchLotteryChances(acc *core.Account) (int, bool) {
 	c := wb_cn.Core{}
+	// /activity/growth/lottery/summary is the endpoint the web growth center
+	// actually calls (verified in the 2026-12-08 capture); /lottery/chances is
+	// an unverified fallback.
+	if spec, err := c.GrowthLotterySummarySpec(acc); err == nil {
+		if data, e := internal.GrowthDo(spec); e == nil {
+			var r wb_cn.GrowthLotteryChances
+			if json.Unmarshal(data, &r) == nil {
+				return r.Chances, true
+			}
+		}
+	}
 	if spec, err := c.GrowthLotteryChancesSpec(acc); err == nil {
 		if data, e := internal.GrowthDo(spec); e == nil {
 			var r wb_cn.GrowthLotteryChances
@@ -253,17 +288,6 @@ func fetchLotteryChances(acc *core.Account) (int, bool) {
 				if r.Balance != 0 {
 					return r.Balance, true
 				}
-				if r.Chances != 0 {
-					return r.Chances, true
-				}
-				return 0, true
-			}
-		}
-	}
-	if spec, err := c.GrowthLotterySummarySpec(acc); err == nil {
-		if data, e := internal.GrowthDo(spec); e == nil {
-			var r wb_cn.GrowthLotteryChances
-			if json.Unmarshal(data, &r) == nil {
 				return r.Chances, true
 			}
 		}

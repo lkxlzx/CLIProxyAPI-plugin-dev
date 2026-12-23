@@ -2121,8 +2121,8 @@ function growthStatus(task) {
 // to a REAL upstream resource that may not exist on a given account, so each
 // one is enabled only when the account actually has something to do:
 //
-//   Buddy 加油站签到      -> always available for CN
-//   猫猫旅行              -> visible while idle or arrived (never mid-trip)
+//   Buddy 加油站签到      -> only when today is NOT checked in yet
+//   猫猫旅行              -> arrived (claim) or idle with trips left (depart)
 //   连登管家与抽奖        -> only with an unlocked tier or lottery chances left
 //   开 Buddy 盲盒          -> only when energy covers cost_per_open
 //   接取并领取任务        -> only when task_avail.actionable > 0
@@ -2154,18 +2154,28 @@ function syncGrowthBatchButtons(aggregate) {
 
   const a = currentGrowthAccount();
   const g = a && a.growth;
+  const checkinDone = !!(a && a.checkin && a.checkin.done);
   if (!g) {
-    // Growth data still loading — gate what we can, leave the rest alone.
-    setState(byId("growthCheckinBtn"), !!(a && a.checkin && a.checkin.supported), "");
+    // Growth data still loading — disable the growth-only actions so a stale
+    // enabled state from the previously selected account cannot be clicked.
+    setState(byId("growthCheckinBtn"), !!(a && a.checkin && a.checkin.supported && !checkinDone),
+      checkinDone ? "今日已签到" : "");
+    for (const id of ["growthTravelBtn", "growthStreakBtn", "growthOpenBtn", "growthNightBtn"]) {
+      setState(byId(id), false, "成长数据加载中…");
+    }
     return;
   }
 
+  setState(byId("growthCheckinBtn"), !checkinDone, checkinDone ? "今日已签到" : "");
   const t = g.travel || {};
-  const travelOk = t.state === "idle" || t.state === "arrived";
+  // Idle with the daily limit reached means today's trip is done; arrived is
+  // the only claimable state. Traveling (or unknown) has nothing to do.
+  const travelOk = t.state === "arrived" || (t.state === "idle" && !t.dailyLimit && t.canDepart !== false);
   setState(byId("growthTravelBtn"), travelOk,
     t.state === "traveling" ? `正在旅行，${travelSubText(t)}`
-      : (t.state === "idle" && t.dailyLimit ? "今日旅行次数已用完"
-        : (t.state === "arrived" ? `待领奖 +${t.reward || 0} 积分` : "可以出发")));
+      : (t.state === "arrived" ? `待领奖 +${t.reward || 0} 积分`
+        : (t.state === "idle" && t.dailyLimit ? "今日旅行次数已用完"
+          : (t.state === "idle" ? "可以出发" : "旅行状态未知"))));
 
   const hasRedeemableTier = (g.tiers || []).some((x) =>
     x.status && x.status !== "locked" && x.status !== "claimed" && x.status !== "redeemed");
@@ -2187,24 +2197,29 @@ function syncGrowthBatchButtons(aggregate) {
       : "当前账号没有可接取或可领取的任务（已全部完成或未下发）");
 }
 
-// 已获取福利积分：从积分包明细按“积分包名称”筛选福利类来源（签到/成长/活动/裂变/
-// 拉新等），累加其发放总额(size)。排除体验版/订阅/套餐等付费来源。历史全量。
-// welfareCreditFromPackages totals welfare grants by the server's own
-// `grantSource` enum (daily_checkin / growth_travel / growth_task_* /
-// lottery_draw). This replaces the old keyword match on the Chinese package
-// name, which silently missed any newly named reward. Packages without a
-// grantSource (paid / plan-included) are skipped.
-const WELFARE_GRANT_SOURCES = ["daily_checkin", "growth_travel", "lottery_draw"];
+// 今日已获取福利积分：从积分包明细按服务端 grantSource 枚举筛选福利类来源
+// （签到/每日活跃/成长任务/旅行/抽奖），只累加 CycleStart 落在今天（CST）的包。
+// 排除体验版/订阅/套餐等付费来源。后端 summary.today_granted 是同一口径的
+// 权威值；此函数是后端字段缺失时的前端兜底。
+const WELFARE_GRANT_SOURCES = ["daily_checkin", "daily_active_reward", "growth_travel", "lottery_draw"];
 function isWelfareGrant(p) {
   const src = String((p && (p.grantSource || p.grant_source)) || "").toLowerCase();
   if (!src) return false;
   return WELFARE_GRANT_SOURCES.includes(src) || src.startsWith("growth_task");
 }
+function todayCSTString() {
+  // Mirror backend shared.TodayCST(): fixed UTC+8 regardless of browser TZ.
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
 function welfareCreditFromPackages(a) {
   const pkgs = (a && a.credits && Array.isArray(a.credits.packages)) ? a.credits.packages : [];
+  const today = todayCSTString();
   let sum = 0;
   for (const p of pkgs) {
-    if (isWelfareGrant(p)) sum += Number(p.size) || 0;
+    if (!isWelfareGrant(p)) continue;
+    const start = String((p && (p.cycleStart || p.cycle_start)) || "");
+    if (!start || start.slice(0, 10) !== today) continue;
+    sum += Number(p.size) || 0;
   }
   return Math.round(sum * 100) / 100;
 }
@@ -2345,7 +2360,7 @@ function renderGrowth() {
     <div class="growth-stat"><div class="k">猫猫旅行状态</div><div class="v ${g.travel.state === "arrived" ? "ok" : ""}">${travelLabel}</div><div class="s" id="growthTravelSub">${travelSub}</div></div>
     <div class="growth-stat"><div class="k">成长能量余额</div><div class="v">${g.energy}</div><div class="s">可开盲盒 ${g.buddyQuota.affordable} 次</div></div>
     <div class="growth-stat"><div class="k">待领取任务</div><div class="v ${pending ? "accent" : ""}">${pending} 项</div><div class="s">共 ${g.tasks.length} 项任务</div></div>
-    <div class="growth-stat"><div class="k">已获取福利积分</div><div class="v ok">+${money(typeof g.totalGranted === "number" && g.totalGranted > 0 ? g.totalGranted : welfareCreditFromPackages(a))}</div><div class="s">签到 / 成长 / 活动 / 裂变</div></div>`;
+    <div class="growth-stat"><div class="k">今日已获取福利积分</div><div class="v ok">+${money(typeof g.todayGranted === "number" ? g.todayGranted : welfareCreditFromPackages(a))}</div><div class="s">今日签到 / 成长 / 旅行 / 抽奖</div></div>`;
   document.getElementById("growthTaskSub").textContent = `${a.nickname} · 共 ${g.tasks.length} 项 · 待领奖 ${pending} 项`;
   // Data is now in hand — re-gate the action row against the real availability.
   syncGrowthBatchButtons(false);
@@ -5942,6 +5957,7 @@ async function hydrateGrowthFor(authIndex) {
         actionable: Number((summary.task_avail || {}).actionable) || 0
       },
       totalGranted: Number(summary.total_granted) || 0,
+      todayGranted: typeof summary.today_granted === "number" ? summary.today_granted : null,
       travel: {
         state: summary.travel ? summary.travel.state : "unknown",
         dailyLimit: !!(summary.travel && summary.travel.daily_limit_reached),
@@ -5981,6 +5997,39 @@ async function hydrateGrowthFor(authIndex) {
         manual: task.task_code === "wb_wechat_oa_subscribe_task" || task.task_code === "Expert_Philanthropy"
       }))
     };
+    // The growth poll now carries the check-in block too, so the growth panel's
+    // "今日已签到" card and the Buddy 加油站签到 button stay in sync even when
+    // the credits poll has not landed yet.
+    if (summary.checkin && typeof summary.checkin === "object" && !summary.checkin.error) {
+      const ci = summary.checkin;
+      account.checkin = Object.assign({}, account.checkin || {}, {
+        supported: ci.supported !== false,
+        done: !!ci.today_checked_in,
+        streak: Number(ci.streak_days) || 0,
+        daily: Number(ci.daily_credit) || 0,
+        today: Number(ci.today_credit) || 0,
+        recent: Array.isArray(ci.recent_days) ? ci.recent_days.map(Boolean) : (account.checkin && account.checkin.recent) || [],
+        themeName: ci.theme_name || (account.checkin && account.checkin.themeName) || "",
+        season: Number(ci.season) || (account.checkin && account.checkin.season) || 0,
+        activityName: ci.activity_name || (account.checkin && account.checkin.activityName) || "",
+        claimButtonText: ci.claim_button_text || (account.checkin && account.checkin.claimButtonText) || "",
+        startTime: ci.start_time || (account.checkin && account.checkin.startTime) || "",
+        endTime: ci.end_time || (account.checkin && account.checkin.endTime) || "",
+        isStreakDay: !!ci.is_streak_day,
+        nextStreakDay: Number(ci.next_streak_day) || 0,
+        streakBonusDays: Number(ci.streak_bonus_days) || 0,
+        streakBonusCredit: Number(ci.streak_bonus_credit) || 0,
+        cumulativeDays: Number(ci.cumulative_days) || 0,
+        bonusCredit: Number(ci.bonus_credit) || 0,
+        tomorrowCredit: Number(ci.tomorrow_credit) || 0,
+        totalCredits: Number(ci.total_credits) || 0,
+        milestones: Array.isArray(ci.milestones) ? ci.milestones : [],
+        recommendation: (ci.recommendation && typeof ci.recommendation === "object") ? ci.recommendation : null,
+        actionButton: (ci.action_button && ci.action_button.show !== false)
+          ? { text: String(ci.action_button.text || ""), action: String(ci.action_button.action || "") }
+          : ((account.checkin && account.checkin.actionButton) || null)
+      });
+    }
     renderGrowth();
   } catch (_) { /* preview mode */ }
 }
