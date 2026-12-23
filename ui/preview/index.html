@@ -982,8 +982,8 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
       <div class="account-category-row">
         <div class="tabs tabs-compact" id="realmFilter" role="tablist" aria-label="账号分类">
           <button class="tab active" data-realm="all">全部 <span class="count" id="realmCountAll">4</span></button>
-          <button class="tab" data-realm="intl">Workbuddy <span class="count" id="realmCountIntl">1</span></button>
-          <button class="tab" data-realm="cn">Workbuddy-cn <span class="count" id="realmCountCn">2</span></button>
+          <button class="tab" data-realm="intl">WorkBuddyAI <span class="count" id="realmCountIntl">1</span></button>
+          <button class="tab" data-realm="cn">WorkBuddyCN <span class="count" id="realmCountCn">2</span></button>
           <button class="tab" data-realm="codearts">CodeArts <span class="count" id="realmCountCodearts">1</span></button>
         </div>
       </div>
@@ -1141,7 +1141,7 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
     <div class="activity-section" id="activityGrowth"><div class="section-card" style="margin-bottom:14px">
       <div class="section-head">
         <div>
-          <h2 class="section-title">成长任务与福利（WorkBuddy/CodeBuddy CN）</h2>
+          <h2 class="section-title">成长任务与福利（WorkBuddyCN）</h2>
           <div class="section-sub">Buddy 加油站签到 · 做任务领积分 · 猫猫旅行 · 连登管家与抽奖 · 盲盒</div>
         </div>
         <div class="section-tools">
@@ -1274,8 +1274,8 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
           <div class="section-sub">在线获取的模型状态、权限、能力与计费信息</div>
         </div>
         <div class="tabs tabs-compact" id="modelRealmSwitch" role="tablist" aria-label="模型版本切换">
-          <button class="tab active" data-model-realm="cn">WorkBuddy/CodeBuddy CN <span class="count" id="modelCnCount">0</span></button>
-          <button class="tab" data-model-realm="intl">WorkBuddy/CodeBuddy <span class="count" id="modelIntlCount">0</span></button>
+          <button class="tab active" data-model-realm="cn">WorkBuddyCN <span class="count" id="modelCnCount">0</span></button>
+          <button class="tab" data-model-realm="intl">WorkBuddyAI <span class="count" id="modelIntlCount">0</span></button>
           <button class="tab" data-model-realm="codearts">CodeArts <span class="count" id="modelCodeartsCount">0</span></button>
         </div>
       </div>
@@ -1631,8 +1631,8 @@ function renderActivitySummary() {
   const creditCard = (label, accent, iconColor, remain, consume, expiring) =>
     `<article class="summary-card" style="--summary-accent:${accent}"><div class="summary-top"><span class="summary-label">${label}</span><span class="summary-icon"${iconColor ? ` style="color:${iconColor}"` : ""}>${coinIcon}</span></div><div class="expb2-row"><div class="expb2-lv">${money(remain)}</div><div class="expb2-rv" style="color:${accent}">${money(expiring)}</div><div class="expb2-lk">可用积分 · 今日消耗 ${money(consume)}</div><div class="expb2-rk">今日到期积分</div></div>${SC_WAVE}</article>`;
   box.innerHTML = `
-    ${creditCard("WorkBuddy/CodeBuddy CN", "var(--success-color)", "", cnRemain, cnConsume, cnExpiring)}
-    ${creditCard("WorkBuddy/CodeBuddy", "var(--primary-color)", "", intlRemain, intlConsume, intlExpiring)}
+    ${creditCard("WorkBuddyCN", "var(--success-color)", "", cnRemain, cnConsume, cnExpiring)}
+    ${creditCard("WorkBuddyAI", "var(--primary-color)", "", intlRemain, intlConsume, intlExpiring)}
     ${creditCard("CodeArts", "#00a8a0", "#00a8a0", caRemain, caConsume, caExpiring)}
     <article class="summary-card" style="--summary-accent: #8b5cf6"><div class="summary-top"><span class="summary-label">今日任务</span><span class="summary-icon violet"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/><path d="m9 16 2 2 4-4"/></svg></span></div><div class="expb2-row"><div class="expb2-lv">${taskDone} / ${taskTotal}</div><div class="expb2-rv" style="color:#8b5cf6">${auto} / ${activeCount}</div><div class="expb2-lk">签到 / 活跃</div><div class="expb2-rk">自动领取</div></div>${SC_WAVE}</article>
     <article class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">待领取奖励</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3 2.7 5.5 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1-4.4-4.3 6.1-.9L12 3Z"/></svg></span></div><div class="expb2-row"><div class="expb2-lv">${todo}</div><div class="expb2-rv" style="color:var(--primary-color)">${todo > 0 ? "可领取" : "—"}</div><div class="expb2-lk">成长任务可领取</div><div class="expb2-rk">状态</div></div>${SC_WAVE}</article>`;
