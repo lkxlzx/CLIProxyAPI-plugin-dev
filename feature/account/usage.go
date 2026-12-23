@@ -73,6 +73,7 @@ func csvUsageResponse(name, nickname string, win internal.UsageRange, rows []int
 		Headers: http.Header{
 			"Content-Type":        []string{"text/csv; charset=utf-8"},
 			"Content-Disposition": []string{`attachment; filename="` + filename + `"`},
+			"Cache-Control":       []string{"no-store, no-cache, must-revalidate"},
 		},
 		Body: buf.Bytes(),
 	}

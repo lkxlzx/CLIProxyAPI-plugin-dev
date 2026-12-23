@@ -43,12 +43,20 @@ func JSONResp(status int, v any) ManagementResponse {
 	body, _ := json.Marshal(v)
 	h := http.Header{}
 	h.Set("Content-Type", "application/json; charset=utf-8")
+	// Management data is live (credits/usage/status) — never let a browser or
+	// intermediate cache serve a stale copy after the plugin is upgraded.
+	h.Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	h.Set("Pragma", "no-cache")
 	return ManagementResponse{StatusCode: status, Headers: h, Body: body}
 }
 
 func HTMLResp(body []byte) ManagementResponse {
 	h := http.Header{}
 	h.Set("Content-Type", "text/html; charset=utf-8")
+	// The panel is embedded in the binary; a cached HTML copy from an older
+	// build would keep rendering the old layout after an upgrade.
+	h.Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	h.Set("Pragma", "no-cache")
 	return ManagementResponse{StatusCode: http.StatusOK, Headers: h, Body: body}
 }
 

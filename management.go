@@ -114,6 +114,9 @@ func handleManagement(raw []byte) ([]byte, error) {
 			b, _ := shared.OK(internal.JSONResp(500, map[string]any{"error": err.Error()}))
 			return b, nil
 		}
+		// Inject the build version as a meta tag so the page can tell which
+		// plugin build rendered it (and so a cached copy is identifiable).
+		page = injectPanelVersion(page, pluginVersion)
 		b, _ := shared.OK(internal.HTMLResp(page))
 		return b, nil
 	}
@@ -123,6 +126,28 @@ func handleManagement(raw []byte) ([]byte, error) {
 	resp := dispatchManagement(req.Method, path, req)
 	b, _ := shared.OK(resp)
 	return b, nil
+}
+
+// injectPanelVersion stamps <meta name="plugin-version" content="..."> into the
+// embedded panel HTML (idempotent: replaces an existing tag if present).
+func injectPanelVersion(page []byte, version string) []byte {
+	if version == "" {
+		return page
+	}
+	const marker = `<meta name="plugin-version" content="`
+	html := string(page)
+	if i := strings.Index(html, marker); i >= 0 {
+		if j := strings.Index(html[i:], ">"); j >= 0 {
+			html = html[:i] + marker + version + `">` + html[i+j+1:]
+			return []byte(html)
+		}
+	}
+	head := "<head>"
+	if i := strings.Index(html, head); i >= 0 {
+		insert := i + len(head)
+		html = html[:insert] + "\n" + marker + version + `">` + html[insert:]
+	}
+	return []byte(html)
 }
 
 // dispatchManagement is the hub: route each normalized path to its feature pkg.

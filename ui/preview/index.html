@@ -830,6 +830,8 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
 .am-credit-table th, .am-credit-table td { padding: 10px 12px; border-bottom: 1px solid var(--am-border); text-align: left; font-size: 11.5px; }
 .am-credit-table th { color: var(--am-text-muted); font-size: 10px; text-transform: uppercase; letter-spacing: .04em; background: var(--am-surface-soft); }
 .am-credit-table tr:last-child td { border-bottom: 0; }
+.am-credit-table.am-usage-table th, .am-credit-table.am-usage-table td { white-space: nowrap; }
+.am-credit-table.am-usage-table .am-usage-note { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .am-table-scroll { max-height: 320px; overflow-y: auto; }
 .am-table-scroll .am-credit-table thead th { position: sticky; top: 0; z-index: 1; }
 .am-pkg-table td strong { font-weight: 650; }
@@ -1127,7 +1129,9 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
       <div class="section-head">
         <div><h2 class="section-title">每日任务</h2><div class="section-sub">WorkBuddy（国内版 / 国际版）每日签到 · CodeArts 签到每日 100 积分</div></div>
         <div class="section-tools">
-          <button class="btn small" id="checkinAllBtn">签到全部 WorkBuddy</button>
+          <button class="btn small" id="checkinIntlBtn">一键签到 WorkBuddyAI</button>
+          <button class="btn small" id="checkinCnBtn">一键签到 WorkBuddyCN</button>
+          <button class="btn small" id="checkinCaBtn">一键签到 CodeArts</button>
         </div>
       </div>
       <div class="checkin-list" id="checkinList"></div>
@@ -1568,6 +1572,22 @@ function renderActivityLists() {
   renderCheckin();
   renderGrowth();
   renderAutoClaim();
+}
+
+function renderPanelVersion() {
+  try {
+    const meta = document.querySelector('meta[name="plugin-version"]');
+    const ver = meta ? String(meta.getAttribute("content") || "") : "";
+    if (!ver) return;
+    let el = document.getElementById("panelVersionBadge");
+    if (!el) {
+      el = document.createElement("span");
+      el.id = "panelVersionBadge";
+      el.style.cssText = "position:fixed;right:8px;bottom:6px;font-size:10px;color:var(--app-text-muted);opacity:.7;z-index:50;pointer-events:none";
+      document.body.appendChild(el);
+    }
+    el.textContent = "v" + ver;
+  } catch (_) { /* ignore */ }
 }
 
 function renderSummary() {
@@ -2975,14 +2995,17 @@ function amCreditHistoryTable(a) {
     return '<div class="am-empty">暂无积分流水数据</div>';
   }
   const typeLabel = { snapshot: "初始快照", grant: "积分增加", consume: "积分消耗", free: "免费请求", checkin: "签到奖励", daily: "每日活跃", growth: "成长任务", travel: "猫猫旅行", lottery: "连登抽奖" };
-  return `<div class="am-usage-meta" style="padding:8px 16px;color:var(--am-text-muted);font-size:11px">数据来源：${source === "official" ? "官方消耗明细 + 官方积分包" : "本地记录"} · 共 ${entries.length} 条</div><table class="am-credit-table"><thead><tr><th>时间</th><th>类型</th><th>说明</th><th>积分变动</th><th>余额</th></tr></thead><tbody>${entries.map((entry) => {
+  const clip = (v, n) => {
+    const str = String(v == null ? "" : v).replace(/\s+/g, " ").trim();
+    return str.length > n ? str.slice(0, n) + "…" : str;
+  };
+  return `<div class="am-usage-meta" style="padding:8px 16px;color:var(--am-text-muted);font-size:11px">数据来源：${source === "official" ? "官方消耗明细 + 官方积分包" : "本地记录"} · 共 ${entries.length} 条</div><div class="am-table-scroll"><table class="am-credit-table am-usage-table"><thead><tr><th>时间</th><th>类型</th><th>说明</th><th style="text-align:right">积分变动</th></tr></thead><tbody>${entries.map((entry) => {
     const amount = Number(entry.amount) || 0;
     const amountText = amount > 0 ? "+" + amount.toFixed(2) : amount < 0 ? amount.toFixed(2) : "0.00";
     const color = amount > 0 ? "var(--am-green)" : (amount < 0 ? "var(--am-danger)" : "var(--am-text-muted)");
-    const balance = entry.has_balance ? money(entry.balance || 0) : "—";
-    const note = entry.note || entry.model || "—";
-    return `<tr><td>${amEscape(entry.time || "—")}</td><td>${amEscape(typeLabel[entry.type] || entry.type || "记录")}</td><td>${amEscape(note)}</td><td style="color:${color};font-weight:700">${amountText}</td><td>${balance}</td></tr>`;
-  }).join("")}</tbody></table>`;
+    const note = clip(entry.note || entry.model || "—", 40);
+    return `<tr><td>${amEscape(entry.time || "—")}</td><td>${amEscape(typeLabel[entry.type] || entry.type || "记录")}</td><td class="am-usage-note" title="${amEscape(entry.note || entry.model || "")}">${amEscape(note)}</td><td style="color:${color};font-weight:700;text-align:right">${amountText}</td></tr>`;
+  }).join("")}</tbody></table></div>`;
 }
 
 function amRerenderAccountModal(id) {
@@ -3003,10 +3026,11 @@ async function hydrateAccountUsage(id, range) {
   flow.accountId = id;
   flow.range = nextRange;
   flow.loading = true;
+  flow.loaded = false;
   flow.error = "";
   if (state.accountModalId === id) amRerenderAccountModal(id);
   try {
-    const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(nextRange)}`;
+    const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(nextRange)}&_=${Date.now()}`;
     const response = await managementFetch(url, { credentials: "same-origin" });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
@@ -3014,11 +3038,13 @@ async function hydrateAccountUsage(id, range) {
     flow.items = Array.isArray(data.items) ? data.items : [];
     flow.source = data.source || "official";
     flow.loaded = true;
+    flow.loadedAt = Date.now();
   } catch (err) {
     if (state.usageFlow.accountId === id && state.usageFlow.range === nextRange) {
       flow.items = [];
       flow.source = "local";
       flow.loaded = true;
+      flow.loadedAt = Date.now();
       flow.error = String(err && err.message ? err.message : err);
     }
   } finally {
@@ -3033,7 +3059,7 @@ async function exportAccountUsage(id) {
   const flow = state.usageFlow || {};
   const range = flow.accountId === id && flow.range ? flow.range : "7d";
   try {
-    const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(range)}&format=csv`;
+    const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(range)}&format=csv&_=${Date.now()}`;
     const response = await managementFetch(url, { credentials: "same-origin" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const blob = await response.blob();
@@ -3191,8 +3217,10 @@ function renderAccountModalPanels(a) {
 function setAccountModalTab(tab) {
   document.querySelectorAll("#accountModalTabs .am-tab").forEach((button) => button.classList.toggle("active", button.dataset.amTab === tab));
   document.querySelectorAll("#accountModalBody .am-panel").forEach((panel) => panel.classList.toggle("active", panel.dataset.amPanel === tab));
-  if (tab === "credits" && state.accountModalId && state.usageFlow && (!state.usageFlow.loaded || state.usageFlow.accountId !== state.accountModalId)) {
-    hydrateAccountUsage(state.accountModalId, state.usageFlow.range || "7d");
+  if (tab === "credits" && state.accountModalId && state.usageFlow) {
+    const stale = !state.usageFlow.loaded || state.usageFlow.accountId !== state.accountModalId ||
+      (state.usageFlow.loadedAt && Date.now() - state.usageFlow.loadedAt > 30000);
+    if (stale) hydrateAccountUsage(state.accountModalId, state.usageFlow.range || "7d");
   }
 }
 
@@ -3227,6 +3255,8 @@ function openAccountModal(id) {
   }
   modal.classList.add("open");
   modal.setAttribute("aria-hidden", "false");
+  // Always refetch on open: a cached flow from an earlier open would otherwise
+  // keep showing old rows/layout after a check-in, consumption, or upgrade.
   hydrateAccountUsage(id, state.usageFlow.range || "7d");
 }
 
@@ -3980,12 +4010,11 @@ async function doRenewAccount(id, button) {
 }
 
 
-async function runBatchActivity(kind) {
-  const isCheckin = kind === "checkin";
-  const btn = document.getElementById("checkinAllBtn");
+async function runBatchActivity(region, btnId, label) {
+  const btn = document.getElementById(btnId);
   const origLabel = btn ? btn.textContent : "";
-  if (btn) { btn.disabled = true; btn.textContent = isCheckin ? "签到中…" : "处理中…"; }
-  toast("批量签到进行中", "后台串行处理，请稍候…");
+  if (btn) { btn.disabled = true; btn.textContent = "签到中…"; }
+  toast(`${label}进行中`, "后台串行处理，请稍候…");
   // Batch check-in runs serially on the backend (one upstream call per
   // account), so a 15+ account batch easily exceeds the 25s default fetch
   // timeout — aborting mid-run even though the backend finishes successfully.
@@ -3994,24 +4023,30 @@ async function runBatchActivity(kind) {
   try {
     const data = await postManagementJSON(
       "/v0/management/plugins/workbuddy/checkin",
-      { auth_index: "all" },
+      { auth_index: "all", region },
       batchTimeout
     );
-    toast("批量签到完成", `新增 ${data.checked || 0}，已签到 ${data.already || 0}，失败 ${data.failed || 0}`);
+    toast(`${label}完成`, `新增 ${data.checked || 0}，已签到 ${data.already || 0}，失败 ${data.failed || 0}`);
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = origLabel; }
   }
   await refreshActivityData();
 }
 
-document.getElementById("checkinAllBtn").addEventListener("click", () => {
-  // WorkBuddy (CN + intl) batch; CodeArts signs per-account from its own row.
-  const pending = accounts.filter((a) => (a.region === "cn" || a.region === "intl") && a.checkin.supported && !a.checkin.done);
-  if (!pending.length) { toast("无需签到", "WorkBuddy 账号今天都已签到"); return; }
-  openConfirm("批量签到", `将为 ${pending.length} 个 WorkBuddy 账号签到（CodeArts 请在各自账号行单独签到），是否继续？`, () => {
-    runBatchActivity("checkin").catch((err) => toast("批量签到失败", err.message || String(err)));
+function bindCheckinBatch(btnId, region, label, emptyText) {
+  const btn = document.getElementById(btnId);
+  if (!btn) return;
+  btn.addEventListener("click", () => {
+    const pending = accounts.filter((a) => a.region === region && a.checkin.supported && !a.checkin.done);
+    if (!pending.length) { toast("无需签到", emptyText); return; }
+    openConfirm(label, `将为 ${pending.length} 个 ${label.replace("一键签到 ", "")} 账号签到，是否继续？`, () => {
+      runBatchActivity(region, btnId, label).catch((err) => toast(`${label}失败`, err.message || String(err)));
+    });
   });
-});
+}
+bindCheckinBatch("checkinIntlBtn", "intl", "一键签到 WorkBuddyAI", "WorkBuddyAI 账号今天都已签到");
+bindCheckinBatch("checkinCnBtn", "cn", "一键签到 WorkBuddyCN", "WorkBuddyCN 账号今天都已签到");
+bindCheckinBatch("checkinCaBtn", "codearts", "一键签到 CodeArts", "CodeArts 账号今天都已签到");
 
 document.addEventListener("change", (e) => {
   const toggle = e.target.closest("[data-toggle-account]");
@@ -4940,6 +4975,7 @@ function fetchManagementRequest(url, init, headers) {
     ...fetchInit,
     headers,
     credentials: "same-origin",
+    cache: fetchInit.cache || "no-store",
     signal: signal || controller.signal
   }).finally(() => clearTimeout(timer));
 }
@@ -5206,6 +5242,14 @@ function mapAccountItem(item, prev) {
   };
 }
 
+function invalidateAccountUsage(id) {
+  const flow = state.usageFlow;
+  if (flow && (!id || flow.accountId === id)) {
+    flow.loaded = false;
+    flow.loadedAt = 0;
+  }
+}
+
 function applyAccountDetail(rawItem) {
   const mapped = mapAccountItem(rawItem);
   const index = accounts.findIndex((entry) => entry.id === mapped.id);
@@ -5257,6 +5301,7 @@ function applyAccountDetail(rawItem) {
   } else {
     accounts.push(mapped);
   }
+  invalidateAccountUsage(mapped.id);
   renderAll();
 }
 
@@ -5570,6 +5615,7 @@ async function syncAccountCredits() {
           // detail modal's credit-history panel right away (not only when a
           // balance/percent changed), otherwise the flow list lagged behind
           // actual usage until a manual reload.
+          invalidateAccountUsage(item.auth_index);
           refreshOpenAccountModalIfSafe();
         }
       }
@@ -5864,6 +5910,7 @@ if (previewAccountView === "card") {
 }
 
 restoreAccountCache();
+renderPanelVersion();
 renderAll();
 if (previewAccountView === "card") {
   document.getElementById("accountTableView").hidden = true;

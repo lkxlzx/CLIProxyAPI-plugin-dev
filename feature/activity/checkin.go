@@ -20,14 +20,18 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
-// HandleCheckin runs daily check-in for one account (auth_index) or all.
+// HandleCheckin runs daily check-in for one account (auth_index) or a batch.
+// Batch mode accepts an optional region filter ("intl" / "cn" / "codearts") so
+// the UI can expose one button per platform.
 func HandleCheckin(body []byte) internal.ManagementResponse {
 	var req struct {
 		AuthIndex string `json:"auth_index"`
+		Region    string `json:"region"`
 	}
 	if len(body) > 0 {
 		_ = json.Unmarshal(body, &req)
 	}
+	wantRegion := strings.ToLower(strings.TrimSpace(req.Region))
 	if strings.TrimSpace(req.AuthIndex) != "" && req.AuthIndex != "all" {
 		e, acc, err := internal.FindAccountEntry(req.AuthIndex)
 		if err != nil || acc == nil {
@@ -64,6 +68,9 @@ func HandleCheckin(body []byte) internal.ManagementResponse {
 		}
 		// WorkBuddy (CN + intl) and CodeArts all support daily check-in.
 		if acc.Provider != core.ProviderWBCN && acc.Provider != core.ProviderWBIntl && acc.Provider != core.ProviderCodeArts {
+			continue
+		}
+		if wantRegion != "" && internal.ProviderRegion(acc.Provider) != wantRegion {
 			continue
 		}
 		r := checkinOne(acc, e.AuthIndex)
