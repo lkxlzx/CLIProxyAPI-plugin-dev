@@ -10,6 +10,7 @@ package internal
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -224,6 +225,85 @@ func collapseTransientReversal(account *CreditHistoryAccount, now string, remain
 	return true
 }
 
+// packageIdentityKey identifies a package instance across snapshots using
+// fields present in BOTH the legacy map shape (name/size/cycle_end) and the
+// current one, so newly-granted packages can be detected without treating the
+// pre-existing history as new after an upgrade.
+func packageIdentityKey(p map[string]any) string {
+	if p == nil {
+		return ""
+	}
+	return shared.Str(p["name"]) + "|" + shared.Str(p["cycle_end"]) + "|" + strconv.FormatFloat(shared.ToFloat(p["size"]), 'f', -1, 64)
+}
+
+// appendTypedGrantLocked writes a typed grant row + welfare accrual under the
+// already-held welfareMu. Returns false when the dedupe key was already used.
+// pending controls whether the amount is remembered in PendingGrantCredit to
+// suppress a duplicate generic 积分增加 row on the next balance rise; callers
+// that handle the same rise explicitly pass false.
+func appendTypedGrantLocked(account *CreditHistoryAccount, amount float64, kind, note, dedupeKey string, pending bool) bool {
+	if account == nil || amount <= 0 {
+		return false
+	}
+	dedupeKey = strings.TrimSpace(dedupeKey)
+	if dedupeKey != "" {
+		for _, k := range account.WelfareDedupedKeys {
+			if k == dedupeKey {
+				return false
+			}
+		}
+	}
+	amount = RoundCredit(amount)
+	account.WelfareGranted = RoundCredit(account.WelfareGranted + amount)
+	if dedupeKey != "" {
+		account.WelfareDedupedKeys = append(account.WelfareDedupedKeys, dedupeKey)
+		if len(account.WelfareDedupedKeys) > 30 {
+			account.WelfareDedupedKeys = account.WelfareDedupedKeys[len(account.WelfareDedupedKeys)-30:]
+		}
+	}
+	account.Entries = append(account.Entries, CreditHistoryEntry{
+		Time: shared.NowCSTString(), Type: kind, Amount: amount,
+		Balance: account.LastRemain, Used: account.LastUsed, Note: note,
+	})
+	if len(account.Entries) > creditHistoryLimit {
+		account.Entries = account.Entries[len(account.Entries)-creditHistoryLimit:]
+	}
+	if pending {
+		account.PendingGrantCredit = RoundCredit(account.PendingGrantCredit + amount)
+	}
+	return true
+}
+
+// newlyGrantedActivePackages returns daily_active_reward packages that were
+// not present in the previous snapshot. Their arrival is the server-side grant
+// of the intl daily-activity reward (the plugin's report only lights the day;
+// the credit package lands the next day), so the ledger records it as a typed
+// 每日活跃奖励 row with the real package size (30 historically, 25 after the
+// upstream change — never hardcoded).
+func newlyGrantedActivePackages(prev, cur []map[string]any) []map[string]any {
+	seen := make(map[string]bool, len(prev))
+	for _, p := range prev {
+		seen[packageIdentityKey(p)] = true
+	}
+	out := make([]map[string]any, 0)
+	for _, p := range cur {
+		src := strings.ToLower(strings.TrimSpace(shared.Str(p["grant_source"])))
+		if src == "" {
+			src = strings.ToLower(strings.TrimSpace(shared.Str(p["grantSource"])))
+		}
+		if src != "daily_active_reward" {
+			continue
+		}
+		k := packageIdentityKey(p)
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, p)
+	}
+	return out
+}
+
 // RecordCreditSnapshot diffs the latest balance against the last observed one
 // and appends consume/grant ledger entries. Returns true when the persisted
 // ledger changed (new entry or changed baseline), so callers can know whether
@@ -274,13 +354,37 @@ func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, u
 		account.Entries = append(account.Entries, CreditHistoryEntry{Time: now, Type: "consume", Amount: -RoundCredit(consumed), Balance: remain, Used: used, Note: "积分消耗"})
 		changed = true
 	}
+	// The intl daily-activity reward lands as a daily_active_reward package (the
+	// plugin's report only lights the day; the package is granted the next day).
+	// Record each newly-appeared package as a typed 每日活跃奖励 row using its
+	// real size (30 historically, 25 after the upstream change — never
+	// hardcoded). This runs independently of the balance-rise branch so a
+	// simultaneous consume cannot hide the grant.
+	activePkgs := newlyGrantedActivePackages(account.Packages, packages)
+	if len(activePkgs) > 0 {
+		for _, p := range activePkgs {
+			amt := RoundCredit(shared.ToFloat(p["size"]))
+			if amt <= 0 {
+				continue
+			}
+			key := "daily_active:" + packageIdentityKey(p)
+			if appendTypedGrantLocked(&account, amt, "daily", "每日活跃奖励", key, false) {
+				changed = true
+			}
+		}
+	}
 	if deltaRemain > 0.0001 && deltaUsed <= 0.0001 {
 		grant := RoundCredit(deltaRemain)
-		if collapseTransientReversal(&account, now, remain, used, grant) {
+		flapped := collapseTransientReversal(&account, now, remain, used, grant)
+		if flapped {
 			// Upstream flapped: the balance returned to its pre-consume value, so
 			// the consume row recorded moments ago was a provisional/rolled-back
 			// charge. Drop that row instead of keeping a consume + grant pair
 			// that double-counts today's consumption.
+			changed = true
+		} else if len(activePkgs) > 0 {
+			// The rise is the daily_active_reward package already recorded above;
+			// do not emit a second generic 积分增加 row.
 			changed = true
 		} else if account.PendingGrantCredit > 0.0001 {
 			// A typed grant (checkin/growth/travel) was already written for this
@@ -352,32 +456,26 @@ func AddWelfareGrantTypedDeduped(acc *core.Account, amount float64, kind, note, 
 	if !exists {
 		account = CreditHistoryAccount{UID: acc.UID, Label: acc.Nickname}
 	}
-	if dedupeKey != "" {
-		for _, k := range account.WelfareDedupedKeys {
-			if k == dedupeKey {
-				return false
+	if recordEntry {
+		if !appendTypedGrantLocked(&account, amount, kind, note, dedupeKey, true) {
+			return false
+		}
+	} else {
+		if dedupeKey != "" {
+			for _, k := range account.WelfareDedupedKeys {
+				if k == dedupeKey {
+					return false
+				}
 			}
 		}
-	}
-	amount = RoundCredit(amount)
-	account.WelfareGranted = RoundCredit(account.WelfareGranted + amount)
-	if dedupeKey != "" {
-		account.WelfareDedupedKeys = append(account.WelfareDedupedKeys, dedupeKey)
-		if len(account.WelfareDedupedKeys) > 30 {
-			account.WelfareDedupedKeys = account.WelfareDedupedKeys[len(account.WelfareDedupedKeys)-30:]
+		amount = RoundCredit(amount)
+		account.WelfareGranted = RoundCredit(account.WelfareGranted + amount)
+		if dedupeKey != "" {
+			account.WelfareDedupedKeys = append(account.WelfareDedupedKeys, dedupeKey)
+			if len(account.WelfareDedupedKeys) > 30 {
+				account.WelfareDedupedKeys = account.WelfareDedupedKeys[len(account.WelfareDedupedKeys)-30:]
+			}
 		}
-	}
-	if recordEntry {
-		account.Entries = append(account.Entries, CreditHistoryEntry{
-			Time: shared.NowCSTString(), Type: kind, Amount: amount,
-			Balance: account.LastRemain, Used: account.LastUsed, Note: note,
-		})
-		if len(account.Entries) > creditHistoryLimit {
-			account.Entries = account.Entries[len(account.Entries)-creditHistoryLimit:]
-		}
-		// The next snapshot will observe the same balance rise; remember this
-		// grant so it is not written a second time as a generic 积分增加 row.
-		account.PendingGrantCredit = RoundCredit(account.PendingGrantCredit + amount)
 	}
 	st.Accounts[key] = account
 	SaveCreditHistory(st)

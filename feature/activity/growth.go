@@ -955,7 +955,7 @@ func HandleDailyBonus(body []byte) internal.ManagementResponse {
 		if dv := internal.ActivityView(acc, e.AuthIndex); dv != nil {
 			if lit, _ := dv["lit"].(bool); lit {
 				already++
-				results = append(results, map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "status": "already"})
+				results = append(results, map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "status": "already", "daily": dv})
 				continue
 			}
 		}
@@ -978,6 +978,13 @@ func HandleDailyBonus(body []byte) internal.ManagementResponse {
 			internal.Info.Invalidate(acc)
 			invalidateGrowthCache(e.AuthIndex)
 			reported++
+			// Re-read the account so ActivityView sees the freshly persisted
+			// activity_history and the latest cached reward size.
+			if e2, a2, aerr2 := internal.FindAccountEntry(e.AuthIndex); aerr2 == nil && a2 != nil {
+				if dv := internal.ActivityView(a2, e2.AuthIndex); dv != nil {
+					row["daily"] = dv
+				}
+			}
 		}
 		results = append(results, row)
 	}
@@ -1007,14 +1014,19 @@ func intlDailyActivity(acc *core.Account, authIndex string) error {
 	if acc == nil {
 		return fmt.Errorf("nil account")
 	}
-	ctx, cancel := internal.ReqCtx()
-	defer cancel()
+	// Refresh an about-to-expire access token before the chat/report calls;
+	// activity paths do not go through the executor's proactive-refresh lane.
+	if fresh := internal.EnsureFreshCredential(core.Dispatch(core.ProviderWBIntl), acc, authIndex); fresh != nil {
+		acc = fresh
+	}
 	c := core.Dispatch(core.ProviderWBIntl)
 
 	// Pick the cheapest model from the live catalogue. If the catalogue is
 	// unavailable, fall back to the report-only path (still lights the streak
 	// when the server accepts it).
-	models, merr := internal.Info.GetModels(ctx, acc)
+	mctx, mcancel := internal.ReqCtx()
+	models, merr := internal.Info.GetModels(mctx, acc)
+	mcancel()
 	model := ""
 	if merr == nil && len(models) > 0 {
 		model = internal.PickCheapestModel(models)
@@ -1031,13 +1043,17 @@ func intlDailyActivity(acc *core.Account, authIndex string) error {
 			if spec.Timeout <= 0 || spec.Timeout < 60*time.Second {
 				spec.Timeout = 60 * time.Second
 			}
+			// The spec timeout must drive the request context too; the shared
+			// default ReqCtx() is 30s and cancelled the 60s chat early.
+			cctx, ccancel := internal.ReqCtxFor(spec.Timeout)
 			// Read the response fully; a non-2xx still lets us attempt the report
 			// (the report is the thing that grants credits).
-			if _, status, derr := internal.Eng.Do(ctx, *spec); derr != nil {
+			if _, status, derr := internal.Eng.Do(cctx, *spec); derr != nil {
 				chatErr = derr
 			} else if status >= 400 {
 				chatErr = fmt.Errorf("daily chat http %d", status)
 			}
+			ccancel()
 		}
 	}
 

@@ -581,6 +581,7 @@ func IsWelfareGrantSource(src string) bool {
 	}
 	switch {
 	case s == "daily_checkin",
+		s == "daily_active_reward",
 		s == "growth_travel",
 		s == "lottery_draw",
 		strings.HasPrefix(s, "growth_task"):

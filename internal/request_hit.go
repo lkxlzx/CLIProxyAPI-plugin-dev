@@ -299,6 +299,9 @@ func creditPackageMaps(pkgs []core.CreditPackage) []map[string]any {
 		out = append(out, map[string]any{
 			"name": p.Name, "remain": p.Remain, "used": p.Used, "size": p.Size,
 			"days": p.Days, "cycle_end": p.CycleEnd, "expired": p.Expired,
+			"grant_source": p.GrantSource, "grantSource": p.GrantSource,
+			"cycle_start": p.CycleStart, "cycleStart": p.CycleStart,
+			"total_days": p.TotalDays, "totalDays": p.TotalDays,
 		})
 	}
 	return out

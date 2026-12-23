@@ -896,6 +896,11 @@ func packageMaps(pkgs []core.CreditPackage) []map[string]any {
 		out = append(out, map[string]any{
 			"name": p.Name, "remain": p.Remain, "used": p.Used, "size": p.Size,
 			"days": p.Days, "cycle_end": p.CycleEnd, "expired": p.Expired,
+			// Preserve the structured origin so the ledger can classify grants
+			// (daily_active_reward etc.) instead of emitting only generic rows.
+			"grant_source": p.GrantSource, "grantSource": p.GrantSource,
+			"cycle_start": p.CycleStart, "cycleStart": p.CycleStart,
+			"total_days": p.TotalDays, "totalDays": p.TotalDays,
 		})
 	}
 	return out

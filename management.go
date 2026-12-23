@@ -55,6 +55,7 @@ func managementRegistrationEnvelope() ([]byte, error) {
 		{Method: http.MethodGet, Path: "/plugins/accounts/credits", Description: "Account credits."},
 		{Method: http.MethodPost, Path: "/plugins/accounts/product", Description: "Set product."},
 		{Method: http.MethodGet, Path: "/plugins/accounts/detail", Description: "Account detail."},
+		{Method: http.MethodGet, Path: "/plugins/accounts/usage", Description: "Account credit usage flow (official ledger + grants)."},
 		{Method: http.MethodPost, Path: "/plugins/accounts/disabled", Description: "Enable/disable."},
 		{Method: http.MethodPost, Path: "/plugins/accounts/proxy", Description: "Set proxy."},
 		{Method: http.MethodPost, Path: "/plugins/accounts/test", Description: "Test credential."},
@@ -145,6 +146,8 @@ func dispatchManagement(method, path string, req internal.ManagementRequest) int
 		return account.HandleAccountProduct(req.Body)
 	case method == http.MethodGet && path == "/plugins/accounts/detail":
 		return account.HandleAccountDetail(internal.FirstQuery(req.Query, "auth_index"))
+	case method == http.MethodGet && path == "/plugins/accounts/usage":
+		return account.HandleAccountUsage(req.Query)
 	case method == http.MethodPost && path == "/plugins/accounts/disabled":
 		return account.HandleAccountDisabled(req.Body)
 	case method == http.MethodPost && path == "/plugins/accounts/proxy":

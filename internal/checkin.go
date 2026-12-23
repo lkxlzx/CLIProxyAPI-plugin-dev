@@ -637,6 +637,7 @@ func ActivityView(acc *core.Account, authIndex string) map[string]any {
 		}
 	}
 	sort.Strings(litDays)
+	reward := dailyActiveRewardCredits(acc)
 	return map[string]any{
 		"supported":      true,
 		"lit":            lit,
@@ -644,7 +645,48 @@ func ActivityView(acc *core.Account, authIndex string) map[string]any {
 		"streak":         streak,
 		"lit_days":       litDays,
 		"last_lit":       lastLit,
-		"reward_credits": 30,
+		"reward_credits": reward,
 		"recent_days":    recent,
 	}
+}
+
+// dailyActiveRewardDefault is the fallback reward shown before the first
+// daily_active_reward package is observed. Upstream changed the intl daily
+// activity reward from 30 to 25 credits (operator-verified 2026-12-23); the
+// live package size always wins when available so the value tracks upstream.
+const dailyActiveRewardDefault = 25
+
+// dailyActiveRewardCredits resolves the intl daily-activity reward size from
+// the most recent daily_active_reward package in the cached credit snapshot.
+// Reads the cache only (no upstream call) so ActivityView stays cheap.
+func dailyActiveRewardCredits(acc *core.Account) float64 {
+	if acc == nil {
+		return dailyActiveRewardDefault
+	}
+	cr, err := Info.GetCachedCredits(acc)
+	if err != nil || cr == nil {
+		return dailyActiveRewardDefault
+	}
+	return dailyActiveRewardFromSnapshot(cr)
+}
+
+// dailyActiveRewardFromSnapshot extracts the latest daily_active_reward package
+// size from a credit snapshot, falling back to the default when none exists.
+func dailyActiveRewardFromSnapshot(cr *core.CreditSnapshot) float64 {
+	if cr == nil {
+		return dailyActiveRewardDefault
+	}
+	best := 0.0
+	for _, p := range cr.Packages {
+		if !strings.EqualFold(strings.TrimSpace(p.GrantSource), "daily_active_reward") {
+			continue
+		}
+		if p.Size > 0 && p.Size >= best {
+			best = p.Size
+		}
+	}
+	if best > 0 {
+		return best
+	}
+	return dailyActiveRewardDefault
 }

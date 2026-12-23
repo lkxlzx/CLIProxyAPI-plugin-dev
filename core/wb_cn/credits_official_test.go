@@ -74,7 +74,7 @@ func abs(v float64) float64 {
 
 // TestGrantSourceClassification pins the welfare origins observed on the wire.
 func TestGrantSourceClassification(t *testing.T) {
-	welfare := []string{"daily_checkin", "growth_travel", "lottery_draw",
+	welfare := []string{"daily_checkin", "daily_active_reward", "growth_travel", "lottery_draw",
 		"growth_task_Sequential_Tasks_2", "GROWTH_TRAVEL"}
 	paid := []string{"", "subscribe", "purchase", "plan_base"}
 

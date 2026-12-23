@@ -20,28 +20,45 @@ import (
 const billingReportPath = "/v2/report"
 
 // intlChatEvent mirrors the client chat_request_send telemetry event. Field set
-// matches what the upstream validates; userId is mandatory.
+// matches the 2026-12-10/11 INTL capture; userId is mandatory. Keep the capture's
+// model id/name pair (deepseek-v4.1-flash / Deepseek-V4.1-Flash) — a fabricated
+// model name is a risk-control signal.
 type intlChatEvent struct {
-	EventCode            string `json:"eventCode"`
-	Timestamp            int64  `json:"timestamp"`
-	ReportDelay          int    `json:"reportDelay"`
-	Mode                 string `json:"mode"`
-	ConversationID       string `json:"conversationId"`
-	RequestID            string `json:"requestId"`
-	InputLength          int    `json:"inputLength"`
-	RequestModelID       string `json:"requestModelId"`
-	RequestModelName     string `json:"requestModelName"`
-	IsPlan               bool   `json:"isPlan"`
-	AgentName            string `json:"agentName"`
-	AgentType            string `json:"agentType"`
-	MentionContexts      []any  `json:"mentionContexts"`
-	KnowledgeID          []any  `json:"knowledgeId"`
-	KnowledgeName        []any  `json:"knowledgeName"`
-	PresentAt            int64  `json:"presentAt"`
-	TraceID              string `json:"traceId"`
-	RootRequestID        string `json:"rootRequestId"`
-	ParentConversationID string `json:"parentConversationId"`
-	UserID               string `json:"userId"`
+	EventCode             string `json:"eventCode"`
+	Timestamp             int64  `json:"timestamp"`
+	ReportDelay           int    `json:"reportDelay"`
+	Mode                  string `json:"mode"`
+	ConversationID        string `json:"conversationId"`
+	RequestID             string `json:"requestId"`
+	InputLength           int    `json:"inputLength"`
+	RequestModelID        string `json:"requestModelId"`
+	RequestModelName      string `json:"requestModelName"`
+	IsPlan                bool   `json:"isPlan"`
+	IsAutoExecuteTerminal bool   `json:"isAutoExecuteTerminal"`
+	IsAutoModify          bool   `json:"isAutoModify"`
+	CodebaseEnable        bool   `json:"codebaseEnable"`
+	IsMaxMode             bool   `json:"isMaxMode"`
+	MentionContexts       []any  `json:"mentionContexts"`
+	KnowledgeID           []any  `json:"knowledgeId"`
+	KnowledgeName         []any  `json:"knowledgeName"`
+	CodebaseID            string `json:"codebaseId"`
+	MentionContextCount   int    `json:"mentionContextCount"`
+	Command               string `json:"command"`
+	RecommendID           string `json:"recommendId"`
+	SkillID               string `json:"skillId"`
+	PresentAt             int64  `json:"presentAt"`
+	TraceID               string `json:"traceId"`
+	RootRequestID         string `json:"rootRequestId"`
+	ParentConversationID  string `json:"parentConversationId"`
+	AgentName             string `json:"agentName"`
+	AgentType             string `json:"agentType"`
+	VcsType               string `json:"vcsType"`
+	VcsRepo               string `json:"vcsRepo"`
+	VcsBranchName         string `json:"vcsBranchName"`
+	VcsRevID              string `json:"vcsRevId"`
+	BuddyID               string `json:"buddyId"`
+	BuddyName             string `json:"buddyName"`
+	UserID                string `json:"userId"`
 }
 
 func intlBucketKey(acc *core.Account) string { return "workbuddy|" + acc.UID }
@@ -56,13 +73,15 @@ func (Core) ReportActivitySpec(acc *core.Account) (*engine.RequestSpec, error) {
 	}
 	now := time.Now().UnixMilli()
 	convID := "wb-" + wbMessageID()
+	traceID := wbMessageID()
 	ev := intlChatEvent{
 		EventCode: "chat_request_send", Timestamp: now, Mode: "craft",
 		ConversationID: convID, RequestID: convID, InputLength: 12,
-		RequestModelID: "deepseek-v4-flash", RequestModelName: "DeepSeek V4 Flash",
+		RequestModelID: "deepseek-v4.1-flash", RequestModelName: "Deepseek-V4.1-Flash",
+		IsMaxMode:       true,
 		MentionContexts: []any{}, KnowledgeID: []any{}, KnowledgeName: []any{},
-		PresentAt: now, RootRequestID: convID, ParentConversationID: convID,
-		AgentName: "default", AgentType: "conversation", UserID: acc.UID,
+		PresentAt: now, TraceID: traceID, RootRequestID: convID, ParentConversationID: convID,
+		AgentName: "cli", AgentType: "main", VcsType: "unknown", UserID: acc.UID,
 	}
 	payload, _ := json.Marshal([]intlChatEvent{ev})
 	// chat_request_send is the client's chat telemetry event; the capture shows

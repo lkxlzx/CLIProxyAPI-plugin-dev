@@ -1125,7 +1125,7 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
     </div></div>
     <div class="activity-section" id="activityDaily"><div class="section-card">
       <div class="section-head">
-        <div><h2 class="section-title">每日任务</h2><div class="section-sub">WorkBuddy/CodeBuddy CN 签到 / WorkBuddy/CodeBuddy 每日活跃奖励（+30 积分，次日到账）· CodeArts 签到每日 100 积分</div></div>
+        <div><h2 class="section-title">每日任务</h2><div class="section-sub">WorkBuddy/CodeBuddy CN 签到 / WorkBuddy 国际版每日活跃奖励（次日到账）· CodeArts 签到每日 100 积分</div></div>
         <div class="section-tools">
           <button class="btn small" id="dailyAllBtn">点亮全部 WorkBuddy/CodeBuddy</button>
           <button class="btn small" id="checkinAllBtn">签到全部 WorkBuddy/CodeBuddy CN</button>
@@ -1413,7 +1413,7 @@ function applyUiSummary(sum) {
   return true;
 }
 
-const state = { realm: "all", status: "all", plan: "all", quota: "all", search: "", sort: "recent", sortDir: "desc", tab: "accounts", accountView: "table", page: 1, pageSize: 10, activityPageSize: 10, schedPage: 1, schedPageSize: 10, schedSortKey: "priority", schedSortDir: "desc", growthAccountId: "", growthHydrated: {}, accountModalId: "", accountModalShowZeroPackages: false, creditExpanded: {} };
+const state = { realm: "all", status: "all", plan: "all", quota: "all", search: "", sort: "recent", sortDir: "desc", tab: "accounts", accountView: "table", page: 1, pageSize: 10, activityPageSize: 10, schedPage: 1, schedPageSize: 10, schedSortKey: "priority", schedSortDir: "desc", growthAccountId: "", growthHydrated: {}, accountModalId: "", accountModalShowZeroPackages: false, creditExpanded: {}, usageFlow: { accountId: "", range: "7d", loading: false, loaded: false, items: [], source: "", error: "" } };
 const activityPages = { credits: 1, daily: 1, growth: 1, auto: 1, health: 1 };
 const money = (v) => Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 // Decorative background wave for summary cards (reused from CPAMP summary-card chart)
@@ -2595,7 +2595,7 @@ function renderPlans() {
         <div><div class="k">保护价格</div><div class="v">${a.plan.protectedPrice ? "是" : "否"}</div></div>
       </div>
       <ul class="plan-features">
-        <li>${a.region === "cn" ? "支持每日签到" : "每日活跃奖励 +30 积分"}</li>
+        <li>${a.region === "cn" ? "支持每日签到" : `每日活跃奖励 +${Number(a.daily && a.daily.reward) || 25} 积分`}</li>
         <li>${a.plan.paid ? "完整模型目录" : "基础模型目录"}</li>
         <li>积分池 ${money(a.credits.size)}</li>
       </ul>
@@ -2961,16 +2961,102 @@ function amPackageTable(a) {
   return `${toggle}<div class="am-table-scroll"><table class="am-credit-table am-pkg-table"><thead><tr><th>积分包</th><th>余额 / 总额</th><th>已用</th><th>周期至</th><th>到期</th></tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
+function amUsageFlowEntries(a) {
+  const flow = state.usageFlow;
+  if (flow && flow.accountId === a.id && flow.loaded && Array.isArray(flow.items) && flow.items.length) {
+    return { entries: flow.items, source: flow.source || "official" };
+  }
+  const local = (Array.isArray(a.creditHistory) ? a.creditHistory : []).slice().reverse();
+  return { entries: local, source: "local" };
+}
+
 function amCreditHistoryTable(a) {
-  const entries = Array.isArray(a.creditHistory) ? a.creditHistory : [];
-  if (!entries.length) return '<div class="am-empty">暂无积分流水数据</div>';
-  const typeLabel = { snapshot: "初始快照", grant: "积分增加", consume: "积分消耗", checkin: "签到奖励", daily: "每日活跃", growth: "成长任务", travel: "猫猫旅行" };
-  return `<table class="am-credit-table"><thead><tr><th>时间</th><th>类型</th><th>说明</th><th>积分变动</th><th>余额</th></tr></thead><tbody>${entries.slice().reverse().map((entry) => {
+  const flow = state.usageFlow || {};
+  if (flow.accountId === a.id && flow.loading && !flow.loaded) {
+    return '<div class="am-empty">正在加载官方积分流水…</div>';
+  }
+  const { entries, source } = amUsageFlowEntries(a);
+  if (!entries.length) {
+    if (flow.accountId === a.id && flow.loaded && flow.error) {
+      return `<div class="am-empty">官方流水加载失败：${amEscape(flow.error)}</div>`;
+    }
+    return '<div class="am-empty">暂无积分流水数据</div>';
+  }
+  const typeLabel = { snapshot: "初始快照", grant: "积分增加", consume: "积分消耗", free: "免费请求", checkin: "签到奖励", daily: "每日活跃", growth: "成长任务", travel: "猫猫旅行", lottery: "连登抽奖" };
+  return `<div class="am-usage-meta" style="padding:8px 16px;color:var(--am-text-muted);font-size:11px">数据来源：${source === "official" ? "官方消耗明细 + 官方积分包" : "本地记录"} · 共 ${entries.length} 条</div><table class="am-credit-table"><thead><tr><th>时间</th><th>类型</th><th>说明</th><th>积分变动</th><th>余额</th></tr></thead><tbody>${entries.map((entry) => {
     const amount = Number(entry.amount) || 0;
     const amountText = amount > 0 ? "+" + amount.toFixed(2) : amount < 0 ? amount.toFixed(2) : "0.00";
     const color = amount > 0 ? "var(--am-green)" : (amount < 0 ? "var(--am-danger)" : "var(--am-text-muted)");
-    return `<tr><td>${amEscape(entry.time || "—")}</td><td>${amEscape(typeLabel[entry.type] || entry.type || "记录")}</td><td>${amEscape(entry.note || "—")}</td><td style="color:${color};font-weight:700">${amountText}</td><td>${money(entry.balance || 0)}</td></tr>`;
+    const balance = entry.has_balance ? money(entry.balance || 0) : "—";
+    const note = entry.note || entry.model || "—";
+    return `<tr><td>${amEscape(entry.time || "—")}</td><td>${amEscape(typeLabel[entry.type] || entry.type || "记录")}</td><td>${amEscape(note)}</td><td style="color:${color};font-weight:700">${amountText}</td><td>${balance}</td></tr>`;
   }).join("")}</tbody></table>`;
+}
+
+function amRerenderAccountModal(id) {
+  if (state.accountModalId !== id) return;
+  const body = document.getElementById("accountModalBody");
+  const account = accounts.find((item) => item.id === id);
+  const active = document.querySelector("#accountModalBody .am-panel.active");
+  const activeTab = active ? active.dataset.amPanel : "credits";
+  if (body && account) {
+    body.innerHTML = renderAccountModalPanels(account);
+    setAccountModalTab(activeTab);
+  }
+}
+
+async function hydrateAccountUsage(id, range) {
+  const flow = state.usageFlow;
+  const nextRange = range || flow.range || "7d";
+  flow.accountId = id;
+  flow.range = nextRange;
+  flow.loading = true;
+  flow.error = "";
+  if (state.accountModalId === id) amRerenderAccountModal(id);
+  try {
+    const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(nextRange)}`;
+    const response = await managementFetch(url, { credentials: "same-origin" });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
+    if (state.usageFlow.accountId !== id || state.usageFlow.range !== nextRange) return;
+    flow.items = Array.isArray(data.items) ? data.items : [];
+    flow.source = data.source || "official";
+    flow.loaded = true;
+  } catch (err) {
+    if (state.usageFlow.accountId === id && state.usageFlow.range === nextRange) {
+      flow.items = [];
+      flow.source = "local";
+      flow.loaded = true;
+      flow.error = String(err && err.message ? err.message : err);
+    }
+  } finally {
+    if (state.usageFlow.accountId === id && state.usageFlow.range === nextRange) {
+      flow.loading = false;
+      if (state.accountModalId === id) amRerenderAccountModal(id);
+    }
+  }
+}
+
+async function exportAccountUsage(id) {
+  const flow = state.usageFlow || {};
+  const range = flow.accountId === id && flow.range ? flow.range : "7d";
+  try {
+    const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(range)}&format=csv`;
+    const response = await managementFetch(url, { credentials: "same-origin" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const blob = await response.blob();
+    const link = document.createElement("a");
+    const account = accounts.find((item) => item.id === id);
+    link.href = URL.createObjectURL(blob);
+    link.download = `credit-usage-${(account && account.nickname) || id}-${range}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    toast("已导出", "积分流水 CSV 已下载");
+  } catch (err) {
+    toast("导出失败", String(err && err.message ? err.message : err), "err");
+  }
 }
 
 function amDailyCard(a) {
@@ -3109,13 +3195,16 @@ function renderAccountModalPanels(a) {
       ${amDailyCard(a)}
     </div>
     <div class="am-card" style="margin-top:14px"><div class="am-card-head"><div><h3 class="am-card-title">积分包明细</h3><div class="am-card-sub">WorkBuddy 积分余额与消耗</div></div><span class="badge badge-plan">${amEscape(a.plan.name)} · ${(a.credits.packages || []).length} 个</span></div><div class="am-card-body" style="padding:0">${amPackageTable(a)}</div></div>
-    <div class="am-card" style="margin-top:14px"><div class="am-card-head"><div><h3 class="am-card-title">积分流水</h3><div class="am-card-sub">余额变动与操作记录 · 本地记录</div></div><button class="btn small">导出</button></div><div class="am-card-body" style="padding:0">${amCreditHistoryTable(a)}</div></div>
+    <div class="am-card" style="margin-top:14px"><div class="am-card-head"><div><h3 class="am-card-title">积分流水</h3><div class="am-card-sub">官方消耗明细 + 签到/活跃获取积分</div></div><div style="display:flex;gap:6px;align-items:center">${["today", "7d", "30d"].map((r) => `<button class="btn small${((state.usageFlow && state.usageFlow.accountId === a.id && state.usageFlow.range === r) || (!(state.usageFlow && state.usageFlow.accountId === a.id && state.usageFlow.range) && r === "7d")) ? " primary" : ""}" type="button" data-am-usage-range="${r}">${r === "today" ? "今天" : r === "7d" ? "7天" : "30天"}</button>`).join("")}<button class="btn small" type="button" data-am-usage-export="${amEscape(a.id)}">导出</button></div></div><div class="am-card-body" style="padding:0">${amCreditHistoryTable(a)}</div></div>
   </section>`;
 }
 
 function setAccountModalTab(tab) {
   document.querySelectorAll("#accountModalTabs .am-tab").forEach((button) => button.classList.toggle("active", button.dataset.amTab === tab));
   document.querySelectorAll("#accountModalBody .am-panel").forEach((panel) => panel.classList.toggle("active", panel.dataset.amPanel === tab));
+  if (tab === "credits" && state.accountModalId && state.usageFlow && (!state.usageFlow.loaded || state.usageFlow.accountId !== state.accountModalId)) {
+    hydrateAccountUsage(state.accountModalId, state.usageFlow.range || "7d");
+  }
 }
 
 function openAccountModal(id) {
@@ -3144,8 +3233,12 @@ function openAccountModal(id) {
   disableButton.textContent = a.disabled ? "启用账号" : "禁用账号";
   disableButton.dataset.amDisable = a.id;
   setAccountModalTab("overview");
+  if (!state.usageFlow || state.usageFlow.accountId !== id) {
+    state.usageFlow = { accountId: id, range: "7d", loading: false, loaded: false, items: [], source: "", error: "" };
+  }
   modal.classList.add("open");
   modal.setAttribute("aria-hidden", "false");
+  hydrateAccountUsage(id, state.usageFlow.range || "7d");
 }
 
 function closeAccountModal() {
@@ -3908,9 +4001,12 @@ async function doDaily(id, force = false) {
       a.daily.lit = true;
       a.daily.streak = Number(a.daily.streak || 0) + 1;
       a.daily.lastLit = localDateString(new Date());
+      if (result.daily && Number(result.daily.reward_credits) > 0) {
+        a.daily.reward = Number(result.daily.reward_credits);
+      }
     }
     renderAll();
-    toast(result.status === "already" ? "今日活跃已点亮" : "今日活跃已上报", `${a.nickname} · +${Number(result.daily && result.daily.reward_credits) || 30} 积分次日到账`);
+    toast(result.status === "already" ? "今日活跃已点亮" : "今日活跃已上报", `${a.nickname} · +${Number(result.daily && result.daily.reward_credits) || Number(a.daily && a.daily.reward) || 25} 积分次日到账`);
   } catch (err) {
     toast("点亮失败", err && err.message ? err.message : String(err));
   }
@@ -4009,6 +4105,17 @@ document.getElementById("accountModalBody").addEventListener("click", async (e) 
   const goto = e.target.closest("[data-am-goto]");
   if (goto) {
     setAccountModalTab(goto.dataset.amGoto);
+    return;
+  }
+  const usageRange = e.target.closest("[data-am-usage-range]");
+  if (usageRange) {
+    const range = usageRange.dataset.amUsageRange;
+    if (state.accountModalId) hydrateAccountUsage(state.accountModalId, range);
+    return;
+  }
+  const usageExport = e.target.closest("[data-am-usage-export]");
+  if (usageExport) {
+    exportAccountUsage(usageExport.dataset.amUsageExport);
     return;
   }
   const toggleZero = e.target.closest("[data-am-toggle-zero-packages]");
@@ -5127,7 +5234,7 @@ function mapAccountItem(item, prev) {
       // Prefer the backend's explicit streak; fall back to lit_days length.
       streak: Number(daily.streak) || (Array.isArray(daily.lit_days) ? daily.lit_days.length : 0),
       lastLit: daily.last_lit || "",
-      reward: Number(daily.reward_credits) || 30,
+      reward: Number(daily.reward_credits) || 25,
       recent: Array.isArray(daily.recent_days) ? daily.recent_days : []
     } : undefined,
     growth: null,
@@ -5618,7 +5725,7 @@ async function syncAccountCredits() {
           // Prefer backend explicit streak; fall back to counting recent true days.
           streak: Number(item.daily.streak) || (Array.isArray(item.daily.recent_days) ? item.daily.recent_days.filter(Boolean).length : (Number(prevDaily.streak) || 0)),
           lastLit: item.daily.last_lit || prevDaily.lastLit || "",
-          reward: Number(item.daily.reward_credits) || prevDaily.reward || 30,
+          reward: Number(item.daily.reward_credits) || prevDaily.reward || 25,
           recent: Array.isArray(item.daily.recent_days) ? item.daily.recent_days.map(Boolean) : (prevDaily.recent || [])
         };
         if (JSON.stringify(nextDaily) !== JSON.stringify(account.daily)) {
