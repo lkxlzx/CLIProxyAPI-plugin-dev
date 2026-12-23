@@ -964,7 +964,7 @@ func HandleDailyBonus(body []byte) internal.ManagementResponse {
 		if acc.Provider != core.ProviderWBCN {
 			continue
 		}
-		errRun := reportActivity(acc)
+		errRun := cnDailyActivity(acc, e.AuthIndex)
 		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "status": "ok"}
 		if errRun != nil {
 			row["status"] = "failed"
@@ -980,6 +980,63 @@ func HandleDailyBonus(body []byte) internal.ManagementResponse {
 	return internal.JSONResp(http.StatusOK, map[string]any{
 		"ok": true, "reported": reported, "already": already, "failed": failed, "results": results,
 	})
+}
+
+// cnDailyActivity runs the CN daily-activity flow: ONE real model request on
+// the cheapest model (the desktop client's chat carries the growthEvent that
+// lights the consecutive-login streak), followed by the client's /v2/report
+// telemetry. A bare report without a model request does NOT count as activity
+// upstream, which is why accounts whose schedule skipped this action stayed at
+// 0 streak days.
+func cnDailyActivity(acc *core.Account, authIndex string) error {
+	if acc == nil {
+		return fmt.Errorf("nil account")
+	}
+	if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, authIndex); fresh != nil {
+		acc = fresh
+	}
+	c := wb_cn.Core{}
+	mctx, mcancel := internal.ReqCtx()
+	models, merr := internal.Info.GetModels(mctx, acc)
+	mcancel()
+	if merr != nil {
+		return fmt.Errorf("models unavailable: %v", merr)
+	}
+	if len(models) == 0 {
+		return fmt.Errorf("models unavailable: empty catalogue")
+	}
+	model := internal.PickCheapestModel(models)
+	if model == "" {
+		return fmt.Errorf("models unavailable: no concrete model")
+	}
+	chatBody := []byte(`{"messages":[{"role":"user","content":"Hi"}],"max_tokens":10,"reasoning_effort":"none"}`)
+	acc.Models = models
+	spec, serr := c.SpecChat(acc, chatBody, model, false)
+	if serr != nil {
+		return fmt.Errorf("daily chat: %w", serr)
+	}
+	if spec.Timeout <= 0 || spec.Timeout < 60*time.Second {
+		spec.Timeout = 60 * time.Second
+	}
+	cctx, ccancel := internal.ReqCtxFor(spec.Timeout)
+	body, status, derr := internal.Eng.Do(cctx, *spec)
+	ccancel()
+	if derr != nil {
+		return fmt.Errorf("daily chat: %w", derr)
+	}
+	if status >= 400 {
+		return fmt.Errorf("daily chat http %d", status)
+	}
+	if strings.TrimSpace(string(body)) == "" {
+		return fmt.Errorf("daily chat: empty response")
+	}
+	// The chat is the activity evidence; the report mirrors the desktop
+	// telemetry. A report failure after a successful chat is still surfaced so
+	// the operator knows the verification call did not land.
+	if rerr := reportActivity(acc); rerr != nil {
+		return fmt.Errorf("daily report: %w", rerr)
+	}
+	return nil
 }
 
 // reportActivity posts one chat_request_send event to the billing domain.

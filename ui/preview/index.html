@@ -5319,7 +5319,7 @@ function mapAccountItem(item, prev) {
     growth: null,
     // Preserve an already-hydrated schedule: mapAccountItem is called on every
     // list rebuild, so defaulting here unconditionally reset the row to 09:00.
-    autoClaim: (prev && prev.autoClaim) || { enabled: false, time: "09:00", intervalSeconds: 1, actions: region === "cn" ? "Buddy 签到 / 成长任务 / 猫猫旅行 / 连登抽奖 / Buddy 盲盒" : "每日签到", next: "未启用", last: "—" },
+    autoClaim: (prev && prev.autoClaim) || { enabled: false, time: "09:00", intervalSeconds: 1, actions: region === "cn" ? "Buddy 签到 / 每日活跃奖励 / 成长任务 / 猫猫旅行 / 连登抽奖 / Buddy 盲盒" : "每日签到", next: "未启用", last: "—" },
     note: item.note || "",
     priority: Number(item.priority) || 0,
     weight: Number(item.weight) || 0,
@@ -5880,7 +5880,7 @@ async function hydrateAutoClaim() {
       if (item.configured === false && account.autoClaim && account.autoClaim.configured !== false) return;
       const actions = Array.isArray(item.actions) && item.actions.length
         ? item.actions.map(autoActionLabel).join(" / ")
-        : (account.region === "cn" ? "Buddy 签到 / 成长任务 / 猫猫旅行 / 连登抽奖 / Buddy 盲盒" : "每日活跃奖励");
+        : (account.region === "cn" ? "Buddy 签到 / 每日活跃奖励 / 成长任务 / 猫猫旅行 / 连登抽奖 / Buddy 盲盒" : "每日签到");
       account.autoClaim = {
         enabled: !!item.enabled,
         time: item.time || "09:00",

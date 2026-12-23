@@ -131,7 +131,7 @@ func normalizeAutoClaimInterval(v int) (int, error) {
 func defaultAutoActions(prov core.Provider) []string {
 	switch prov {
 	case core.ProviderWBCN:
-		return []string{"checkin", "growth_tasks", "travel", "streak_lottery", "buddy_open"}
+		return []string{"checkin", "daily_bonus", "growth_tasks", "travel", "streak_lottery", "buddy_open"}
 	case core.ProviderCodeArts:
 		// CodeArts supports daily check-in (delivery→claim) but has no WB growth
 		// center; "daily_bonus" targets a WB-only billing endpoint so it would be
@@ -406,15 +406,16 @@ func runAutoClaimForAccount(acc *core.Account, authIndex string, cfg autoClaimCo
 				parts = append(parts, msg)
 			}
 		case "daily_bonus":
-			// CN daily chat-activity report (intl uses check-in instead).
-			berr := reportActivity(acc)
+			// CN: one real model request + report (the model request is what
+			// the server counts as daily activity / consecutive login).
+			berr := cnDailyActivity(acc, authIndex)
 			if berr != nil {
 				if firstErr == nil {
 					firstErr = berr
 				}
-				parts = append(parts, "每日活跃上报失败")
+				parts = append(parts, "每日活跃失败")
 			} else {
-				parts = append(parts, "每日活跃上报成功")
+				parts = append(parts, "每日活跃成功")
 			}
 		}
 	}

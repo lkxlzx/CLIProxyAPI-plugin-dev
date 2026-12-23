@@ -425,7 +425,7 @@ func (Core) ReportActivitySpec(acc *core.Account) (*engine.RequestSpec, error) {
 	ev := growthChatEvent{
 		EventCode: "chat_request_send", Timestamp: now, Mode: "craft",
 		ConversationID: convID, RequestID: convID, InputLength: 12,
-		RequestModelID: "deepseek-v4-flash", RequestModelName: "DeepSeek V4 Flash",
+		RequestModelID: "deepseek-v4.1-flash", RequestModelName: "DeepSeek-V4.1-Flash",
 		MentionContexts: []any{}, KnowledgeID: []any{}, KnowledgeName: []any{},
 		PresentAt: now, RootRequestID: convID, ParentConversationID: convID,
 		AgentName: "default", AgentType: "conversation", UserID: acc.UID,
