@@ -309,6 +309,11 @@ func runAutoClaimForAccount(acc *core.Account, authIndex string, cfg autoClaimCo
 	if acc == nil {
 		return "", fmt.Errorf("nil account")
 	}
+	// Manual RunNow may target a disabled account whose token the background
+	// ticker never refreshes; pre-refresh before running the action chain.
+	if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, authIndex); fresh != nil {
+		acc = fresh
+	}
 	region := internal.ProviderRegion(acc.Provider)
 	actions := cfg.Actions
 	if len(actions) == 0 {

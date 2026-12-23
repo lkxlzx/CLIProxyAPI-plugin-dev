@@ -477,16 +477,13 @@ func HandleGrowthTaskRun(body []byte) internal.ManagementResponse {
 	}
 	results := make([]map[string]any, 0)
 	var total int64
-	for _, e := range files {
-		if req.AuthIndex != "" && req.AuthIndex != "all" && e.AuthIndex != req.AuthIndex {
-			continue
-		}
-		if e.Disabled {
-			continue
-		}
+	for _, e := range manualGrowthEntries(files, req.AuthIndex) {
 		acc, aerr := internal.AccountFromEntry(e)
 		if aerr != nil || acc == nil || acc.Provider != core.ProviderWBCN {
 			continue
+		}
+		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
+			acc = fresh
 		}
 		earned, logs, errRun := runGrowthTaskAutomation(acc, claim)
 		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "logs": logs, "credit_added": earned}
@@ -548,6 +545,23 @@ func HandleGrowthTaskClaim(body []byte) internal.ManagementResponse {
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "credit": r.Credit, "energy": r.Energy})
 }
 
+// manualGrowthEntries selects the auth entries a manual growth trigger targets.
+// Manual triggers (single account or batch "all") include disabled accounts —
+// disabling only stops CPA routing and background tickers; the operator may
+// still drive an account by hand. Background tickers keep their own Disabled
+// skip.
+func manualGrowthEntries(files []hostauth.HostAuthEntry, authIndex string) []hostauth.HostAuthEntry {
+	authIndex = strings.TrimSpace(authIndex)
+	out := make([]hostauth.HostAuthEntry, 0, len(files))
+	for _, e := range files {
+		if authIndex != "" && authIndex != "all" && e.AuthIndex != authIndex {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 // --- travel ----------------------------------------------------------------
 
 func HandleGrowthTravel(body []byte) internal.ManagementResponse {
@@ -560,13 +574,13 @@ func HandleGrowthTravel(body []byte) internal.ManagementResponse {
 		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error()})
 	}
 	results := []map[string]any{}
-	for _, e := range files {
-		if req.AuthIndex != "" && req.AuthIndex != "all" && e.AuthIndex != req.AuthIndex {
-			continue
-		}
+	for _, e := range manualGrowthEntries(files, req.AuthIndex) {
 		acc, aerr := internal.AccountFromEntry(e)
 		if aerr != nil || acc == nil || acc.Provider != core.ProviderWBCN {
 			continue
+		}
+		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
+			acc = fresh
 		}
 		msg, errRun := runAutoTravel(acc, e.AuthIndex)
 		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "msg": msg}
@@ -785,13 +799,13 @@ func HandleGrowthStreak(body []byte) internal.ManagementResponse {
 		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error()})
 	}
 	results := []map[string]any{}
-	for _, e := range files {
-		if req.AuthIndex != "" && req.AuthIndex != "all" && e.AuthIndex != req.AuthIndex {
-			continue
-		}
+	for _, e := range manualGrowthEntries(files, req.AuthIndex) {
 		acc, aerr := internal.AccountFromEntry(e)
 		if aerr != nil || acc == nil || acc.Provider != core.ProviderWBCN {
 			continue
+		}
+		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
+			acc = fresh
 		}
 		msg, errRun := runAutoStreakLottery(acc)
 		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "msg": msg}
@@ -935,16 +949,13 @@ func HandleDailyBonus(body []byte) internal.ManagementResponse {
 	}
 	results := []map[string]any{}
 	reported, already, failed := 0, 0, 0
-	for _, e := range files {
-		if req.AuthIndex != "" && req.AuthIndex != "all" && e.AuthIndex != req.AuthIndex {
-			continue
-		}
-		if e.Disabled {
-			continue
-		}
+	for _, e := range manualGrowthEntries(files, req.AuthIndex) {
 		acc, aerr := internal.AccountFromEntry(e)
 		if aerr != nil || acc == nil {
 			continue
+		}
+		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
+			acc = fresh
 		}
 		if wantRegion != "" && internal.ProviderRegion(acc.Provider) != wantRegion {
 			continue
@@ -1005,6 +1016,15 @@ func resolveGrowthAccount(authIndex string) (*core.Account, hostauth.HostAuthEnt
 				return nil, e, fmt.Errorf("not a CN account")
 			}
 			continue
+		}
+		// Refresh an about-to-expire token before acting. The background STS
+		// ticker skips disabled accounts, so a disabled account triggered
+		// manually would otherwise sign with an expired access token and fail
+		// upstream (the "猫猫旅行失败" report).
+		if authIndex != "" && authIndex != "all" {
+			if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
+				acc = fresh
+			}
 		}
 		return acc, e, nil
 	}

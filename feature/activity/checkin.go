@@ -59,9 +59,8 @@ func HandleCheckin(body []byte) internal.ManagementResponse {
 	total := 0.0
 	checked, already, failed := 0, 0, 0
 	for _, e := range files {
-		if e.Disabled {
-			continue
-		}
+		// Manual batch check-in also covers disabled accounts; only background
+		// tickers skip them.
 		acc, err := internal.AccountFromEntry(e)
 		if err != nil || acc == nil {
 			continue

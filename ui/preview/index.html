@@ -2146,9 +2146,9 @@ function syncGrowthBatchButtons(aggregate) {
   }
   // Batch-capable buttons stay clickable in aggregate mode.
   if (aggregate) {
-    setState(byId("growthTravelBtn"), true, "对全部启用国内账号批量执行");
-    setState(byId("growthStreakBtn"), true, "对全部启用国内账号批量执行");
-    setState(byId("growthNightBtn"), true, "对全部启用国内账号批量执行");
+    setState(byId("growthTravelBtn"), true, "对全部国内账号批量执行（含已禁用）");
+    setState(byId("growthStreakBtn"), true, "对全部国内账号批量执行（含已禁用）");
+    setState(byId("growthNightBtn"), true, "对全部国内账号批量执行（含已禁用）");
     return;
   }
 
@@ -2295,12 +2295,12 @@ function renderGrowth() {
     const pendingAll = activeCn.reduce((sum, x) => sum + (x.growth ? x.growth.tasks.filter((t) => !t.manual && !t.desktop && t.status !== "claimed" && Number(t.current) >= Number(t.target)).length : 0), 0);
     const energyAll = activeCn.reduce((sum, x) => sum + (x.growth ? Number(x.growth.energy) || 0 : 0), 0);
     stats.innerHTML = `
-      <div class="growth-stat"><div class="k">国内账号总数</div><div class="v accent">${allCnAccounts.length}</div><div class="s">可批量执行 ${activeCn.length} 个</div></div>
-      <div class="growth-stat"><div class="k">可批量任务</div><div class="v">猫猫旅行 · 连登管家 · 接取并领取</div><div class="s">作用于全部启用国内账号</div></div>
+      <div class="growth-stat"><div class="k">国内账号总数</div><div class="v accent">${allCnAccounts.length}</div><div class="s">批量执行 ${allCnAccounts.length} 个（含已禁用 ${allCnAccounts.length - activeCn.length}）</div></div>
+      <div class="growth-stat"><div class="k">可批量任务</div><div class="v">猫猫旅行 · 连登管家 · 接取并领取</div><div class="s">作用于全部国内账号（含已禁用）</div></div>
       <div class="growth-stat"><div class="k">所有账号待领奖</div><div class="v ${pendingAll ? "accent" : ""}">${pendingAll} 项</div><div class="s">可逐账号领取</div></div>
       <div class="growth-stat"><div class="k">成长能量合计</div><div class="v">${energyAll}</div><div class="s">盲盒需选具体账号</div></div>`;
-    document.getElementById("growthTaskSub").textContent = `全部国内账号 · 总计 ${allCnAccounts.length} 个，批量按钮一次作用于全部启用账号`;
-    body.innerHTML = `<tr><td colspan="7"><div class="empty-state"><strong>已选择「全部国内账号」</strong>点击上方「猫猫旅行 / 连登管家与抽奖 / 接取并领取任务」将对全部启用国内账号批量执行；「Buddy 盲盒」「签到」需在下拉中选具体账号后单独执行。</div></td></tr>`;
+    document.getElementById("growthTaskSub").textContent = `全部国内账号 · 总计 ${allCnAccounts.length} 个，批量按钮一次作用于全部国内账号（含已禁用）`;
+    body.innerHTML = `<tr><td colspan="7"><div class="empty-state"><strong>已选择「全部国内账号」</strong>点击上方「猫猫旅行 / 连登管家与抽奖 / 接取并领取任务」将对全部国内账号（含已禁用）批量执行；「Buddy 盲盒」「签到」需在下拉中选具体账号后单独执行。</div></td></tr>`;
     renderActivityPager("growth", { page: 1, pages: 1, start: 0, end: 0, total: 0 });
     syncGrowthBatchButtons(true);
     return;
