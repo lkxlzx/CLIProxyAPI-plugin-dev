@@ -99,3 +99,25 @@ func TestStoreTravelFromResponseUpdatesCacheFromDepart(t *testing.T) {
 		t.Fatalf("after claim cached view = %+v ok=%v", v, ok)
 	}
 }
+
+// TestTravelStateCacheDecaysRemaining proves a replayed cached snapshot never
+// reports a larger countdown than the time that has elapsed since capture.
+func TestTravelStateCacheDecaysRemaining(t *testing.T) {
+	const idx = "test-auth-travel-decay"
+	travelStateMu.Lock()
+	travelStateCache[idx] = travelCacheEntry{
+		view: wb_cn.TravelView{State: wb_cn.TravelStateTraveling, RemainingSeconds: 90},
+		at:   time.Now().Add(-3 * time.Second),
+	}
+	travelStateMu.Unlock()
+	v, _, ok := loadTravelState(idx)
+	if !ok {
+		t.Fatal("cached entry missing")
+	}
+	if v.RemainingSeconds > 87 {
+		t.Fatalf("remaining = %d, want <= 87 after 3s replay", v.RemainingSeconds)
+	}
+	if v.RemainingSeconds < 85 {
+		t.Fatalf("remaining = %d, decayed too far", v.RemainingSeconds)
+	}
+}

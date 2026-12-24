@@ -190,10 +190,12 @@ func DeriveTravelViewWithOffset(st *TravelStatus, nowLocal, offset int64) Travel
 		if remaining > 0 {
 			v.RemainingSeconds = remaining
 		} else {
-			// Elapsed locally while the server still says traveling: treat as
-			// arrived so the scheduler goes straight to the claim.
-			v.State = TravelStateArrived
-			v.CanClaim = true
+			// Local countdown reached zero while the server still reports
+			// traveling. Do NOT promote to arrived/CanClaim locally: only the
+			// server can confirm arrival. Keep state traveling with 0 remaining
+			// so the caller re-queries the status endpoint instead of claiming
+			// based on a client clock.
+			v.RemainingSeconds = 0
 		}
 	case TravelStateArrived:
 		v.CanClaim = true

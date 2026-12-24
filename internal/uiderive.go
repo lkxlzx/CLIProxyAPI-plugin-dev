@@ -70,7 +70,12 @@ func EffectiveStatus(view map[string]any) string {
 	if s := shared.Str(view["status"]); s == "error" {
 		return "error"
 	}
-	if lr := shared.Str(view["latest_request_status"]); lr == "error" || lr == "mixed" {
+	// Recent request failures that are NOT permanent credential loss must stay
+	// distinguishable: 429 (quota) is a transient limit, 4xx (failed) may be a
+	// request problem, and auth failures are surfaced separately in the health
+	// board. Treating every non-success as a hard "error" parked accounts
+	// forever after a single 429.
+	if lr := shared.Str(view["latest_request_status"]); lr == "error" || lr == "mixed" || lr == "auth" {
 		return "error"
 	}
 	if s := shared.Str(view["status"]); s == "pending" || s == "refreshing" {
@@ -260,6 +265,17 @@ func ExpirySummary(credits map[string]any) map[string]any {
 	return out
 }
 
+// creditsKnown reports whether the credits block carries an actual snapshot
+// (vs. a missing/unknown balance that defaults to 0).
+func creditsKnown(credits map[string]any) bool {
+	if credits == nil {
+		return false
+	}
+	_, hasRemain := credits["remain"]
+	_, hasSize := credits["size"]
+	return hasRemain && hasSize
+}
+
 // AccountUI builds the precomputed presentation fields for one account view.
 // The frontend reads these directly and performs no arithmetic.
 func AccountUI(view map[string]any) map[string]any {
@@ -279,9 +295,11 @@ func AccountUI(view map[string]any) map[string]any {
 	unlimited := shared.Truthy(credits["unlimited"]) || remain < 0 || size < 0
 
 	// quota risk / low flags (drive the quota filter and badge). Unlimited
-	// (sentinel -1) accounts are never low/at risk.
-	quotaRisk := !unlimited && (remain <= 0 || percent <= 0)
-	quotaLow := !unlimited && !quotaRisk && percent <= 20
+	// (sentinel -1) accounts and accounts with no credits snapshot (unknown)
+	// are never low/at risk — an unloaded row must not render as exhausted.
+	knownCredits := creditsKnown(credits)
+	quotaRisk := knownCredits && !unlimited && (remain <= 0 || percent <= 0)
+	quotaLow := knownCredits && !unlimited && !quotaRisk && percent <= 20
 
 	// expiry summary
 	exp := ExpirySummary(credits)
@@ -341,11 +359,57 @@ func AccountUI(view map[string]any) map[string]any {
 		"credits_used":        used,
 		"credits_size":        size,
 		"floor_active":        shared.ToFloat(view["credits_floor"]) > 0,
-		"floor_triggered":     shared.ToFloat(view["credits_floor"]) > 0 && remain <= shared.ToFloat(view["credits_floor"]),
+		// Match PrecheckCreditsFloor: remain <= floor trips (including 0 and
+		// overdrawn), but unlimited/unknown balances never trip. The old
+		// remain > 0 guard hid the "already at 0" case the executor rejects.
+		"floor_triggered": shared.ToFloat(view["credits_floor"]) > 0 && !unlimited && creditsKnown(credits) && remain <= shared.ToFloat(view["credits_floor"]),
+		// Scheduling eligibility mirrors the executor: disabled/error status or
+		// a triggered credits floor removes the account from routing.
+		"scheduling_eligible": eff == "active" && !(shared.ToFloat(view["credits_floor"]) > 0 && !unlimited && creditsKnown(credits) && remain <= shared.ToFloat(view["credits_floor"])),
 		"expiry_label":        schedExpiryLabel(exp),
 		"days_label":          schedDaysText(exp["nearest_days"], exp["nearest_known"]),
 		"health_result":       healthResult(eff, quotaRisk, quotaLow),
+		"recent_error":        recentRequestError(view),
 	}
+}
+
+// recentRequestError classifies the latest request outcome without conflating
+// it with scheduling eligibility or credential validity. Returns a stable code
+// and label; nil when the latest request was healthy or unknown.
+func recentRequestError(view map[string]any) map[string]any {
+	lr := shared.Str(view["latest_request_status"])
+	if lr == "" || lr == "ok" || lr == "success" {
+		return nil
+	}
+	msg := shared.Str(view["status_message"])
+	out := map[string]any{"status": lr, "message": msg}
+	switch lr {
+	case "auth":
+		out["kind"] = "auth"
+		out["label"] = "最近鉴权失败"
+		out["transient"] = false
+	case "quota":
+		out["kind"] = "quota"
+		out["label"] = "最近额度受限（429）"
+		out["transient"] = true
+	case "failed":
+		out["kind"] = "failed"
+		out["label"] = "最近请求失败"
+		out["transient"] = true
+	case "error":
+		out["kind"] = "error"
+		out["label"] = "最近上游错误"
+		out["transient"] = true
+	case "mixed":
+		out["kind"] = "mixed"
+		out["label"] = "最近请求部分失败"
+		out["transient"] = true
+	default:
+		out["kind"] = "other"
+		out["label"] = "最近请求异常"
+		out["transient"] = true
+	}
+	return out
 }
 
 // healthResult is the 健康巡检 result column {cls,text}.
@@ -710,8 +774,9 @@ func AccountCreditsUI(it map[string]any) map[string]any {
 	}
 	exp := ExpirySummary(credits)
 	unlimited := remain < 0 || size < 0
-	quotaRisk := !unlimited && (remain <= 0 || percent <= 0)
-	quotaLow := !unlimited && !quotaRisk && percent <= 20
+	known := it["remain"] != nil && it["size"] != nil
+	quotaRisk := known && !unlimited && (remain <= 0 || percent <= 0)
+	quotaLow := known && !unlimited && !quotaRisk && percent <= 20
 	return map[string]any{
 		"quota_risk":          quotaRisk,
 		"quota_low":           quotaLow,
@@ -776,11 +841,14 @@ func StatusUI(it map[string]any) map[string]any {
 	}
 	eff := EffectiveStatus(norm)
 	mixed := shared.Str(norm["latest_request_status"]) == "mixed"
+	eligible := !shared.Truthy(norm["disabled"]) && shared.Str(norm["status"]) != "error"
 	return map[string]any{
-		"effective_status": eff,
-		"status_text":      StatusText(eff, mixed),
-		"status_class":     statusBadgeClass(eff),
-		"status_pill":      statusPillClass(eff),
+		"effective_status":    eff,
+		"status_text":         StatusText(eff, mixed),
+		"status_class":        statusBadgeClass(eff),
+		"status_pill":         statusPillClass(eff),
+		"recent_error":        recentRequestError(norm),
+		"scheduling_eligible": eligible,
 	}
 }
 

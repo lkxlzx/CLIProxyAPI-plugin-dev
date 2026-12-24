@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
@@ -78,12 +77,14 @@ func HandleAccountsStatus() internal.ManagementResponse {
 			it["last_http_status"] = rs.HTTPStatus
 			it["last_message"] = rs.Message
 			it["last_request_at"] = rs.Time.Format("2006-01-02T15:04:05Z07:00")
+			it["last_error"] = rs.Message
 		} else if lastAt, hasAny := internal.LastRequestFromEntry(e); hasAny && lastAt != "" {
 			// Process restart: in-memory exact status is gone. Fall back to the
 			// host recent_requests bucket end (a single point in time), never the
 			// raw "HH:MM-HH:MM" bucket label.
 			it["last_request_at"] = lastAt
 		}
+		it["last_check_at"] = it["last_request_at"]
 		it["ui"] = internal.StatusUI(it)
 		items = append(items, it)
 	}
@@ -147,81 +148,16 @@ func HandleAccountTest(body []byte) internal.ManagementResponse {
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "auth_index": e.AuthIndex, "model": model,
 			"status": status, "message": "上游返回 " + itoaInt(status) + ": " + shared.Truncate(shared.RedactSecrets(string(out)), 200)})
 	}
-	reply := extractChatReply(out)
-	if reply == "" && !chatReplyNonEmpty(out) {
+	analysis := internal.AnalyzeChatResponse(out)
+	if !analysis.OK() {
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "auth_index": e.AuthIndex, "model": model,
 			"question": question, "message": "上游返回 200 但无有效回复"})
 	}
+	reply := analysis.Content
 	internal.RecordRequestStatus(e.AuthIndex, e.ID, "ok", status, "")
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "uid": sa.UID, "auth_index": e.AuthIndex,
 		"model": model, "question": question, "reply": reply,
 		"message": "测试成功（模型 " + model + " 已返回：" + shared.Truncate(reply, 120) + "）"})
-}
-
-// extractChatReply pulls the assistant text out of either a single chat.completion
-// JSON body or an SSE "data:" stream (some providers force stream:true). Returns
-// "" if it cannot find any content.
-func extractChatReply(out []byte) string {
-	t := strings.TrimSpace(string(out))
-	if t == "" {
-		return ""
-	}
-	// Single JSON object.
-	if t[0] == '{' {
-		return chatContentFromJSON([]byte(t))
-	}
-	// SSE stream: concatenate every chunk's choices[0].delta.content.
-	var b strings.Builder
-	for _, line := range strings.Split(t, "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(line[len("data:"):])
-		if payload == "" || payload == "[DONE]" {
-			continue
-		}
-		b.WriteString(chatDeltaFromJSON([]byte(payload)))
-	}
-	return strings.TrimSpace(b.String())
-}
-
-func chatContentFromJSON(raw []byte) string {
-	var v struct {
-		Choices []struct {
-			Message struct {
-				Content   string `json:"content"`
-				Reasoning string `json:"reasoning_content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if json.Unmarshal(raw, &v) == nil && len(v.Choices) > 0 {
-		m := v.Choices[0].Message
-		if c := strings.TrimSpace(m.Content); c != "" {
-			return c
-		}
-		return strings.TrimSpace(m.Reasoning) // reasoning-only models
-	}
-	return ""
-}
-
-func chatDeltaFromJSON(raw []byte) string {
-	var v struct {
-		Choices []struct {
-			Delta struct {
-				Content   string `json:"content"`
-				Reasoning string `json:"reasoning_content"`
-			} `json:"delta"`
-		} `json:"choices"`
-	}
-	if json.Unmarshal(raw, &v) == nil && len(v.Choices) > 0 {
-		d := v.Choices[0].Delta
-		if d.Content != "" {
-			return d.Content
-		}
-		return d.Reasoning
-	}
-	return ""
 }
 
 // HandleAccountRenew force-refreshes a credential and persists the rotated tokens.
@@ -237,9 +173,10 @@ func HandleAccountRenew(body []byte) internal.ManagementResponse {
 	// Manual renew is an explicit force-refresh, but it MUST serialize with the
 	// request-triggered auto-refresh on the same per-auth lock — CA refresh_token
 	// is single-use, so two concurrent refreshes would consume it twice and break
-	// the account. Take the same lock RefreshCredentialLocked uses.
+	// the account. Hold the account lock across the read, refresh, merge and save.
 	renewLock := internal.AuthRefreshLock(e.AuthIndex)
 	renewLock.Lock()
+	defer renewLock.Unlock()
 	// Under the lock: a concurrent request may have just auto-refreshed. Re-read
 	// the persisted credential so we reuse the rotated one instead of spending
 	// another single-use refresh_token.
@@ -248,27 +185,43 @@ func HandleAccountRenew(body []byte) internal.ManagementResponse {
 			sa = cur
 		}
 	}
-	err = core.Dispatch(sa.Provider).RefreshToken(sa)
-	renewLock.Unlock()
-	if err != nil {
+	if err := core.Dispatch(sa.Provider).RefreshToken(sa); err != nil {
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 	}
-	if len(sa.Raw) > 0 {
-		// Persist under the shared per-document lock + merge side fields, so the
-		// rotated credential doesn't clobber a concurrently-set proxy/quota.
-		docLock := hostauth.AuthDocLock(e.AuthIndex)
-		docLock.Lock()
-		if curRaw, resp, gerr := hostauth.GetAuth(e.AuthIndex); gerr == nil {
-			merged := internal.MergePreservingManagedFields(curRaw, sa.Raw)
-			if serr := hostauth.SaveAuth(resp.Name, merged); serr != nil {
-				docLock.Unlock()
-				return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": "refreshed but save failed: " + serr.Error()})
-			}
-		}
-		docLock.Unlock()
+	if len(sa.Raw) == 0 {
+		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": "refreshed but no credential to save"})
 	}
-	internal.Info.Invalidate(sa)
-	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "message": "已续期", "auth_index": e.AuthIndex})
+	// Persist under the shared per-document lock + merge every non-credential
+	// field from the current on-disk document. Failure is never reported as a
+	// successful save.
+	docLock := hostauth.AuthDocLock(e.AuthIndex)
+	docLock.Lock()
+	curRaw, resp, gerr := hostauth.GetAuth(e.AuthIndex)
+	if gerr != nil {
+		docLock.Unlock()
+		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": "refreshed but current credential read failed: " + gerr.Error()})
+	}
+	merged := internal.MergePreservingManagedFields(curRaw, sa.Raw)
+	serr := hostauth.SaveAuth(resp.Name, merged)
+	docLock.Unlock()
+	if serr != nil {
+		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": "refreshed but save failed: " + serr.Error()})
+	}
+	// Re-read after save so the response reflects what actually landed on disk.
+	savedRaw, _, rerr := hostauth.GetAuth(e.AuthIndex)
+	if rerr != nil {
+		return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "message": "已续期", "auth_index": e.AuthIndex, "saved": true})
+	}
+	savedAcc, perr := core.Dispatch(sa.Provider).ParseCredential(savedRaw)
+	if perr != nil || savedAcc == nil {
+		return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "message": "已续期", "auth_index": e.AuthIndex, "saved": true})
+	}
+	internal.Info.Invalidate(savedAcc)
+	respBody := map[string]any{"ok": true, "message": "已续期", "auth_index": e.AuthIndex, "saved": true}
+	if exp := internal.TokenExpiresAt(savedAcc); exp > 0 {
+		respBody["token_expires_at"] = exp
+	}
+	return internal.JSONResp(http.StatusOK, respBody)
 }
 
 // pickCheapestModel returns the concrete model id with the smallest credit
@@ -276,12 +229,6 @@ func HandleAccountRenew(body []byte) internal.ManagementResponse {
 // internal.PickCheapestModel so the daily-activity path uses identical logic.
 func pickCheapestModel(models []core.ModelInfo) string {
 	return internal.PickCheapestModel(models)
-}
-
-// chatReplyNonEmpty reports whether an upstream chat response carries a reply.
-func chatReplyNonEmpty(out []byte) bool {
-	s := string(out)
-	return strings.Contains(s, `"content":`) || strings.Contains(s, `"choices"`) || strings.Contains(s, `"data":`)
 }
 
 func errStr(e error) string {

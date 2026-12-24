@@ -131,23 +131,21 @@ func TestTravelCountdownUsesServerClock(t *testing.T) {
 	}
 }
 
-// TestTravelElapsedBecomesArrived covers the edge where the response aged past
-// arrive_at while the server still said traveling: a stale poll must not keep
-// reporting a positive countdown.
-func TestTravelElapsedBecomesArrived(t *testing.T) {
+// TestTravelElapsedWaitsForServerConfirmation covers the edge where the local
+// countdown reached zero while the server still says traveling: the view keeps
+// traveling with 0 remaining and does NOT locally promote to arrived/CanClaim.
+// The caller must re-query the status endpoint to confirm arrival.
+func TestTravelElapsedWaitsForServerConfirmation(t *testing.T) {
 	st, _ := ParseTravelStatus([]byte(travelTravelingJSON))
 
-	// Measure the offset once at response time (here: zero skew), then advance
-	// the local clock 4 hours past arrive_at WITHOUT re-measuring, which is what
-	// a long-lived scheduler does between polls.
 	offset := int64(0)
 	localNow := st.ArriveAt + 14400
 	v := DeriveTravelViewWithOffset(st, localNow, offset)
-	if v.State != TravelStateArrived {
-		t.Errorf("state = %q, want arrived once elapsed", v.State)
+	if v.State != TravelStateTraveling {
+		t.Errorf("state = %q, want traveling until server confirms", v.State)
 	}
-	if !v.CanClaim {
-		t.Error("elapsed travel must be claimable")
+	if v.CanClaim {
+		t.Error("local elapsed time must not allow claim without server confirmation")
 	}
 	if v.RemainingSeconds != 0 {
 		t.Errorf("remaining = %d, want 0", v.RemainingSeconds)

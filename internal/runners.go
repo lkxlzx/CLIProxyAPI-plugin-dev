@@ -183,36 +183,49 @@ func RefreshCredentialLocked(c core.Core, authID string, acc *core.Account) *cor
 }
 
 // mergePreservingManagedFields writes the freshly rotated credential (fresh)
-// while carrying over the plugin-managed side fields from the current on-disk
-// document (cur), so a token rotation doesn't drop a concurrently-set proxy or
-// quota. Token/secret fields always come from fresh (the rotated credential).
+// while carrying over every non-credential field from the current on-disk
+// document (cur), so a token rotation cannot clobber a concurrently-set proxy,
+// quota, floor, note or future plugin-managed field. Credential-bearing fields
+// come from fresh; all other current fields are authoritative.
 func MergePreservingManagedFields(cur, fresh []byte) []byte {
 	var curDoc, freshDoc map[string]json.RawMessage
 	if json.Unmarshal(cur, &curDoc) != nil || json.Unmarshal(fresh, &freshDoc) != nil {
 		return fresh // can't merge safely — prefer the rotated credential
 	}
-	// Side fields the plugin owns and may have edited during the refresh window.
-	for _, k := range []string{"proxy_url", "product", "disabled", "checkin_history", "token_quota", "sched_auto_priority", "sched_auto_weight", "sched_prev_priority", "sched_prev_weight"} {
-		if v, ok := curDoc[k]; ok {
-			freshDoc[k] = v
-		}
+	// Credential fields that MUST come from the freshly rotated document.
+	credentialKeys := map[string]bool{
+		"type": true, "provider": true, "oauth_provider": true,
+		"access_token": true, "refresh_token": true, "id_token": true,
+		"accessToken": true, "refreshToken": true, "idToken": true,
+		"expires_at": true, "expiresAt": true, "expiry": true,
+		"email": true, "project_id": true,
 	}
-	// The host-managed auth block (product mirror etc.) — keep current edits only
-	// for the product sub-field; credential tokens in `auth` come from fresh.
+	for k, v := range curDoc {
+		if credentialKeys[k] {
+			continue
+		}
+		if k == "auth" {
+			continue
+		}
+		freshDoc[k] = v
+	}
+	// Preserve the current auth block's non-token metadata (product, domain,
+	// realm, expiresAt for host display) while keeping fresh token fields.
 	if curAuth, ok := curDoc["auth"]; ok {
 		if freshAuth, ok2 := freshDoc["auth"]; ok2 {
 			var ca, fa map[string]json.RawMessage
 			if json.Unmarshal(curAuth, &ca) == nil && json.Unmarshal(freshAuth, &fa) == nil {
-				if p, okp := ca["product"]; okp {
-					fa["product"] = p
+				for k, v := range ca {
+					if k == "accessToken" || k == "refreshToken" || k == "idToken" || k == "access_token" || k == "refresh_token" || k == "id_token" {
+						continue
+					}
+					fa[k] = v
 				}
 				if b, e := json.Marshal(fa); e == nil {
 					freshDoc["auth"] = b
 				}
 			}
 		} else {
-			// fresh has no auth block (unexpected after a refresh) — preserve the
-			// current one rather than silently dropping product/domain side fields.
 			freshDoc["auth"] = curAuth
 		}
 	}

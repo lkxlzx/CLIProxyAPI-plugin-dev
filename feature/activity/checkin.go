@@ -39,34 +39,31 @@ func HandleCheckin(body []byte) internal.ManagementResponse {
 		}
 		res := checkinOne(acc, e.AuthIndex)
 		res["auth_index"] = e.AuthIndex
-		// Normalize to a `status` string the single-account front-end reads
-		// (ok | already | failed), in addition to the raw ok/already booleans.
-		ok, _ := res["ok"].(bool)
-		already, _ := res["already"].(bool)
-		switch {
-		case !ok:
-			res["status"] = "failed"
-		case already:
-			res["status"] = "already"
-		default:
-			res["status"] = "ok"
-		}
+		normalizeCheckinStatus(res)
 		return internal.JSONResp(http.StatusOK, res)
 	}
-	files, _ := hostauth.ListAuthFiles()
-	var results []map[string]any
+	files, listErr := hostauth.ListAuthFiles()
+	if listErr != nil {
+		// Host auth list unavailable (e.g. unit test without a host): treat as
+		// an empty batch, never as an upstream business failure.
+		files = nil
+	}
+	results := make([]map[string]any, 0, len(files))
 	allOK := true
 	total := 0.0
-	checked, already, failed := 0, 0, 0
+	todayTotal := 0.0
+	checked, already, failed, skipped := 0, 0, 0, 0
 	for _, e := range files {
 		// Manual batch check-in also covers disabled accounts; only background
 		// tickers skip them.
 		acc, err := internal.AccountFromEntry(e)
 		if err != nil || acc == nil {
+			skipped++
 			continue
 		}
 		// WorkBuddy (CN + intl) and CodeArts all support daily check-in.
 		if acc.Provider != core.ProviderWBCN && acc.Provider != core.ProviderWBIntl && acc.Provider != core.ProviderCodeArts {
+			skipped++
 			continue
 		}
 		if wantRegion != "" && internal.ProviderRegion(acc.Provider) != wantRegion {
@@ -75,25 +72,97 @@ func HandleCheckin(body []byte) internal.ManagementResponse {
 		r := checkinOne(acc, e.AuthIndex)
 		r["auth_index"] = e.AuthIndex
 		r["uid"] = acc.UID
-		ok, _ := r["ok"].(bool)
-		wasAlready, _ := r["already"].(bool)
-		switch {
-		case !ok:
+		normalizeCheckinStatus(r)
+		status := shared.Str(r["status"])
+		switch status {
+		case "failed":
 			allOK = false
 			failed++
-		case wasAlready:
+		case "already":
 			already++
+		case "no_activity":
+			skipped++
+		case "unconfirmed":
+			allOK = false
+			failed++
+		case "partial":
+			allOK = false
+			failed++
 		default:
 			checked++
 		}
-		if c, ok2 := r["credits"].(float64); ok2 {
-			total += c
-		}
+		// WB responses expose today_credit/daily_credit rather than credits; the
+		// total must use the row's confirmed delta, never a guessed reward.
+		total += rowCreditDelta(r)
+		todayTotal += rowTodayCredit(r)
 		results = append(results, r)
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{
-		"ok": allOK, "credits": total, "checked": checked, "already": already, "failed": failed, "results": results,
+		"ok": allOK && (len(results) > 0), "partial": failed > 0 && (checked+already) > 0,
+		// credit_added is this run's confirmed delta; today_credits is each
+		// account's today cumulative (already-checked rows report their grant
+		// without double-counting it as newly added).
+		"credits": total, "credit_added": total, "today_credits": todayTotal,
+		"checked": checked, "already": already, "failed": failed, "skipped": skipped,
+		"results": results,
 	})
+}
+
+func normalizeCheckinStatus(res map[string]any) {
+	ok, _ := res["ok"].(bool)
+	already, _ := res["already"].(bool)
+	status := shared.Str(res["status"])
+	// no_activity/skipped is an explicit non-action classification even when
+	// the provider sets ok=false (CodeArts has no campaign to claim). Check it
+	// BEFORE the generic !ok -> failed rule.
+	switch {
+	case status == "no_activity" || status == "skipped":
+		res["ok"] = false
+	case status == "unconfirmed":
+		res["ok"] = false
+	case status == "partial":
+		// preserve partial classification (some campaigns succeeded, some failed)
+	case !ok:
+		status = "failed"
+	case already:
+		status = "already"
+	case status == "":
+		status = "ok"
+	}
+	res["status"] = status
+}
+
+func rowCreditDelta(r map[string]any) float64 {
+	if v, ok := r["credit_added"].(float64); ok {
+		return v
+	}
+	if v, ok := r["credit_added"].(int64); ok {
+		return float64(v)
+	}
+	if v, ok := r["credit_added"].(int); ok {
+		return float64(v)
+	}
+	if v, ok := r["credits"].(float64); ok {
+		return v
+	}
+	return 0
+}
+
+// rowTodayCredit reads the account's today cumulative grant (WB today_credit /
+// daily_credit). Kept separate from rowCreditDelta so an already-checked row
+// contributes to today_credits without being counted as newly added.
+func rowTodayCredit(r map[string]any) float64 {
+	for _, k := range []string{"today_credit", "daily_credit"} {
+		switch v := r[k].(type) {
+		case float64:
+			return v
+		case int64:
+			return float64(v)
+		case int:
+			return float64(v)
+		}
+	}
+	return 0
 }
 
 // checkinOne dispatches a single account's daily check-in by provider.
@@ -146,9 +215,10 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 				}
 				internal.RecordCheckin(authIndex) // persist today into checkin_history
 				internal.InvalidateCheckinCache(authIndex)
+				invalidateGrowthCache(authIndex)
 				internal.Info.Invalidate(acc)
 				return map[string]any{"ok": true, "already": true, "today_credit": st.TodayCredit,
-					"daily_credit": st.DailyCredit, "streak_days": st.StreakDays,
+					"daily_credit": st.DailyCredit, "credit_added": 0, "streak_days": st.StreakDays,
 					"cumulative_days": st.CumulativeDays, "bonus_credit": st.BonusCredit,
 					"tomorrow_credit": st.TomorrowCredit, "total_credits": st.TotalCredits,
 					"milestones": st.Milestones, "recommendation": st.Recommendation, "message": "今日已签到"}
@@ -178,8 +248,19 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 			}
 			internal.RecordCheckin(authIndex)
 			internal.InvalidateCheckinCache(authIndex)
+			invalidateGrowthCache(authIndex)
 			internal.Info.Invalidate(acc)
-			return map[string]any{"ok": true, "already": true, "message": "今日已签到"}
+			res := map[string]any{"ok": true, "already": true, "checked_in": true, "credit_added": 0, "message": "今日已签到"}
+			if sspec, serr := statusSpec(acc); serr == nil {
+				if data, derr := internal.GrowthDo(sspec); derr == nil {
+					if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
+						res["today_credit"] = st.TodayCredit
+						res["daily_credit"] = st.DailyCredit
+						res["streak_days"] = st.StreakDays
+					}
+				}
+			}
+			return res
 		}
 		return map[string]any{"ok": false, "message": shared.Truncate(err.Error(), 160)}
 	}
@@ -206,8 +287,16 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 	// on makeup cards / broken streaks / server-side streak semantics).
 	internal.RecordCheckin(authIndex)
 	internal.InvalidateCheckinCache(authIndex)
+	invalidateGrowthCache(authIndex)
 	internal.Info.Invalidate(acc)
-	res := map[string]any{"ok": true, "checked_in": checkedIn, "today_credit": credit, "streak_days": streak, "message": "签到成功"}
+	res := map[string]any{"ok": true, "checked_in": checkedIn, "today_credit": credit, "credit_added": credit, "streak_days": streak, "message": "签到成功"}
+	if !checkedIn {
+		// Server did not confirm today as checked in: do not report a fresh
+		// success delta as if the claim landed.
+		res["message"] = "签到未确认"
+		res["status"] = "unconfirmed"
+		res["ok"] = false
+	}
 	if sspec, err := statusSpec(acc); err == nil {
 		if data, derr := internal.GrowthDo(sspec); derr == nil {
 			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
@@ -320,7 +409,7 @@ func codeartsCheckin(acc *core.Account, authIndex string) map[string]any {
 			// Already completed upstream: count today's credit for the typed
 			// ledger and stop (the campaign is done).
 			if credit > 0 {
-				todayCredit = credit
+				todayCredit += credit
 			}
 			continue
 		case "CLAIMED":
@@ -332,7 +421,7 @@ func codeartsCheckin(acc *core.Account, authIndex string) map[string]any {
 			}
 			if credit > 0 {
 				total += credit
-				todayCredit = credit
+				todayCredit += credit
 			}
 			claimed++
 		case "ELIGIBLE":
@@ -360,12 +449,13 @@ func codeartsCheckin(acc *core.Account, authIndex string) map[string]any {
 			}
 			if credit > 0 {
 				total += credit
-				todayCredit = credit
+				todayCredit += credit
 			}
 			claimed++
 		}
 	}
 	internal.InvalidateCheckinCache(authIndex)
+	invalidateGrowthCache(authIndex)
 	internal.Info.Invalidate(acc)
 	msg := "无可领取的签到活动"
 	ok := true
@@ -396,12 +486,23 @@ func codeartsCheckin(acc *core.Account, authIndex string) map[string]any {
 			msg = "签到失败: " + lastErr
 		}
 	}
-	if claimed == 0 && total == 0 && todayCredit > 0 {
-		// Already confirmed upstream: report today's credited amount so the
-		// caller shows the real 100-credit check-in instead of "+0".
-		total = todayCredit
+	// total is the newly claimed delta; todayCredit is the account's today
+	// cumulative grant. Never fold todayCredit into total for an already-
+	// confirmed campaign (that would report an old grant as newly added).
+	status := "ok"
+	if !checkedToday && failures > 0 {
+		status = "failed"
+	} else if claimed == 0 && todayCredit > 0 && failures == 0 {
+		status = "already"
+	} else if claimed == 0 && failures == 0 {
+		status = "no_activity"
+	} else if failures > 0 && checkedToday {
+		status = "partial"
 	}
-	res := map[string]any{"ok": ok, "credits": total, "claimed": claimed, "message": msg}
+	if status == "no_activity" {
+		ok = false
+	}
+	res := map[string]any{"ok": ok, "status": status, "credits": total, "credit_added": total, "today_credit": todayCredit, "claimed": claimed, "message": msg}
 	if failures > 0 {
 		res["failed"] = failures
 		if lastErr != "" {

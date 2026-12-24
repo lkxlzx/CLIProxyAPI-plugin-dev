@@ -121,9 +121,10 @@ func TestMergedCreditHistoryFallsBackToLocal(t *testing.T) {
 	SaveCreditHistory(st)
 	welfareMu.Unlock()
 	RecordCreditSnapshot(acc, "idx", "id", 100, 0, 100, nil)
-	AddWelfareGrantTypedDeduped(acc, 100, "checkin", "签到奖励", "checkin:2026-12-23", true)
+	today := shared.TodayCST()
+	AddWelfareGrantTypedDeduped(acc, 100, "checkin", "签到奖励", "checkin:"+today, true)
 
-	rows, source := MergedCreditHistory(acc, "2026-12-17 00:00:00", "2026-12-23 23:59:59")
+	rows, source := MergedCreditHistory(acc, today+" 00:00:00", today+" 23:59:59")
 	if source != "local" {
 		t.Fatalf("source = %q want local", source)
 	}

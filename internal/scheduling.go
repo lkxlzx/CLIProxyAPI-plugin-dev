@@ -7,6 +7,7 @@ package internal
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -288,16 +289,33 @@ func schedStatePath() string {
 	return shared.ResolveStorePath(hostauth.AuthDir(), "workbuddy-sched.dat")
 }
 
-// LoadSchedEnabled returns the persisted toggle (default false).
-func LoadSchedEnabled() bool {
+// LoadSchedEnabled returns the persisted toggle (default false). The second
+// return reports whether a valid persisted value was actually read; callers can
+// distinguish "missing/disabled" from "read failed/corrupt".
+func LoadSchedEnabled() (bool, bool) {
 	st := &schedStateFile{}
-	shared.LoadJSONFile(schedStatePath(), st)
-	return st.Enabled
+	raw, err := os.ReadFile(schedStatePath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, true
+		}
+		return false, false
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return false, true
+	}
+	if err := json.Unmarshal(raw, st); err != nil {
+		return false, false
+	}
+	return st.Enabled, true
 }
 
-// PersistSchedEnabled saves the toggle to the sidecar.
-func PersistSchedEnabled(enabled bool) {
+// PersistSchedEnabled saves the toggle to the sidecar and returns the write
+// result so the API can refuse to publish an unpersisted state.
+func PersistSchedEnabled(enabled bool) error {
 	if err := shared.SaveJSONFile(schedStatePath(), &schedStateFile{Enabled: enabled}); err != nil {
 		shared.Log("error", "persist sched toggle failed", map[string]any{"err": err.Error()})
+		return err
 	}
+	return nil
 }

@@ -165,6 +165,8 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 			perModel := tokenQuotaModels(acc)
 			modelLimits := tokenQuotaModelLimits(acc.Fields)
 			mu := make([]any, 0, len(ai.Models))
+			qview := tokenQuotaView(acc.Fields)
+			qModels, _ := qview["models"].(map[string]any)
 			for _, m := range ai.Models {
 				row := map[string]any{"model": m.ID, "name": m.Name, "total_tokens": 0, "used_tokens": 0}
 				limit := modelLimits[m.ID]
@@ -180,6 +182,11 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 				row["limit"] = limit
 				used := shared.ToInt(row["used_tokens"])
 				row["used_percent"], row["status_text"], row["status_key"] = modelQuotaDisplay(int64(used), limit)
+				if qm, ok := qModels[m.ID].(map[string]any); ok {
+					row["effective_remaining"] = qm["effective_remaining"]
+					row["effective_unlimited"] = qm["effective_unlimited"]
+					row["effective_known"] = qm["effective_known"]
+				}
 				mu = append(mu, row)
 			}
 			view["model_usage"] = mu
@@ -291,27 +298,65 @@ func tokenQuotaView(fields map[string]any) map[string]any {
 	now := shared.NowCST()
 	models := map[string]any{}
 	modelLimits, _ := tq["model_limits"].(map[string]any)
+	accountUsed := int64(0)
+	limitTokens := num(tq["limit_tokens"])
 	addModel := func(name string, m map[string]any) {
 		limit := num(modelLimits[name])
 		usedTok := num(m["used_tokens"])
 		pct, statusText, statusKey := modelQuotaDisplay(usedTok, limit)
+		// Unified availability: account shared remainder and model remainder;
+		// take the smaller finite value, clamp at 0, keep unlimited/unknown
+		// distinct.
+		accRem := int64(-1)
+		if limitTokens > 0 {
+			accRem = limitTokens - accountUsed
+			if accRem < 0 {
+				accRem = 0
+			}
+		}
+		modelRem := int64(-1)
+		if limit > 0 {
+			modelRem = limit - usedTok
+			if modelRem < 0 {
+				modelRem = 0
+			}
+		}
+		effRem := int64(-1)
+		switch {
+		case accRem < 0 && modelRem < 0:
+			effRem = -1
+		case accRem < 0:
+			effRem = modelRem
+		case modelRem < 0:
+			effRem = accRem
+		default:
+			effRem = accRem
+			if modelRem < effRem {
+				effRem = modelRem
+			}
+		}
 		models[name] = map[string]any{
-			"used_tokens":   usedTok,
-			"input_tokens":  num(m["input_tokens"]),
-			"output_tokens": num(m["output_tokens"]),
-			"cached_tokens": num(m["cached_tokens"]),
-			"requests":      num(m["requests"]),
-			"limit_tokens":  limit,
-			"limit":         limit,
-			"used_percent":  pct,
-			"status_text":   statusText,
-			"status_key":    statusKey,
+			"used_tokens":         usedTok,
+			"input_tokens":        num(m["input_tokens"]),
+			"output_tokens":       num(m["output_tokens"]),
+			"cached_tokens":       num(m["cached_tokens"]),
+			"requests":            num(m["requests"]),
+			"limit_tokens":        limit,
+			"limit":               limit,
+			"used_percent":        pct,
+			"status_text":         statusText,
+			"status_key":          statusKey,
+			"effective_remaining": effRem,
+			"effective_unlimited": effRem < 0,
+			"effective_known":     tq["enabled"] == true,
+			"account_remaining":   accRem,
+			"model_remaining":     modelRem,
 		}
 	}
-	limitTokens := num(tq["limit_tokens"])
 	var used, input, output, cached int64
 	if period == "total" {
 		used, input, output, cached = num(tq["used_tokens"]), num(tq["input_tokens"]), num(tq["output_tokens"]), num(tq["cached_tokens"])
+		accountUsed = used
 		rawModels, _ := tq["models"].(map[string]any)
 		for name, raw := range rawModels {
 			if m, ok := raw.(map[string]any); ok {
@@ -337,13 +382,18 @@ func tokenQuotaView(fields map[string]any) map[string]any {
 		bucket, _ := buckets[key].(map[string]any)
 		if bucket != nil {
 			rawModels, _ := bucket["models"].(map[string]any)
-			for name, raw := range rawModels {
+			for _, raw := range rawModels {
 				if m, ok := raw.(map[string]any); ok {
-					addModel(name, m)
 					used += num(m["used_tokens"])
 					input += num(m["input_tokens"])
 					output += num(m["output_tokens"])
 					cached += num(m["cached_tokens"])
+				}
+			}
+			accountUsed = used
+			for name, raw := range rawModels {
+				if m, ok := raw.(map[string]any); ok {
+					addModel(name, m)
 				}
 			}
 		}
@@ -388,21 +438,24 @@ func tokenQuotaView(fields map[string]any) map[string]any {
 		}
 	}
 	return map[string]any{
-		"enabled":           tq["enabled"],
-		"limit_tokens":      limitTokens,
-		"unlimited":         limitTokens <= 0,
-		"period":            period,
-		"period_key":        periodKey,
-		"used_tokens":       used,
-		"input_tokens":      input,
-		"output_tokens":     output,
-		"cached_tokens":     cached,
-		"remaining":         remaining,
-		"used_percent":      usedPct,
-		"remaining_percent": remainPct,
-		"status_text":       statusText,
-		"model_limits":      tq["model_limits"],
-		"models":            models,
+		"enabled":             tq["enabled"],
+		"limit_tokens":        limitTokens,
+		"unlimited":           limitTokens <= 0,
+		"period":              period,
+		"period_key":          periodKey,
+		"used_tokens":         used,
+		"input_tokens":        input,
+		"output_tokens":       output,
+		"cached_tokens":       cached,
+		"remaining":           remaining,
+		"effective_remaining": remaining,
+		"effective_unlimited": remaining < 0,
+		"effective_known":     tq["enabled"] == true,
+		"used_percent":        usedPct,
+		"remaining_percent":   remainPct,
+		"status_text":         statusText,
+		"model_limits":        tq["model_limits"],
+		"models":              models,
 	}
 }
 
@@ -501,6 +554,17 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 	if perr != nil {
 		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": perr.Error()})
 	}
+	// FindAccountEntry builds a slim entry and cannot carry disabled/status/note.
+	// Prefer the complete host list entry so detail never overwrites a real
+	// disabled/note value with Go zero values.
+	if files, ferr := hostauth.ListAuthFiles(); ferr == nil {
+		for _, fe := range files {
+			if fe.AuthIndex == e.AuthIndex {
+				e = fe
+				break
+			}
+		}
+	}
 	ctx, cancel := internal.ReqCtx()
 	defer cancel()
 	view := map[string]any{
@@ -542,8 +606,8 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 	view["credits_floor"] = shared.ToFloat(acc.Fields["credits_floor"])
 	// Request counters + last-request outcome — reuse the host's unified request
 	// records (lifetime success/failed + recent_requests buckets) instead of a
-	// plugin-side stats engine. FindAccountEntry builds a slim entry, so look up
-	// the full one from the host auth list.
+	// plugin-side stats engine. The full entry was selected above; retain the
+	// lookup as a fallback for hosts that omit it from the list.
 	if files, ferr := hostauth.ListAuthFiles(); ferr == nil {
 		for _, fe := range files {
 			if fe.AuthIndex != e.AuthIndex {
@@ -555,9 +619,6 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 				view["last_request_at"] = lastAt
 				view["latest_request_status"] = "已请求"
 			}
-			// The plugin's in-memory status adds the latest result label/message;
-			// LastRequestFromEntry already picks it as the exact time when present
-			// and falls back to the host bucket end otherwise.
 			if rs, ok := internal.LookupRequestStatus(fe.AuthIndex, fe.ID); ok {
 				view["latest_request_status"] = rs.Status
 				if rs.Message != "" {
@@ -637,17 +698,23 @@ func HandleAccountDisabled(body []byte) internal.ManagementResponse {
 
 func HandleAccountProxy(body []byte) internal.ManagementResponse {
 	var req struct {
-		AuthIndex string `json:"auth_index"`
-		ProxyURL  string `json:"proxy_url"`
+		AuthIndex string  `json:"auth_index"`
+		ProxyURL  *string `json:"proxy_url"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 	}
+	if req.ProxyURL == nil {
+		// Missing field is not a clear request: never wipe a configured proxy
+		// because a caller omitted the key.
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "proxy_url is required (send empty string to clear)"})
+	}
+	proxyVal := strings.TrimSpace(*req.ProxyURL)
 	// Validate the proxy URL before persisting: a malformed/unsupported value
 	// would later fail url.Parse in the engine and SILENTLY fall back to a
 	// direct connection (leaking the real egress IP while the user believes a
 	// proxy is set). Mirrors V2: scheme ∈ {http,https,socks5,socks5h} + host.
-	if p := strings.TrimSpace(req.ProxyURL); p != "" {
+	if p := proxyVal; p != "" {
 		u, perr := url.Parse(p)
 		if perr != nil || u.Scheme == "" || u.Host == "" {
 			return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid proxy_url"})
@@ -659,18 +726,22 @@ func HandleAccountProxy(body []byte) internal.ManagementResponse {
 		}
 	}
 	err := hostauth.UpdateAuth(req.AuthIndex, func(doc map[string]json.RawMessage) (bool, error) {
-		if strings.TrimSpace(req.ProxyURL) == "" {
+		if proxyVal == "" {
 			delete(doc, "proxy_url")
+			delete(doc, "proxy")
 		} else {
-			proxyRaw, _ := json.Marshal(strings.TrimSpace(req.ProxyURL))
+			proxyRaw, _ := json.Marshal(proxyVal)
 			doc["proxy_url"] = proxyRaw
+			// Keep the legacy `proxy` key in sync so a stale old value cannot
+			// reappear when a reader falls back to it.
+			doc["proxy"] = proxyRaw
 		}
 		return true, nil
 	})
 	if err != nil {
 		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 	}
-	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "proxy_url": req.ProxyURL})
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "proxy_url": proxyVal})
 }
 
 func HandleRefresh() internal.ManagementResponse {

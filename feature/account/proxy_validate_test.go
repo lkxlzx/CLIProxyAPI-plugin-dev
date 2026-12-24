@@ -27,3 +27,11 @@ func TestHandleAccountProxyRejectsInvalid(t *testing.T) {
 		}
 	}
 }
+
+func TestHandleAccountProxyRequiresField(t *testing.T) {
+	// Omitting proxy_url must not clear a configured proxy.
+	resp := HandleAccountProxy([]byte(`{"auth_index":"x"}`))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing proxy_url status = %d, want 400", resp.StatusCode)
+	}
+}

@@ -20,6 +20,8 @@ package internal
 // rows, same request body and response fields as CN).
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"sort"
 	"strings"
@@ -122,26 +124,132 @@ type UsageRow struct {
 	Source       string  `json:"source,omitempty"`
 }
 
-// officialUsageRows walks every official ledger page in [start, end].
+// UsageFetchMeta records one source's capability, result and coverage. It is
+// deliberately separate from the user-facing source label so a partial official
+// result can never be reported as complete.
+type UsageFetchMeta struct {
+	Supported  bool   `json:"supported"`
+	OK         bool   `json:"ok"`
+	Rows       int    `json:"rows"`
+	Fetched    int    `json:"fetched"`
+	Total      int    `json:"total,omitempty"`
+	TotalKnown bool   `json:"total_known"`
+	Truncated  bool   `json:"truncated"`
+	Complete   bool   `json:"complete"`
+	Error      string `json:"error,omitempty"`
+	Coverage   string `json:"coverage,omitempty"`
+	AsOf       string `json:"as_of"`
+}
+
+type usagePageResult struct {
+	rows       []UsageRow
+	total      int
+	totalKnown bool
+	pages      int
+	truncated  bool
+	complete   bool
+	reason     string
+}
+
+// officialUsagePageData walks every official ledger page in [start, end].
 // Page size 200 is the server cap for CN; intl accepts the same value.
-func officialUsageRows(acc *core.Account, start, end string) ([]UsageRow, error) {
+func officialUsagePageData(acc *core.Account, start, end string) (usagePageResult, error) {
+	out := usagePageResult{rows: make([]UsageRow, 0, 128)}
 	if !hasOfficialLedger(acc) {
-		return nil, errNoLedger
+		return out, errNoLedger
 	}
-	rows := make([]UsageRow, 0, 128)
 	seen := 0
+	lastTotal := 0
+	totalKnown := false
+	prevSig := ""
 	for page := 1; page <= ledgerMaxPages; page++ {
 		pageRows, total, err := fetchUsagePage(acc, start, end, page)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
-		rows = append(rows, pageRows...)
+		out.pages = page
+		if page == 1 {
+			lastTotal = total
+			totalKnown = total > 0
+		}
+		if len(pageRows) == 0 {
+			out.total = lastTotal
+			out.totalKnown = totalKnown
+			out.complete = totalKnown && seen >= lastTotal
+			if !out.complete {
+				out.reason = "empty page before known total"
+			}
+			return out, nil
+		}
+		// Duplicate-page / no-progress guard: an upstream that ignores pageNum
+		// keeps returning page 1 forever. Comparing the page signature stops
+		// the walk instead of appending the same rows repeatedly or spinning
+		// to the cap and calling the result truncated.
+		sig := pageSignature(pageRows)
+		if page > 1 && sig == prevSig {
+			out.total = lastTotal
+			out.totalKnown = totalKnown
+			out.truncated = true
+			out.reason = "duplicate page (no progress)"
+			return out, nil
+		}
+		prevSig = sig
+		out.rows = append(out.rows, pageRows...)
 		seen += len(pageRows)
-		if len(pageRows) == 0 || seen >= total {
-			break
+		if total > 0 {
+			lastTotal = total
+			totalKnown = true
+		}
+		if totalKnown && seen >= lastTotal {
+			out.total = lastTotal
+			out.totalKnown = true
+			out.complete = true
+			return out, nil
 		}
 	}
-	return rows, nil
+	out.total = lastTotal
+	out.totalKnown = totalKnown
+	out.truncated = true
+	if totalKnown {
+		out.reason = "page cap reached before known total"
+	} else {
+		out.reason = "page cap reached with unknown total"
+	}
+	return out, nil
+}
+
+// pageSignature builds a stable fingerprint of one page's rows. Request IDs
+// are preferred; when absent, the row fields are joined. Used only to detect a
+// repeated page (no forward progress), never for deduplication of real rows.
+func pageSignature(rows []UsageRow) string {
+	var b strings.Builder
+	for _, r := range rows {
+		b.WriteString(r.RequestID)
+		b.WriteByte('|')
+		b.WriteString(r.Time)
+		b.WriteByte('|')
+		b.WriteString(r.Type)
+		b.WriteByte('|')
+		b.WriteString(r.Model)
+		b.WriteByte('|')
+		b.WriteString(r.Note)
+		b.WriteByte(';')
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return sha256HexShort(b.String())
+}
+
+func sha256HexShort(v string) string {
+	sum := sha256.Sum256([]byte(v))
+	return hex.EncodeToString(sum[:8])
+}
+
+// officialUsageRows walks every official ledger page in [start, end].
+func officialUsageRows(acc *core.Account, start, end string) ([]UsageRow, error) {
+	r, err := officialUsagePageData(acc, start, end)
+	return r.rows, err
 }
 
 // fetchUsagePage fetches one page of the account's official ledger as
@@ -278,23 +386,64 @@ func ResolveUsageRange(rangeKey, start, end string, now time.Time) UsageRange {
 // providers without the official endpoints (CodeArts) or when the upstream
 // calls fail.
 func MergedCreditHistory(acc *core.Account, start, end string) ([]UsageRow, string) {
+	rows, src, _ := MergedCreditHistoryDetailed(acc, start, end)
+	return rows, src
+}
+
+// MergedCreditHistoryDetailed is MergedCreditHistory plus per-source metadata.
+// The legacy string source remains "official" only when at least one official
+// source contributed; metadata lets callers distinguish partial, empty and
+// failed official results without silently mixing local history into them.
+func MergedCreditHistoryDetailed(acc *core.Account, start, end string) ([]UsageRow, string, map[string]any) {
+	now := shared.NowCSTString()
+	meta := map[string]any{
+		"usage":       UsageFetchMeta{Supported: hasOfficialLedger(acc), AsOf: now, Coverage: start + ".." + end},
+		"grants":      UsageFetchMeta{Supported: acc != nil && (acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderWBIntl), AsOf: now, Coverage: start + ".." + end},
+		"snapshot_id": usageSnapshotID(acc, start, end, now),
+		"snapshot_at": now,
+		"expires_at":  shared.NowCST().Add(usageFlowTTL).Format("2006-01-02 15:04:05"),
+	}
+	usageMeta := meta["usage"].(UsageFetchMeta)
+	grantsMeta := meta["grants"].(UsageFetchMeta)
 	rows := make([]UsageRow, 0, 128)
 	officialOK := false
 	if hasOfficialLedger(acc) {
-		if official, err := officialUsageRows(acc, start, end); err == nil {
-			rows = append(rows, official...)
+		if pageData, err := officialUsagePageData(acc, start, end); err == nil {
+			rows = append(rows, pageData.rows...)
 			officialOK = true
+			usageMeta.OK = true
+			usageMeta.Rows = len(pageData.rows)
+			usageMeta.Fetched = len(pageData.rows)
+			usageMeta.Total = pageData.total
+			usageMeta.TotalKnown = pageData.totalKnown
+			usageMeta.Truncated = pageData.truncated
+			usageMeta.Complete = pageData.complete
+			if pageData.reason != "" {
+				usageMeta.Error = pageData.reason
+			}
+		} else {
+			usageMeta.Error = err.Error()
 		}
+	} else {
+		usageMeta.Error = errNoLedger.Error()
 	}
-	grantRows, grantsOK := officialGrantRows(acc, start, end)
+	grantRows, grantsOK, grantMeta := officialGrantRowsDetailed(acc, start, end)
+	grantsMeta = grantMeta
 	if grantsOK {
 		rows = append(rows, grantRows...)
+		grantsMeta.OK = true
+		grantsMeta.Rows = len(grantRows)
+		grantsMeta.Fetched = len(grantRows)
+		grantsMeta.Complete = true
 	}
+	meta["usage"] = usageMeta
+	meta["grants"] = grantsMeta
 	if officialOK || grantsOK {
 		sort.SliceStable(rows, func(i, j int) bool { return rows[i].Time > rows[j].Time })
-		return rows, "official"
+		return rows, "official", meta
 	}
 	// Fallback: providers without the official ledger/package endpoints.
+	localRows := make([]UsageRow, 0, 32)
 	for _, e := range CreditHistoryFor(acc) {
 		typ := shared.Str(e["type"])
 		if typ == "snapshot" {
@@ -304,14 +453,27 @@ func MergedCreditHistory(acc *core.Account, start, end string) ([]UsageRow, stri
 		if !timeInWindow(ts, start, end) {
 			continue
 		}
-		rows = append(rows, UsageRow{
+		localRows = append(localRows, UsageRow{
 			Time: ts, Type: typ, Note: shared.Str(e["note"]),
 			Amount:  shared.ToFloat(e["amount"]),
 			Balance: shared.ToFloat(e["balance"]), HasBalance: true, Source: "local",
 		})
 	}
-	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Time > rows[j].Time })
-	return rows, "local"
+	meta["local"] = UsageFetchMeta{Supported: true, OK: true, Rows: len(localRows), Fetched: len(localRows), Complete: true, AsOf: now, Coverage: start + ".." + end}
+	sort.SliceStable(localRows, func(i, j int) bool { return localRows[i].Time > localRows[j].Time })
+	return localRows, "local", meta
+}
+
+// usageSnapshotID identifies one query result for a fixed account and window.
+// The UI passes it back on export so a CSV cannot silently mix a newer snapshot
+// with rows the operator already reviewed.
+func usageSnapshotID(acc *core.Account, start, end, asOf string) string {
+	key := ""
+	if acc != nil {
+		key = string(acc.Provider) + "|" + acc.UID
+	}
+	sum := sha256.Sum256([]byte(key + "|" + start + "|" + end + "|" + asOf))
+	return hex.EncodeToString(sum[:12])
 }
 
 // officialGrantRows derives grant rows from the account's credit packages:
@@ -319,8 +481,19 @@ func MergedCreditHistory(acc *core.Account, start, end string) ([]UsageRow, stri
 // daily_active_reward / growth_travel / growth_task_* / lottery_draw) is one
 // grant at its CycleStart time with the package's full Size.
 func officialGrantRows(acc *core.Account, start, end string) ([]UsageRow, bool) {
+	rows, ok, _ := officialGrantRowsDetailed(acc, start, end)
+	return rows, ok
+}
+
+func officialGrantRowsDetailed(acc *core.Account, start, end string) ([]UsageRow, bool, UsageFetchMeta) {
+	meta := UsageFetchMeta{Supported: acc != nil && (acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderWBIntl), AsOf: shared.NowCSTString(), Coverage: start + ".." + end}
 	if acc == nil {
-		return nil, false
+		meta.Error = "nil account"
+		return nil, false, meta
+	}
+	if !meta.Supported {
+		meta.Error = "provider has no official welfare-package ledger"
+		return nil, false, meta
 	}
 	// The credit-package snapshot is the source of grant rows (grantSource +
 	// CycleStart + Size). Read the cached snapshot only: the credit poll keeps
@@ -333,7 +506,11 @@ func officialGrantRows(acc *core.Account, start, end string) ([]UsageRow, bool) 
 	} else if lg := CreditLastGoodLoad(string(acc.Provider), acc.UID); lg != nil && len(lg.Packages) > 0 {
 		cr = lg
 	} else {
-		return nil, false
+		meta.Error = "package snapshot unavailable"
+		return nil, false, meta
+	}
+	if strings.TrimSpace(cr.Updated) != "" {
+		meta.AsOf = cr.Updated
 	}
 	rows := make([]UsageRow, 0, 16)
 	for _, p := range cr.Packages {
@@ -345,9 +522,14 @@ func officialGrantRows(acc *core.Account, start, end string) ([]UsageRow, bool) 
 		if typ == "" {
 			continue
 		}
-		ts := p.CycleStart
+		// CycleStart is the package's grant/issue time. CycleEnd is the expiry
+		// boundary and must NOT be used as a grant date; a package without a
+		// start timestamp has no provable grant date and is skipped rather than
+		// guessed into today's welfare total.
+		ts := strings.TrimSpace(p.CycleStart)
 		if ts == "" {
-			ts = p.CycleEnd
+			meta.Error = "package missing CycleStart"
+			continue
 		}
 		if !timeInWindow(ts, start, end) {
 			continue
@@ -356,7 +538,7 @@ func officialGrantRows(acc *core.Account, start, end string) ([]UsageRow, bool) 
 			Time: ts, Type: typ, Note: note, Amount: p.Size, Source: "official",
 		})
 	}
-	return rows, true
+	return rows, true, meta
 }
 
 // grantTypeForSource maps a package grantSource to the UI flow type + label.

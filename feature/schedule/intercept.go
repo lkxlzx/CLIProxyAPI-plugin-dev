@@ -67,25 +67,35 @@ func HandleInterceptAfter(raw []byte) ([]byte, error) {
 	// per-model gate counts only the matching model's reservations.
 	pending := quotaPendingTokens(key, "", now)
 	modelPending := quotaPendingTokens(key, limitKey, now)
-	if q.LimitTokens > 0 && bucket.UsedTokens+pending+estimate > q.LimitTokens {
+	accountExceeded := q.LimitTokens > 0 && bucket.UsedTokens+pending+estimate > q.LimitTokens
+	modelExceeded := false
+	if limit > 0 {
+		used := int64(0)
+		if c := quotaBucketModel(bucket, limitKey); c != nil {
+			used = c.UsedTokens
+		}
+		modelExceeded = used+modelPending+estimate > limit
+	}
+	if accountExceeded && modelExceeded {
+		return shared.OK(RequestInterceptResponse{
+			Terminate: true, StatusCode: 429,
+			ResponseHeaders: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
+			ResponseBody:    tokenQuotaErrorBody("WorkBuddy account and model token quota exceeded for " + model),
+		})
+	}
+	if accountExceeded {
 		return shared.OK(RequestInterceptResponse{
 			Terminate: true, StatusCode: 429,
 			ResponseHeaders: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
 			ResponseBody:    tokenQuotaErrorBody("WorkBuddy account token quota exceeded for " + model),
 		})
 	}
-	if limit > 0 {
-		used := int64(0)
-		if c := quotaBucketModel(bucket, limitKey); c != nil {
-			used = c.UsedTokens
-		}
-		if used+modelPending+estimate > limit {
-			return shared.OK(RequestInterceptResponse{
-				Terminate: true, StatusCode: 429,
-				ResponseHeaders: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
-				ResponseBody:    tokenQuotaErrorBody("WorkBuddy model token quota exceeded for " + limitKey),
-			})
-		}
+	if modelExceeded {
+		return shared.OK(RequestInterceptResponse{
+			Terminate: true, StatusCode: 429,
+			ResponseHeaders: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
+			ResponseBody:    tokenQuotaErrorBody("WorkBuddy model token quota exceeded for " + limitKey),
+		})
 	}
 	// Reserve the estimate against this account so concurrent in-flight requests
 	// don't over-admit. usage.handle releases the reservation by RequestID, so the

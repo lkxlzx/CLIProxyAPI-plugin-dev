@@ -233,21 +233,32 @@ type GrowthTask struct {
 	Current      int64  `json:"current"`
 	Claimable    bool   `json:"claimable,omitempty"`
 	Claimed      bool   `json:"claimed,omitempty"`
+	// ClaimableExplicit / ClaimedExplicit record that upstream sent the field
+	// explicitly, so the parser can keep explicit false/true authoritative
+	// instead of overwriting it with a progress-derived guess.
+	ClaimableExplicit bool `json:"-"`
+	ClaimedExplicit   bool `json:"-"`
 }
 
 // ParseGrowthTasks decodes the task list, folding progress object over flat fields.
+// Explicit upstream claimable/claimed flags win over progress-derived guesses;
+// absent flags fall back to the legacy AcceptStatus/progress rules.
 func ParseGrowthTasks(data json.RawMessage) []GrowthTask {
 	var resp struct {
-		Tasks []struct {
-			GrowthTask
-			Progress json.RawMessage `json:"progress"`
-		} `json:"tasks"`
+		Tasks []json.RawMessage `json:"tasks"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil
 	}
 	out := make([]GrowthTask, 0, len(resp.Tasks))
-	for _, t := range resp.Tasks {
+	for _, rawTask := range resp.Tasks {
+		var t struct {
+			GrowthTask
+			Progress json.RawMessage `json:"progress"`
+		}
+		if json.Unmarshal(rawTask, &t) != nil {
+			continue
+		}
 		task := t.GrowthTask
 		if len(t.Progress) > 0 && string(t.Progress) != "null" {
 			var pr struct {
@@ -258,9 +269,27 @@ func ParseGrowthTasks(data json.RawMessage) []GrowthTask {
 				task.Current, task.Target = pr.Current, pr.Target
 			}
 		}
-		task.Claimed = task.AcceptStatus == "claimed"
-		task.Claimable = !task.Claimed && !task.Locked &&
-			(task.AcceptStatus == "completed" || (task.Target > 0 && task.Current >= task.Target))
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(rawTask, &fields)
+		if v, ok := fields["claimed"]; ok {
+			var b bool
+			if json.Unmarshal(v, &b) == nil {
+				task.ClaimedExplicit = true
+				task.Claimed = b
+			}
+		} else {
+			task.Claimed = task.AcceptStatus == "claimed"
+		}
+		if v, ok := fields["claimable"]; ok {
+			var b bool
+			if json.Unmarshal(v, &b) == nil {
+				task.ClaimableExplicit = true
+				task.Claimable = b && !task.Claimed && !task.Locked
+			}
+		} else {
+			task.Claimable = !task.Claimed && !task.Locked &&
+				(task.AcceptStatus == "completed" || (task.Target > 0 && task.Current >= task.Target))
+		}
 		out = append(out, task)
 	}
 	return out

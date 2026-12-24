@@ -156,7 +156,11 @@ func HandleCreditsFloorGet() internal.ManagementResponse {
 		}
 		if snap, cerr := internal.Info.GetCachedCredits(acc); cerr == nil && snap != nil {
 			row["remain"] = snap.Remain
-			row["trigger"] = floor > 0 && snap.Remain <= floor
+			// Match PrecheckCreditsFloor: unlimited plans (sentinel remain/size < 0)
+			// have no numeric balance and never trip the floor.
+			unlimited := snap.Remain < 0 || snap.Size < 0
+			row["unlimited"] = unlimited
+			row["trigger"] = floor > 0 && !unlimited && snap.Remain <= floor
 		}
 		items = append(items, row)
 	}
@@ -205,5 +209,17 @@ func HandleCreditsFloorSet(body []byte) internal.ManagementResponse {
 		_ = e
 		internal.Info.Invalidate(acc)
 	}
-	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "auth_index": authIndex, "credits_floor": floor})
+	resp := map[string]any{"ok": true, "auth_index": authIndex, "credits_floor": floor}
+	// Include current balance/trigger when available so the panel badge matches
+	// the executor immediately after saving, not only after the next poll.
+	if e, acc, ferr := internal.FindAccountEntry(authIndex); ferr == nil && acc != nil {
+		_ = e
+		if snap, cerr := internal.Info.GetCachedCredits(acc); cerr == nil && snap != nil {
+			unlimited := snap.Remain < 0 || snap.Size < 0
+			resp["remain"] = snap.Remain
+			resp["unlimited"] = unlimited
+			resp["trigger"] = floor > 0 && !unlimited && snap.Remain <= floor
+		}
+	}
+	return internal.JSONResp(http.StatusOK, resp)
 }

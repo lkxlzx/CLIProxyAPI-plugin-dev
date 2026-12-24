@@ -9,7 +9,9 @@ package schedule
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -20,6 +22,7 @@ import (
 var (
 	schedEnabledFlag int32
 	schedLoadOnce    sync.Once
+	schedLoadErr     error
 )
 
 // loadPersistedSchedState restores the persisted toggle exactly once. Done lazily
@@ -27,7 +30,12 @@ var (
 // loaded its auth files; init runs too early.
 func loadPersistedSchedState() {
 	schedLoadOnce.Do(func() {
-		if internal.LoadSchedEnabled() {
+		enabled, ok := internal.LoadSchedEnabled()
+		if !ok {
+			schedLoadErr = fmt.Errorf("scheduling state unreadable")
+			return
+		}
+		if enabled {
 			atomic.StoreInt32(&schedEnabledFlag, 1)
 		}
 	})
@@ -39,12 +47,24 @@ func SchedEnabled() bool {
 	return atomic.LoadInt32(&schedEnabledFlag) == 1
 }
 
+// SchedEnabledKnown reports whether the persisted toggle was readable.
+func SchedEnabledKnown() bool {
+	loadPersistedSchedState()
+	return schedLoadErr == nil
+}
+
 // init wires the global scheduling toggle into internal.ApplySmartSchedulingFor.
 func init() { internal.SetSchedEnabledHook(SchedEnabled) }
 
 // HandleSchedulingGet implements GET /plugins/scheduling.
 func HandleSchedulingGet() internal.ManagementResponse {
-	return internal.JSONResp(http.StatusOK, map[string]any{"enabled": SchedEnabled()})
+	enabled := SchedEnabled()
+	resp := map[string]any{"enabled": enabled}
+	if !SchedEnabledKnown() {
+		resp["unknown"] = true
+		resp["error"] = "scheduling state unreadable"
+	}
+	return internal.JSONResp(http.StatusOK, resp)
 }
 
 // HandleSchedulingSet implements POST /plugins/scheduling.
@@ -53,32 +73,57 @@ func HandleSchedulingSet(body []byte) internal.ManagementResponse {
 		Enabled *bool `json:"enabled"`
 	}
 	_ = json.Unmarshal(body, &req)
-	en := false
-	if req.Enabled != nil {
-		en = *req.Enabled
+	if req.Enabled == nil {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "enabled (bool) is required"})
+	}
+	en := *req.Enabled
+	// Persist before publishing runtime state: a failed save must not change the
+	// process toggle. If disabling, clear per-account scheduling only after the
+	// persisted value is confirmed, and report cleanup failures separately.
+	if err := internal.PersistSchedEnabled(en); err != nil {
+		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": "persist scheduling failed: " + err.Error()})
 	}
 	if en {
 		atomic.StoreInt32(&schedEnabledFlag, 1)
-	} else {
-		atomic.StoreInt32(&schedEnabledFlag, 0)
-		clearSchedulingFromAll()
+		return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "enabled": true})
 	}
-	internal.PersistSchedEnabled(en) // survive plugin reload
-	return internal.JSONResp(http.StatusOK, map[string]any{"enabled": en})
+	atomic.StoreInt32(&schedEnabledFlag, 0)
+	cleanupErr := clearSchedulingFromAll()
+	resp := map[string]any{"ok": true, "enabled": false}
+	if cleanupErr != nil {
+		resp["cleanup_error"] = cleanupErr.Error()
+		resp["cleanup_failed"] = true
+	}
+	return internal.JSONResp(http.StatusOK, resp)
+}
+
+// HandleSchedulingCleanup retries only the per-account scheduling cleanup
+// without changing the persisted toggle (used after a partial cleanup failure
+// while disabling).
+func HandleSchedulingCleanup() internal.ManagementResponse {
+	if SchedEnabled() {
+		return internal.JSONResp(http.StatusConflict, map[string]any{"ok": false, "error": "scheduling is still enabled; disable it before cleanup"})
+	}
+	if err := clearSchedulingFromAll(); err != nil {
+		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "cleanup_failed": true, "cleanup_error": err.Error()})
+	}
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "cleanup_failed": false})
 }
 
 // clearSchedulingFromAll restores the PRE-WRITE priority/weight in every auth
 // doc when smart scheduling is turned off. Restores from sched_prev_* backups.
 // If an account had no explicit priority/weight before, the fields are REMOVED
 // (CPA defaults: priority=0, weight=1). NOTE: never write weight=0 — CPA excludes
-// weight<=0 from routing (requirePositiveWeight).
-func clearSchedulingFromAll() {
+// weight<=0 from routing (requirePositiveWeight). It returns a cleanup error
+// without undoing the persisted disable state.
+func clearSchedulingFromAll() error {
 	files, err := hostauth.ListAuthFiles()
 	if err != nil {
-		return
+		return fmt.Errorf("list auth files: %w", err)
 	}
+	var failed []string
 	for _, f := range files {
-		_ = hostauth.UpdateAuth(f.AuthIndex, func(doc map[string]json.RawMessage) (bool, error) {
+		if err := hostauth.UpdateAuth(f.AuthIndex, func(doc map[string]json.RawMessage) (bool, error) {
 			if _, isExport := doc["accounts"]; isExport {
 				return false, nil
 			}
@@ -94,8 +139,14 @@ func clearSchedulingFromAll() {
 			delete(doc, "sched_prev_priority")
 			delete(doc, "sched_prev_weight")
 			return true, nil
-		})
+		}); err != nil {
+			failed = append(failed, f.AuthIndex+": "+err.Error())
+		}
 	}
+	if len(failed) > 0 {
+		return fmt.Errorf("cleanup failed for %d account(s): %s", len(failed), strings.Join(failed, "; "))
+	}
+	return nil
 }
 
 // restoreInt sets doc[key] from doc[backupKey] if present, else removes doc[key].

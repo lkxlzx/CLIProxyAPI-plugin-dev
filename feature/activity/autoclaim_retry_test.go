@@ -50,17 +50,19 @@ func TestStampAutoClaimResultRetriesOnFailure(t *testing.T) {
 		t.Fatal("retry backoff must grow")
 	}
 
-	// Third failure hits maxAutoClaimRetries: close the day.
+	// Third failure hits maxAutoClaimRetries: close the day using the injected
+	// business clock, not the wall clock.
 	stampAutoClaimResult(idx, "", errors.New("timeout"), now.Add(3*time.Hour))
 	cfg = loadPluginState().AutoClaim[idx]
-	if cfg.LastRunDate != shared.TodayCST() || cfg.RetryAfter != "" {
+	wantDay := now.In(shared.CSTLoc).Format("2006-01-02")
+	if cfg.LastRunDate != wantDay || cfg.RetryAfter != "" {
 		t.Fatalf("max retries must close day: %+v", cfg)
 	}
 
 	// Success clears retry state and closes the day.
 	stampAutoClaimResult(idx, "签到成功", nil, now.Add(4*time.Hour))
 	cfg = loadPluginState().AutoClaim[idx]
-	if cfg.LastRunDate != shared.TodayCST() || cfg.FailCount != 0 || cfg.RetryAfter != "" || cfg.LastResult != "签到成功" {
+	if cfg.LastRunDate != wantDay || cfg.FailCount != 0 || cfg.RetryAfter != "" || cfg.LastResult != "签到成功" {
 		t.Fatalf("success state = %+v", cfg)
 	}
 }

@@ -35,19 +35,53 @@ type autoClaimConfig struct {
 	LastRunDate     string   `json:"last_run_date,omitempty"`
 	LastRunAt       string   `json:"last_run_at,omitempty"`
 	LastResult      string   `json:"last_result,omitempty"`
+	// RunID identifies the current or last run so the UI can distinguish a new
+	// terminal state from an old placeholder.
+	RunID    string `json:"run_id,omitempty"`
+	RunState string `json:"run_state,omitempty"`
+	// ActionProgress stores the last confirmed action/sub-step state for the CST
+	// business day, keyed by action name. It prevents a retry after a later
+	// action fails from replaying a conversation or reward action that already
+	// succeeded.
+	ActionProgress map[string]string `json:"action_progress,omitempty"`
+	ProgressDate   string            `json:"progress_date,omitempty"`
+	// ActionAttempts records the number of attempts for an action on the
+	// current business day, so a retry can back off instead of re-sending a
+	// side-effecting request in a tight loop.
+	ActionAttempts map[string]int `json:"action_attempts,omitempty"`
 	// FailCount / RetryAfter let a failed scheduled run retry later the same
 	// day instead of being stamped as "done today". Without them a single
 	// transient failure (expired token, upstream 5xx) silenced the account
 	// until the next calendar day.
 	FailCount  int    `json:"fail_count,omitempty"`
 	RetryAfter string `json:"retry_after,omitempty"`
+	// LastAttemptDate is the CST business day of the last run attempt (success
+	// or failure). A new day resets FailCount/RetryAfter without waiting for a
+	// success or max-retry close.
+	LastAttemptDate string `json:"last_attempt_date,omitempty"`
+	// ConfigVersion versions the action-list semantics. Version 0 means the
+	// record predates explicit versioning; migration is read-only and only
+	// changes defaults when the stored action list matches a known historical
+	// default (so a user's custom list is never overwritten).
+	ConfigVersion int `json:"config_version,omitempty"`
+	// ActionsSource records whether the action list came from an explicit user
+	// save ("user") or was inherited from a legacy default ("legacy").
+	ActionsSource string `json:"actions_source,omitempty"`
 }
+
+// currentAutoClaimConfigVersion is bumped whenever the default action list or
+// its semantics change. Migration only maps records that provably match a
+// previous default.
+const currentAutoClaimConfigVersion = 2
 
 // maxAutoClaimRetries bounds same-day retries after a failed scheduled run.
 // Backoff doubles per attempt: 15m, 30m, 60m, then give up until tomorrow.
 const (
 	maxAutoClaimRetries = 3
 	autoClaimRetryBase  = 15 * time.Minute
+	// maxActionAttemptsPerDay bounds same-day retries of a single failed action
+	// (e.g. a permanently failing task) so the scheduler does not hammer it.
+	maxActionAttemptsPerDay = 3
 )
 
 func autoClaimRetryDelay(fails int) time.Duration {
@@ -71,9 +105,11 @@ type pluginStateFile struct {
 }
 
 var (
-	pluginStateMu  sync.Mutex
-	autoClaimRunMu sync.Mutex
-	schedOnce      sync.Once
+	pluginStateMu         sync.Mutex
+	autoClaimRunMu        sync.Mutex
+	autoClaimLocksMu      sync.Mutex
+	autoClaimAccountLocks = map[string]*sync.Mutex{}
+	schedOnce             sync.Once
 	// schedStop is closed by StopSchedulers to halt all background tickers when
 	// the host unloads/reloads the plugin (otherwise they keep hitting upstream
 	// and re-binding the 8788 callback port).
@@ -85,7 +121,16 @@ func pluginStatePath() string {
 	return shared.ResolveStorePath(hostauth.AuthDir(), pluginStateFileName)
 }
 
+var (
+	pluginStateOverride *pluginStateFile
+	pluginStateSaveErr  error
+	pluginStateMuHeld   bool
+)
+
 func loadPluginState() *pluginStateFile {
+	if pluginStateOverride != nil {
+		return pluginStateOverride
+	}
 	st := &pluginStateFile{AutoClaim: map[string]autoClaimConfig{}}
 	shared.LoadJSONFile(pluginStatePath(), st)
 	if st.AutoClaim == nil {
@@ -94,7 +139,15 @@ func loadPluginState() *pluginStateFile {
 	return st
 }
 
-func savePluginState(st *pluginStateFile) error { return shared.SaveJSONFile(pluginStatePath(), st) }
+func savePluginState(st *pluginStateFile) error {
+	if pluginStateSaveErr != nil {
+		return pluginStateSaveErr
+	}
+	if pluginStateOverride != nil {
+		return nil
+	}
+	return shared.SaveJSONFile(pluginStatePath(), st)
+}
 
 func updatePluginState(mutate func(*pluginStateFile) error) error {
 	pluginStateMu.Lock()
@@ -103,7 +156,31 @@ func updatePluginState(mutate func(*pluginStateFile) error) error {
 	if err := mutate(st); err != nil {
 		return err
 	}
-	return savePluginState(st)
+	if err := savePluginState(st); err != nil {
+		// Persist failure must be visible to the caller; the in-memory override
+		// still keeps the progress marker so the process cannot silently replay.
+		if pluginStateOverride != nil {
+			pluginStateOverride = st
+		}
+		return err
+	}
+	if pluginStateOverride != nil {
+		pluginStateOverride = st
+	}
+	return nil
+}
+
+// autoClaimAccountLock returns the per-account run mutex. Different accounts
+// can run concurrently; the same account serialises manual and scheduled runs.
+func autoClaimAccountLock(authIndex string) *sync.Mutex {
+	autoClaimLocksMu.Lock()
+	defer autoClaimLocksMu.Unlock()
+	lk := autoClaimAccountLocks[authIndex]
+	if lk == nil {
+		lk = &sync.Mutex{}
+		autoClaimAccountLocks[authIndex] = lk
+	}
+	return lk
 }
 
 func normalizeAutoClaimTime(v string) (string, error) {
@@ -177,14 +254,125 @@ func autoClaimView(authIndex string, cfg autoClaimConfig, configured bool) map[s
 	if interval <= 0 {
 		interval = defaultAutoClaimIntervalSeconds
 	}
+	// Migration warning: a legacy CN list that predates daily_bonus is kept
+	// verbatim (never silently upgraded because it consumes a paid chat) but
+	// surfaced so the operator can opt in explicitly.
+	migrationWarning := ""
+	if cfg.ActionsSource == "legacy" {
+		hasDaily := false
+		for _, a := range cfg.Actions {
+			if strings.EqualFold(strings.TrimSpace(a), "daily_bonus") {
+				hasDaily = true
+				break
+			}
+		}
+		if !hasDaily {
+			migrationWarning = "旧默认动作列表缺少每日活跃；不会自动新增（会产生一次模型调用），如需启用请手动勾选"
+		}
+	}
 	return map[string]any{
 		"auth_index": authIndex, "enabled": cfg.Enabled, "time": cfg.Time,
-		"actions": cfg.Actions, "interval_seconds": interval, "claim_only": cfg.ClaimOnly,
-		"next_run_at": nextRunFor(cfg, time.Now()), "last_run_at": cfg.LastRunAt, "last_result": cfg.LastResult,
+		"migration_warning": migrationWarning,
+		"actions":           cfg.Actions, "interval_seconds": interval, "claim_only": cfg.ClaimOnly,
+		"last_attempt_date": cfg.LastAttemptDate,
+		"next_run_at":       nextRunFor(cfg, time.Now()), "last_run_at": cfg.LastRunAt, "last_result": cfg.LastResult,
+		"run_id": cfg.RunID, "run_state": cfg.RunState,
+		"config_version": cfg.ConfigVersion, "actions_source": cfg.ActionsSource,
+		"progress_date": cfg.ProgressDate,
 		// configured lets the UI distinguish "never set" from "reset to default",
 		// so it stops painting every unconfigured row as a 09:00 schedule.
 		"configured": configured,
 	}
+}
+
+// legacyAutoActions lists historical default action sets per provider. A stored
+// list is only migrated when it matches one of these verbatim (order and
+// contents), so a user-customized list is never rewritten.
+func legacyAutoActions(prov core.Provider) [][]string {
+	switch prov {
+	case core.ProviderWBCN:
+		return [][]string{
+			{"checkin", "growth_tasks", "travel", "streak_lottery", "buddy_open"},
+			{"checkin", "daily_bonus", "growth_tasks", "travel", "streak_lottery", "buddy_open"},
+		}
+	case core.ProviderCodeArts, core.ProviderWBIntl:
+		return [][]string{{"checkin"}}
+	}
+	return nil
+}
+
+func actionsEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if strings.TrimSpace(a[i]) != strings.TrimSpace(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// effectiveAutoActions resolves the action chain for a stored config. A legacy
+// record whose list matches a known historical default is migrated to the
+// current default in memory; a custom list is preserved untouched. An empty
+// list means "use provider default" only for records never explicitly saved.
+// A CN legacy default that predates daily_bonus is NOT upgraded to the current
+// default automatically because daily_bonus consumes a paid model request;
+// the caller must opt in explicitly.
+func effectiveAutoActions(cfg autoClaimConfig, prov core.Provider) []string {
+	if cfg.ConfigVersion >= currentAutoClaimConfigVersion {
+		if len(cfg.Actions) > 0 {
+			return append([]string(nil), cfg.Actions...)
+		}
+		return defaultAutoActions(prov)
+	}
+	if len(cfg.Actions) == 0 {
+		return defaultAutoActions(prov)
+	}
+	if cfg.ActionsSource != "user" {
+		for _, legacy := range legacyAutoActions(prov) {
+			if actionsEqual(cfg.Actions, legacy) {
+				// Never silently add a consuming action to an existing list.
+				if prov == core.ProviderWBCN && len(cfg.Actions) == len(legacyAutoActions(prov)[0]) {
+					return append([]string(nil), cfg.Actions...)
+				}
+				return defaultAutoActions(prov)
+			}
+		}
+	}
+	return append([]string(nil), cfg.Actions...)
+}
+
+// migrateAutoClaimConfig upgrades a stored record in memory to the current
+// config version. It is pure (no persistence) and idempotent.
+func migrateAutoClaimConfig(cfg autoClaimConfig, prov core.Provider) autoClaimConfig {
+	if cfg.ConfigVersion >= currentAutoClaimConfigVersion {
+		return cfg
+	}
+	if len(cfg.Actions) == 0 {
+		cfg.Actions = defaultAutoActions(prov)
+		cfg.ActionsSource = "legacy"
+		cfg.ConfigVersion = currentAutoClaimConfigVersion
+		return cfg
+	}
+	if cfg.ActionsSource != "user" {
+		for i, legacy := range legacyAutoActions(prov) {
+			if actionsEqual(cfg.Actions, legacy) {
+				cfg.ActionsSource = "legacy"
+				// The pre-daily_bonus CN default is preserved verbatim and left
+				// at its old version so the UI keeps surfacing the migration
+				// warning (never silently add a consuming chat action).
+				if prov == core.ProviderWBCN && i == 0 {
+					return cfg
+				}
+				cfg.ConfigVersion = currentAutoClaimConfigVersion
+				return cfg
+			}
+		}
+	}
+	cfg.ConfigVersion = currentAutoClaimConfigVersion
+	return cfg
 }
 
 // HandleAutoClaimGet implements GET /plugins/growth/auto-claim: {items:[...]}.
@@ -202,6 +390,9 @@ func HandleAutoClaimGet() internal.ManagementResponse {
 		cfg, ok := st.AutoClaim[e.AuthIndex]
 		if !ok {
 			cfg = autoClaimConfig{Enabled: false, Time: "09:00"}
+		}
+		if acc, aerr := internal.AccountFromEntry(e); aerr == nil && acc != nil {
+			cfg = migrateAutoClaimConfig(cfg, acc.Provider)
 		}
 		v := autoClaimView(e.AuthIndex, cfg, ok)
 		v["name"] = e.Name
@@ -254,6 +445,7 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 		}
 		if req.Actions != nil {
 			cfg.Actions = append([]string(nil), req.Actions...)
+			cfg.ActionsSource = "user"
 		}
 		if req.IntervalSeconds != nil {
 			n, e := normalizeAutoClaimInterval(*req.IntervalSeconds)
@@ -273,6 +465,9 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 			cfg.FailCount = 0
 			cfg.RetryAfter = ""
 		}
+		if cfg.ConfigVersion < currentAutoClaimConfigVersion {
+			cfg.ConfigVersion = currentAutoClaimConfigVersion
+		}
 		st.AutoClaim[authIndex] = cfg
 		return nil
 	}); err != nil {
@@ -287,13 +482,25 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 		acc, aerr := internal.AccountFromEntry(e)
 		if err != nil || aerr != nil || acc == nil {
 			out["run_error"] = "account not found"
-		} else if !autoClaimRunMu.TryLock() {
-			out["run_error"] = "已有自动领取任务正在执行，请稍后再试"
+		} else if !autoClaimAccountLock(authIndex).TryLock() {
+			out["run_error"] = "该账号已有自动领取任务正在执行，请稍后再试"
 		} else {
 			out["run_triggered"] = true
 			out["run_result"] = "已触发，后台执行中"
+			runID := fmt.Sprintf("auto-%d", time.Now().UnixNano())
+			out["run_id"] = runID
+			out["run_state"] = "running"
+			cfg.RunID = runID
+			cfg.RunState = "running"
+			_ = updatePluginState(func(st *pluginStateFile) error {
+				u := st.AutoClaim[authIndex]
+				u.RunID = runID
+				u.RunState = "running"
+				st.AutoClaim[authIndex] = u
+				return nil
+			})
 			go func(authIndex string, acc *core.Account, cfg autoClaimConfig) {
-				defer autoClaimRunMu.Unlock()
+				defer autoClaimAccountLock(authIndex).Unlock()
 				result, errRun := runAutoClaimForAccount(acc, authIndex, cfg)
 				stampAutoClaimResult(authIndex, result, errRun, time.Now())
 				internal.Info.Invalidate(acc)
@@ -302,6 +509,30 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 		}
 	}
 	return internal.JSONResp(http.StatusOK, out)
+}
+
+// persistActionProgress writes the per-action progress for the CST business
+// day. It returns an error so the caller can refuse to start a side-effecting
+// action when the progress cannot be durably recorded.
+func persistActionProgress(authIndex, businessDay string, progress map[string]string, attempts map[string]int) error {
+	return updatePluginState(func(st *pluginStateFile) error {
+		u := st.AutoClaim[authIndex]
+		u.ProgressDate = businessDay
+		u.ActionProgress = make(map[string]string, len(progress))
+		for k, v := range progress {
+			u.ActionProgress[k] = v
+		}
+		if len(attempts) > 0 {
+			u.ActionAttempts = make(map[string]int, len(attempts))
+			for k, v := range attempts {
+				u.ActionAttempts[k] = v
+			}
+		} else {
+			u.ActionAttempts = nil
+		}
+		st.AutoClaim[authIndex] = u
+		return nil
+	})
 }
 
 // runAutoClaimForAccount executes the configured action chain for one account.
@@ -315,10 +546,7 @@ func runAutoClaimForAccount(acc *core.Account, authIndex string, cfg autoClaimCo
 		acc = fresh
 	}
 	region := internal.ProviderRegion(acc.Provider)
-	actions := cfg.Actions
-	if len(actions) == 0 {
-		actions = defaultAutoActions(acc.Provider)
-	}
+	actions := effectiveAutoActions(cfg, acc.Provider)
 	interval := time.Duration(cfg.IntervalSeconds) * time.Second
 	if interval <= 0 {
 		interval = time.Duration(defaultAutoClaimIntervalSeconds) * time.Second
@@ -326,36 +554,121 @@ func runAutoClaimForAccount(acc *core.Account, authIndex string, cfg autoClaimCo
 	var parts []string
 	var firstErr error
 	executed := 0
+	ranActions := 0
+	businessDay := shared.NowCST().Format("2006-01-02")
+	// Actions are persisted with progress per CST business day so a retry after
+	// one action fails does not replay actions that already succeeded.
+	progress := map[string]string{}
+	attempts := map[string]int{}
+	if cfg.ProgressDate == businessDay {
+		for k, v := range cfg.ActionProgress {
+			progress[k] = v
+		}
+		for k, v := range cfg.ActionAttempts {
+			attempts[k] = v
+		}
+	}
+	saveProgress := func(action, state string) error {
+		progress[action] = state
+		return persistActionProgress(authIndex, businessDay, progress, attempts)
+	}
+	// persistFailure tracks a post-action write failure: the outcome is unknown
+	// to durable storage, so the action must not be replayed automatically.
+	persistFailure := false
+	if err := updatePluginState(func(st *pluginStateFile) error {
+		u := st.AutoClaim[authIndex]
+		if u.RunID == "" {
+			u.RunID = cfg.RunID
+		}
+		if u.RunState == "" {
+			u.RunState = "running"
+		}
+		st.AutoClaim[authIndex] = u
+		return nil
+	}); err != nil {
+		return "", fmt.Errorf("persist run state: %w", err)
+	}
 	for _, action := range actions {
 		key := strings.ToLower(strings.TrimSpace(action))
 		// daily_bonus = CN daily chat-activity report. Intl now uses check-in,
 		// which is handled by the "checkin" action below.
 		if key == "daily_bonus" && region != "cn" {
+			progress[key] = "skipped"
+			parts = append(parts, "每日活跃不适用于当前区域")
 			continue
 		}
 		if key != "daily_bonus" && region != "cn" && region != "intl" && region != "codearts" {
 			continue
 		}
+		if progress[key] == "succeeded" {
+			parts = append(parts, "已跳过已完成:"+key)
+			continue
+		}
+		if progress[key] == "in_progress" || progress[key] == "unknown" {
+			parts = append(parts, "待核对未知:"+key)
+			continue
+		}
+		// Pre-write an in-progress marker before any side-effecting call. If the
+		// process dies or the call times out, the marker remains and the next
+		// run refuses to replay the action until it is reconciled.
+		if err := saveProgress(key, "in_progress"); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("progress persist failed: %w", err)
+			}
+			parts = append(parts, "进度持久化失败，已停止:"+key)
+			break
+		}
+		// Per-action same-day retry cap: a repeatedly failing action must not
+		// be re-sent indefinitely in tight loops. Successful/unknown actions are
+		// handled by progress above; failed actions stop after maxActionAttempts.
+		if attempts[key] >= maxActionAttemptsPerDay {
+			parts = append(parts, "今日重试已达上限:"+key)
+			progress[key] = "failed"
+			continue
+		}
+		attempts[key]++
+		_ = persistActionProgress(authIndex, businessDay, progress, attempts)
 		if executed > 0 && interval > 0 {
 			time.Sleep(interval)
 		}
 		executed++
+		ranActions++
+		actionOK := true
+		actionUnknown := false
 		switch key {
 		case "checkin":
 			if acc.Provider != core.ProviderWBCN && acc.Provider != core.ProviderWBIntl && acc.Provider != core.ProviderCodeArts {
+				parts = append(parts, "签到不适用于当前账号")
+				progress[key] = "skipped"
 				continue
 			}
 			r := checkinOne(acc, authIndex)
-			if ok, _ := r["ok"].(bool); !ok {
+			ok, _ := r["ok"].(bool)
+			status := shared.Str(r["status"])
+			if !ok && status != "no_activity" {
+				msg := fmt.Sprintf("%v", r["message"])
 				if firstErr == nil {
-					firstErr = fmt.Errorf("%v", r["message"])
+					firstErr = fmt.Errorf("%s", msg)
 				}
-				parts = append(parts, "签到失败")
+				if isAmbiguousActionErr(fmt.Errorf("%s", msg)) {
+					parts = append(parts, "签到结果未知，待核对")
+					actionOK = false
+					actionUnknown = true
+				} else {
+					parts = append(parts, "签到失败")
+					actionOK = false
+				}
+			} else if status == "no_activity" {
+				parts = append(parts, "签到无活动")
+			} else if status == "already" {
+				parts = append(parts, "签到已签")
 			} else {
 				parts = append(parts, "签到成功")
 			}
 		case "growth_tasks":
 			if acc.Provider != core.ProviderWBCN {
+				parts = append(parts, "成长任务不适用于当前账号")
+				progress[key] = "skipped"
 				continue
 			}
 			credit, logs, err := runGrowthTaskAutomation(acc, true)
@@ -363,7 +676,14 @@ func runAutoClaimForAccount(acc *core.Account, authIndex string, cfg autoClaimCo
 				if firstErr == nil {
 					firstErr = err
 				}
-				parts = append(parts, "任务执行失败")
+				if isAmbiguousActionErr(err) {
+					parts = append(parts, "任务执行结果未知，待核对")
+					actionOK = false
+					actionUnknown = true
+				} else {
+					parts = append(parts, "任务执行失败")
+					actionOK = false
+				}
 			} else if len(logs) > 0 {
 				parts = append(parts, fmt.Sprintf("成长任务 +%d [%s]", credit, strings.Join(logs, "；")))
 			} else {
@@ -371,59 +691,201 @@ func runAutoClaimForAccount(acc *core.Account, authIndex string, cfg autoClaimCo
 			}
 		case "travel":
 			if acc.Provider != core.ProviderWBCN {
+				parts = append(parts, "猫猫旅行不适用于当前账号")
+				progress[key] = "skipped"
 				continue
 			}
 			if msg, err := runAutoTravel(acc, authIndex); err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
-				parts = append(parts, "猫猫旅行失败")
+				if isAmbiguousActionErr(err) {
+					parts = append(parts, "猫猫旅行结果未知，待核对")
+					actionOK = false
+					actionUnknown = true
+				} else {
+					parts = append(parts, "猫猫旅行失败")
+					actionOK = false
+				}
 			} else {
 				parts = append(parts, msg)
 			}
 		case "streak_lottery":
 			if acc.Provider != core.ProviderWBCN {
+				parts = append(parts, "连登抽奖不适用于当前账号")
+				progress[key] = "skipped"
 				continue
 			}
 			if msg, err := runAutoStreakLottery(acc); err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
-				parts = append(parts, "连登抽奖失败")
+				if isAmbiguousActionErr(err) {
+					parts = append(parts, "连登抽奖结果未知，待核对")
+					actionOK = false
+					actionUnknown = true
+				} else {
+					parts = append(parts, "连登抽奖失败")
+					actionOK = false
+				}
 			} else {
 				parts = append(parts, msg)
 			}
 		case "buddy_open":
 			if acc.Provider != core.ProviderWBCN {
+				parts = append(parts, "盲盒不适用于当前账号")
+				progress[key] = "skipped"
 				continue
 			}
 			if msg, err := autoOpenBuddy(acc); err != nil {
 				if firstErr == nil {
 					firstErr = err
 				}
-				parts = append(parts, "盲盒开启失败")
+				if isAmbiguousActionErr(err) {
+					parts = append(parts, "盲盒开启结果未知，待核对")
+					actionOK = false
+					actionUnknown = true
+				} else {
+					parts = append(parts, "盲盒开启失败")
+					actionOK = false
+				}
 			} else {
 				parts = append(parts, msg)
 			}
 		case "daily_bonus":
 			// CN: one real model request + report (the model request is what
-			// the server counts as daily activity / consecutive login).
-			berr := cnDailyActivity(acc, authIndex)
-			if berr != nil {
-				if firstErr == nil {
-					firstErr = berr
+			// the server counts as daily activity / consecutive login). The
+			// conversation and the report are tracked as sub-steps so a failed
+			// report never replays a successful conversation.
+			if progress["daily_bonus:chat"] != "succeeded" {
+				chatUnknown, cerr := cnDailyActivityChatOutcome(acc, authIndex)
+				if cerr != nil {
+					if firstErr == nil {
+						firstErr = cerr
+					}
+					if chatUnknown {
+						// The request may have reached upstream; do NOT auto-retry
+						// the conversation. Leave an unknown marker for manual
+						// reconciliation.
+						progress[key] = "unknown"
+						progress["daily_bonus:chat"] = "unknown"
+						parts = append(parts, "每日活跃对话结果未知，待核对")
+						actionOK = false
+						actionUnknown = true
+					} else {
+						parts = append(parts, "每日活跃对话失败")
+						actionOK = false
+					}
+				} else if serr := saveProgress("daily_bonus:chat", "succeeded"); serr != nil {
+					if firstErr == nil {
+						firstErr = serr
+					}
+					parts = append(parts, "每日活跃对话完成但进度保存失败")
+					actionOK = false
 				}
-				parts = append(parts, "每日活跃失败")
-			} else {
-				parts = append(parts, "每日活跃成功")
+			}
+			if actionOK && !actionUnknown {
+				if rerr := reportActivity(acc); rerr != nil {
+					if firstErr == nil {
+						firstErr = rerr
+					}
+					parts = append(parts, "每日活跃上报失败")
+					actionOK = false
+				} else {
+					parts = append(parts, "每日活跃成功")
+				}
+			}
+		default:
+			parts = append(parts, "未知动作:"+key)
+			progress[key] = "skipped"
+			continue
+		}
+		if actionUnknown {
+			if serr := saveProgress(key, "unknown"); serr != nil {
+				persistFailure = true
+				if firstErr == nil {
+					firstErr = serr
+				}
+				parts = append(parts, "结果未知且进度持久化失败:"+key)
+			}
+		} else if actionOK {
+			if serr := saveProgress(key, "succeeded"); serr != nil {
+				persistFailure = true
+				if firstErr == nil {
+					firstErr = serr
+				}
+				parts = append(parts, "执行成功但进度持久化失败:"+key)
+			}
+		} else {
+			// A failed action may or may not have reached upstream. Keep a
+			// failed marker so a retry is allowed, but preserve any sub-step
+			// successes already recorded (e.g. daily_bonus:chat).
+			if serr := saveProgress(key, "failed"); serr != nil {
+				persistFailure = true
+				if firstErr == nil {
+					firstErr = serr
+				}
+				parts = append(parts, "失败结果持久化失败:"+key)
 			}
 		}
 	}
+	if persistFailure {
+		// Refuse further automatic replay until the operator reconciles; the
+		// in-memory marker remains in the override map when a store error was
+		// injected.
+		if len(parts) == 0 {
+			parts = append(parts, "进度持久化异常")
+		}
+	} else if len(progress) > 0 {
+		// Persist skipped/not-applicable classifications recorded during the
+		// run so a later retry does not re-evaluate them as unexecuted.
+		_ = persistActionProgress(authIndex, businessDay, progress, attempts)
+	}
+	if firstErr != nil && len(progress) > 0 {
+		// Some actions may have completed before the failure. Surface that as
+		// partial rather than a flat failed state so the UI can report it.
+		anyOK := false
+		for _, st := range progress {
+			if st == "succeeded" {
+				anyOK = true
+				break
+			}
+		}
+		if anyOK {
+			_ = updatePluginState(func(st *pluginStateFile) error {
+				u := st.AutoClaim[authIndex]
+				u.RunState = "partial"
+				st.AutoClaim[authIndex] = u
+				return nil
+			})
+		}
+	}
 	internal.Info.Invalidate(acc)
-	if len(parts) == 0 {
-		parts = append(parts, "无可执行动作")
+	if len(parts) == 0 || ranActions == 0 {
+		if len(parts) == 0 {
+			parts = append(parts, "无可执行动作")
+		}
+		// Nothing ran: report a non-nil error so the run is not stamped as a
+		// successful day and retried later if actions become applicable.
+		if firstErr == nil {
+			firstErr = fmt.Errorf("no applicable actions for %s", acc.Provider)
+		}
 	}
 	return strings.Join(parts, "；"), firstErr
+}
+
+// isAmbiguousActionErr reports whether an action error is a transport timeout
+// or cancellation where the request may have reached upstream. Such outcomes
+// are marked unknown and never auto-retried.
+func isAmbiguousActionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded") ||
+		strings.Contains(msg, "context canceled") || strings.Contains(msg, "canceled") ||
+		strings.Contains(msg, "eof") || strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "http 5")
 }
 
 // autoOpenBuddy opens the buddy box up to affordable quota.
@@ -450,19 +912,36 @@ func autoOpenBuddy(acc *core.Account) (string, error) {
 // run is NOT stamped as done-today until maxAutoClaimRetries is exhausted;
 // instead a retry backoff is stored so the next tick can try again.
 func stampAutoClaimResult(authIndex, result string, errRun error, now time.Time) {
-	_ = updatePluginState(func(st *pluginStateFile) error {
+	if err := updatePluginState(func(st *pluginStateFile) error {
 		u := st.AutoClaim[authIndex]
+		day := now.In(shared.CSTLoc).Format("2006-01-02")
+		// A new business day starts with a clean retry counter; the previous
+		// day's progress stays in the file for reconciliation but is not
+		// inherited by the new day's action chain.
+		if u.LastAttemptDate != "" && u.LastAttemptDate != day {
+			u.FailCount = 0
+			u.RetryAfter = ""
+		}
+		if u.LastRunDate != "" && u.LastRunDate != day {
+			u.FailCount = 0
+			u.RetryAfter = ""
+		}
+		u.LastAttemptDate = day
 		u.LastRunAt = now.Format(time.RFC3339)
 		if errRun == nil {
-			u.LastRunDate = shared.TodayCST()
+			u.LastRunDate = day
 			u.FailCount = 0
 			u.RetryAfter = ""
 			u.LastResult = result
+			u.RunState = "succeeded"
 		} else {
 			u.LastResult = "失败: " + shared.Truncate(errRun.Error(), 160)
 			u.FailCount++
+			if u.RunState != "partial" {
+				u.RunState = "failed"
+			}
 			if u.FailCount >= maxAutoClaimRetries {
-				u.LastRunDate = shared.TodayCST()
+				u.LastRunDate = day
 				u.RetryAfter = ""
 			} else {
 				u.RetryAfter = now.Add(autoClaimRetryDelay(u.FailCount)).Format(time.RFC3339)
@@ -470,7 +949,11 @@ func stampAutoClaimResult(authIndex, result string, errRun error, now time.Time)
 		}
 		st.AutoClaim[authIndex] = u
 		return nil
-	})
+	}); err != nil {
+		shared.Log("warn", "auto-claim result persist failed", map[string]any{
+			"auth_index": authIndex, "error": err.Error(),
+		})
+	}
 }
 
 // --- scheduler -------------------------------------------------------------
@@ -658,10 +1141,6 @@ func runSTSRefreshTick(now time.Time) {
 }
 
 func runAutoClaimTick(now time.Time) {
-	if !autoClaimRunMu.TryLock() {
-		return
-	}
-	defer autoClaimRunMu.Unlock()
 	snapshot := loadPluginState()
 	if len(snapshot.AutoClaim) == 0 {
 		return
@@ -707,9 +1186,19 @@ func runAutoClaimTick(now time.Time) {
 		if aerr != nil || perr != nil || acc == nil {
 			continue
 		}
+		lock := autoClaimAccountLock(authIndex)
+		if !lock.TryLock() {
+			continue // manual run in progress for this account
+		}
+		// Re-read the persisted config under the account lock: a manual run may
+		// have just updated progress/run state while this tick held a snapshot.
+		if latest, ok := loadPluginState().AutoClaim[authIndex]; ok {
+			cfg = latest
+		}
 		result, errRun := runAutoClaimForAccount(acc, authIndex, cfg)
 		stampAutoClaimResult(authIndex, result, errRun, now)
 		invalidateGrowthCache(authIndex)
+		lock.Unlock()
 	}
 }
 

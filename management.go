@@ -65,6 +65,7 @@ func managementRegistrationEnvelope() ([]byte, error) {
 		{Method: http.MethodPost, Path: "/plugins/dailybonus", Description: "Daily activity report."},
 		{Method: http.MethodGet, Path: "/plugins/scheduling", Description: "Scheduling settings."},
 		{Method: http.MethodPost, Path: "/plugins/scheduling", Description: "Set scheduling."},
+		{Method: http.MethodPost, Path: "/plugins/scheduling/cleanup", Description: "Retry scheduling cleanup."},
 		{Method: http.MethodGet, Path: "/plugins/token-quota", Description: "Read token quota."},
 		{Method: http.MethodPost, Path: "/plugins/token-quota", Description: "Set token quota."},
 		{Method: http.MethodPost, Path: "/plugins/token-quota/reset", Description: "Reset token quota."},
@@ -74,6 +75,7 @@ func managementRegistrationEnvelope() ([]byte, error) {
 		{Method: http.MethodPost, Path: "/plugins/growth/tasks", Description: "Growth tasks."},
 		{Method: http.MethodPost, Path: "/plugins/growth/tasks/run", Description: "Run growth tasks."},
 		{Method: http.MethodGet, Path: "/plugins/growth/tasks/run/status", Description: "Growth task run status."},
+		{Method: http.MethodGet, Path: "/plugins/growth/batch/status", Description: "Growth batch run status."},
 		{Method: http.MethodPost, Path: "/plugins/growth/tasks/claim", Description: "Claim growth task."},
 		{Method: http.MethodGet, Path: "/plugins/growth/auto-claim", Description: "Auto-claim settings."},
 		{Method: http.MethodPost, Path: "/plugins/growth/auto-claim", Description: "Set auto-claim."},
@@ -197,6 +199,8 @@ func dispatchManagement(method, path string, req internal.ManagementRequest) int
 		return schedule.HandleSchedulingGet()
 	case method == http.MethodPost && path == "/plugins/scheduling":
 		return schedule.HandleSchedulingSet(req.Body)
+	case method == http.MethodPost && path == "/plugins/scheduling/cleanup":
+		return schedule.HandleSchedulingCleanup()
 	case method == http.MethodPost && path == "/plugins/checkin":
 		return activity.HandleCheckin(req.Body)
 	case method == http.MethodPost && path == "/plugins/dailybonus":
@@ -206,7 +210,9 @@ func dispatchManagement(method, path string, req internal.ManagementRequest) int
 	case method == http.MethodPost && path == "/plugins/growth/tasks/run":
 		return activity.HandleGrowthTaskRun(req.Body)
 	case method == http.MethodGet && path == "/plugins/growth/tasks/run/status":
-		return activity.HandleGrowthTaskRunStatus(internal.FirstQuery(req.Query, "auth_index"))
+		return activity.HandleGrowthTaskRunStatusWithRunID(internal.FirstQuery(req.Query, "auth_index"), internal.FirstQuery(req.Query, "run_id"))
+	case method == http.MethodGet && path == "/plugins/growth/batch/status":
+		return activity.HandleGrowthBatchStatus(internal.FirstQuery(req.Query, "batch_id"))
 	case method == http.MethodPost && path == "/plugins/growth/tasks/claim":
 		return activity.HandleGrowthTaskClaim(req.Body)
 	case method == http.MethodGet && path == "/plugins/growth/auto-claim":

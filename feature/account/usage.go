@@ -38,14 +38,63 @@ func HandleAccountUsage(query map[string][]string) internal.ManagementResponse {
 		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
 	}
 	win := internal.ResolveUsageRange(get("range"), get("start"), get("end"), time.Now())
-	rows, source := internal.CachedMergedCreditHistory(acc, win.Start, win.End)
+	rows, source, meta := internal.CachedMergedCreditHistoryDetailed(acc, win.Start, win.End)
+	usageMeta, _ := meta["usage"].(internal.UsageFetchMeta)
+	grantsMeta, _ := meta["grants"].(internal.UsageFetchMeta)
+	complete := usageMeta.Complete && grantsMeta.Complete
+	if source == "local" {
+		localMeta, _ := meta["local"].(internal.UsageFetchMeta)
+		complete = localMeta.Complete
+	}
+	snapshotID, _ := meta["snapshot_id"].(string)
 	if strings.EqualFold(get("format"), "csv") {
-		return csvUsageResponse(e.Name, acc.Nickname, win, rows)
+		// Export is bound to the snapshot the operator reviewed. If the client
+		// supplies a snapshot_id that no longer matches (cache expired, window
+		// changed, midnight rollover), refuse rather than silently exporting a
+		// different result.
+		if want := get("snapshot_id"); want != "" && snapshotID != "" && want != snapshotID {
+			return internal.JSONResp(http.StatusConflict, map[string]any{
+				"ok": false, "error": "snapshot expired; re-query before exporting",
+				"snapshot_id": snapshotID, "expected_snapshot_id": want,
+			})
+		}
+		if !complete && get("allow_partial") != "1" {
+			reason := "usage or grants are incomplete"
+			if usageMeta.Truncated {
+				reason = "usage ledger truncated: " + internal.FirstNonEmptyLocal(usageMeta.Error, "page cap reached")
+			} else if usageMeta.Error != "" {
+				reason = "usage unavailable: " + usageMeta.Error
+			} else if grantsMeta.Error != "" {
+				reason = "grants unavailable: " + grantsMeta.Error
+			}
+			return internal.JSONResp(http.StatusConflict, map[string]any{
+				"ok": false, "error": "export blocked: " + reason,
+				"complete": false, "truncated": usageMeta.Truncated,
+				"usage_fetched": usageMeta.Fetched, "usage_total": usageMeta.Total,
+				"usage_total_known": usageMeta.TotalKnown, "snapshot_id": snapshotID,
+			})
+		}
+		resp := csvUsageResponse(e.Name, acc.Nickname, win, rows)
+		if snapshotID != "" {
+			resp.Headers.Set("X-Usage-Snapshot", snapshotID)
+		}
+		return resp
+	}
+	asOf := usageMeta.AsOf
+	if asOf == "" {
+		asOf, _ = meta["snapshot_at"].(string)
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{
 		"ok": true, "auth_index": e.AuthIndex, "nickname": acc.Nickname,
 		"range": win.Key, "start": win.Start, "end": win.End,
 		"source": source, "total": len(rows), "items": rows,
+		"sources": meta, "complete": complete,
+		"truncated":     usageMeta.Truncated,
+		"usage_fetched": usageMeta.Fetched, "usage_total": usageMeta.Total,
+		"usage_total_known": usageMeta.TotalKnown,
+		"as_of":             asOf,
+		"snapshot_id":       snapshotID,
+		"snapshot_at":       meta["snapshot_at"],
 	})
 }
 

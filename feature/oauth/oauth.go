@@ -329,8 +329,16 @@ func HandleOAuthPoll(body []byte) internal.ManagementResponse {
 		Metadata map[string]any `json:"metadata"`
 	}
 	_ = json.Unmarshal(body, &req)
+	// Prefer the provider named by the caller. Polling every provider in a fixed
+	// order made one region's unknown state look like another region's result.
+	providers := []core.Provider{}
+	if p := internal.ProviderForParse(internal.FirstNonEmptyLocal(req.Provider, ""), nil); p != "" {
+		providers = append(providers, p)
+	} else {
+		providers = []core.Provider{core.ProviderCodeArts, core.ProviderWBCN, core.ProviderWBIntl}
+	}
 	var result *core.OAuthResult
-	for _, prov := range []core.Provider{core.ProviderCodeArts, core.ProviderWBCN, core.ProviderWBIntl} {
+	for _, prov := range providers {
 		oc, ok := core.Dispatch(prov).(core.OAuthCore)
 		if !ok {
 			continue
@@ -356,6 +364,9 @@ func HandleOAuthPoll(body []byte) internal.ManagementResponse {
 			// Drop any cached credits/info for this account so a re-login of an
 			// existing uid doesn't serve stale data from before this fresh login.
 			internal.Info.Invalidate(result.Account)
+		} else {
+			resp["saved"] = false
+			resp["save_error"] = "save auth failed"
 		}
 	}
 	return internal.JSONResp(http.StatusOK, resp)

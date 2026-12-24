@@ -1156,7 +1156,7 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
         <button class="btn small" id="growthNightBtn" title="接取全部未接任务，并领取所有已完成任务的奖励">接取并领取任务</button>
         <label class="auto-travel-toggle" title="猫猫旅行回来待领奖时自动领奖" style="margin-left:auto; display:inline-flex; align-items:center; gap:8px; font-size:13px; color:var(--app-text-regular); cursor:pointer">
           <span>猫猫自动旅行</span>
-          <span class="switch"><input type="checkbox" id="autoTravelToggle"><span class="slider"></span></span>
+          <span class="switch"><input type="checkbox" id="autoTravelToggle" disabled><span class="slider"></span></span>
         </label>
       </div>
     </div>
@@ -1214,8 +1214,8 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
       <div class="section-head">
         <div><h2 class="section-title">调度状态</h2><div class="section-sub">实时反映每个账号的优先级、权重与请求情况（优先级越大越先调度，权重越大同档命中越多）</div></div>
         <div class="section-tools">
-          <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--app-text-regular)"><span>智能调度</span><span class="switch"><input type="checkbox" id="schedToggle" checked><span class="slider"></span></span></label>
-          <button class="btn small" id="schedRefreshBtn">刷新</button>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--app-text-regular)"><span>智能调度</span><span class="switch"><input type="checkbox" id="schedToggle" disabled><span class="slider"></span></span></label>
+          <button class="btn small" id="schedRefreshBtn">刷新状态</button>
         </div>
       </div>
       <div class="table-wrap">
@@ -1254,11 +1254,11 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
     <div class="section-card">
       <div class="section-head">
         <div><h2 class="section-title">健康巡检</h2><div class="section-sub">检查账号可用性、额度状态与异常情况</div></div>
-        <div class="section-tools"><button class="btn small" id="healthRefreshBtn">重新检测</button></div>
+        <div class="section-tools"><button class="btn small" id="healthRefreshBtn">刷新状态</button></div>
       </div>
       <div class="table-wrap">
         <table class="data-table health-table" style="min-width:900px">
-          <thead><tr><th>账号</th><th>账号分类</th><th>可用状态</th><th>额度</th><th>最近检查</th><th>巡检结果</th><th>操作</th></tr></thead>
+          <thead><tr><th>账号</th><th>账号分类</th><th>可用状态</th><th>额度</th><th>最近请求/检查</th><th>巡检结果</th><th>操作</th></tr></thead>
           <tbody id="healthBody"></tbody>
         </table>
       </div>
@@ -1391,6 +1391,7 @@ const modelCatalogDemo = { cn: { plan: "", paid: false, models: [] },
                            intl: { plan: "", paid: false, models: [] },
                            codearts: { plan: "", paid: false, models: [] } };
 let modelCatalogLoaded = false;
+let modelCatalogError = false;
 
 // The account list. Declared const (replaced in place via splice, never rebound):
 // hydrateFromManagement writes into this array. It was accidentally dropped when
@@ -1416,7 +1417,7 @@ function applyUiSummary(sum) {
   return true;
 }
 
-const state = { realm: "all", status: "all", plan: "all", quota: "all", search: "", sort: "recent", sortDir: "desc", tab: "accounts", accountView: "table", page: 1, pageSize: 10, activityPageSize: 10, schedPage: 1, schedPageSize: 10, schedSortKey: "priority", schedSortDir: "desc", growthAccountId: "", growthHydrated: {}, accountModalId: "", accountModalShowZeroPackages: false, creditExpanded: {}, usageFlow: { accountId: "", range: "7d", loading: false, loaded: false, items: [], source: "", error: "" } };
+const state = { realm: "all", status: "all", plan: "all", quota: "all", search: "", sort: "recent", sortDir: "desc", tab: "accounts", accountView: "table", page: 1, pageSize: 10, activityPageSize: 10, schedPage: 1, schedPageSize: 10, schedSortKey: "priority", schedSortDir: "desc", growthAccountId: "", growthHydrated: {}, growthAggregateLoading: false, accountModalId: "", accountModalShowZeroPackages: false, creditExpanded: {}, usageFlow: { accountId: "", range: "7d", loading: false, loaded: false, items: [], source: "", error: "" } };
 const activityPages = { credits: 1, daily: 1, growth: 1, auto: 1, health: 1 };
 const money = (v) => Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 // Decorative background wave for summary cards (reused from CPAMP summary-card chart)
@@ -1957,13 +1958,22 @@ function renderHealth() {
     const hr = acctUI(a).health_result || { cls: "ok", text: "正常" };
     const resultClass = hr.cls || "ok";
     const resultText = hr.text || "正常";
+    // Separate scheduling eligibility, last request error and last check time
+    // so a host "active" credential with a recent auth/quota failure is not
+    // presented as healthy without explanation.
+    const latest = a.latestRequestStatus || "";
+    const lastErr = a.statusMessage || "";
+    const latestLabel = latest === "auth" ? "最近鉴权失败" : latest === "quota" ? "最近额度受限（429）"
+      : latest === "failed" ? "最近请求失败" : latest === "error" ? "最近上游错误"
+      : latest === "ok" || latest === "success" ? "最近请求正常" : "";
+    const errLine = lastErr ? `<div class="muted" style="font-size:11px">${amEscape(lastErr)}</div>` : "";
     return `<tr class="account-row" data-id="${a.id}">
       <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div class="account-cell"><strong>${a.nickname}</strong><small>UID ${a.uid}</small></div></div></td>
       <td><span class="badge badge-region-${a.region}">${categoryName(a.region)}</span></td>
       <td><span class="badge ${a.disabled ? "badge-disabled" : (effectiveStatus(a) === "error" ? "badge-error" : "badge-active")}">${statusText(a)}</span></td>
       <td><span class="num">${money(a.credits.remain)}</span> <span class="muted">/ ${money(a.credits.size)}</span></td>
       <td><span class="muted">${a.lastRequestAt || "—"}</span></td>
-      <td><span class="health-result ${resultClass}">${resultText}</span></td>
+      <td><span class="health-result ${resultClass}">${resultText}</span>${latestLabel ? `<div class="muted" style="font-size:11px">${latestLabel}</div>` : ""}${errLine}</td>
       <td><button class="btn small" data-action="detail" data-id="${a.id}">详情</button></td>
     </tr>`;
   }).join("");
@@ -2111,9 +2121,12 @@ function renderCheckin() {
 function growthStatus(task) {
   if (task.manual) return { cls: "manual", text: "需手动" };
   if (task.desktop) return { cls: "desktop", text: "需桌面端" };
-  if (task.status === "claimed") return { cls: "claimed", text: "已领取" };
-  if (task.status === "completed" || Number(task.current) >= Number(task.target)) return { cls: "completed", text: "待领奖" };
-  if (task.status === "accepted" || task.status === "in_progress") return { cls: "accepted", text: "进行中" };
+  if (task.state === "claimed" || task.status === "claimed") return { cls: "claimed", text: "已领取" };
+  if (task.state === "claimable" || task.status === "completed") return { cls: "completed", text: "待领奖" };
+  if (task.state === "locked") return { cls: "locked", text: "已锁定" };
+  if (task.state === "accept" || task.status === "not_accepted") return { cls: "not_accepted", text: "未接取" };
+  if (task.state === "accepted" || task.status === "accepted" || task.status === "in_progress") return { cls: "accepted", text: "进行中" };
+  if (task.state === "unknown") return { cls: "unknown", text: "状态未知" };
   return { cls: "not_accepted", text: "未接取" };
 }
 
@@ -2231,8 +2244,21 @@ function welfareCreditFromPackages(a) {
 // slow poll interval cannot make the clock run behind.
 function travelRemainingSeconds(travel) {
   if (!travel || travel.state !== "traveling") return 0;
+  // Prefer the backend-adjusted remaining seconds with local elapsed decay;
+  // never let a replayed snapshot increase the displayed countdown.
   const elapsed = travel.syncedAt ? Math.floor((Date.now() - travel.syncedAt) / 1000) : 0;
-  return Math.max(0, (Number(travel.remaining) || 0) - elapsed);
+  const bySnapshot = Math.max(0, (Number(travel.remaining) || 0) - elapsed);
+  // If an absolute arrive time is present, it is authoritative; clamp the
+  // display to the smaller of the two so a skewed snapshot never extends it.
+  const arriveRaw = travel.arriveAtLocal || travel.readyAt || "";
+  if (arriveRaw) {
+    const ts = Date.parse(String(arriveRaw).replace(" ", "T") + "+08:00");
+    if (!Number.isNaN(ts)) {
+      const byAbs = Math.max(0, Math.floor((ts - Date.now()) / 1000));
+      return Math.min(bySnapshot, byAbs);
+    }
+  }
+  return bySnapshot;
 }
 
 function formatCountdown(totalSeconds) {
@@ -2305,17 +2331,49 @@ function renderGrowth() {
   const stats = document.getElementById("growthStats");
   const body = document.getElementById("growthTaskBody");
   if (currentId === "all") {
-    // Aggregate view: the batch-capable buttons act on every CN account.
-    const activeCn = allCnAccounts.filter((x) => !x.disabled);
-    const pendingAll = activeCn.reduce((sum, x) => sum + (x.growth ? x.growth.tasks.filter((t) => !t.manual && !t.desktop && t.status !== "claimed" && Number(t.current) >= Number(t.target)).length : 0), 0);
-    const energyAll = activeCn.reduce((sum, x) => sum + (x.growth ? Number(x.growth.energy) || 0 : 0), 0);
+    // Aggregate view: the batch-capable buttons act on every CN account,
+    // including disabled accounts. Load each account's growth summary with
+    // bounded concurrency (read-only; no reward actions) so the aggregate
+    // shows real loaded/target/failed counts instead of unloaded zeros.
+    const missing = allCnAccounts.filter((x) => !state.growthHydrated[x.id] && !x.growthError);
+    if (missing.length && !state.growthAggregateLoading) {
+      state.growthAggregateLoading = true;
+      missing.forEach((x) => { state.growthHydrated[x.id] = true; });
+      const queue = missing.slice();
+      const worker = async () => {
+        while (queue.length) {
+          const next = queue.shift();
+          try { await hydrateGrowthFor(next.id); } catch (_) {}
+        }
+      };
+      Promise.all([worker(), worker(), worker()]).finally(() => {
+        state.growthAggregateLoading = false;
+        if (state.growthAccountId === "all") {
+          reportGrowthFocus("all");
+          renderGrowth();
+        }
+      });
+    }
+    // Aggregate view: the batch-capable buttons act on every CN account,
+    // including disabled accounts. Show loaded/target/failed explicitly instead
+    // of treating unloaded data as zero.
+    const loadedCn = allCnAccounts.filter((x) => x.growth);
+    const failedCn = allCnAccounts.filter((x) => x.growthError);
+    const pendingLoadCn = allCnAccounts.filter((x) => !x.growth && !x.growthError);
+    const pendingAll = loadedCn.reduce((sum, x) => sum + (x.growth.tasks.filter((t) => !t.manual && !t.desktop && t.status !== "claimed" && Number(t.current) >= Number(t.target)).length), 0);
+    const energyAll = loadedCn.reduce((sum, x) => sum + (Number(x.growth.energy) || 0), 0);
+    const targetCount = allCnAccounts.length;
+    const loadedCount = loadedCn.length;
+    const failedCount = failedCn.length;
     stats.innerHTML = `
-      <div class="growth-stat"><div class="k">国内账号总数</div><div class="v accent">${allCnAccounts.length}</div><div class="s">批量执行 ${allCnAccounts.length} 个（含已禁用 ${allCnAccounts.length - activeCn.length}）</div></div>
-      <div class="growth-stat"><div class="k">可批量任务</div><div class="v">猫猫旅行 · 连登管家 · 接取并领取</div><div class="s">作用于全部国内账号（含已禁用）</div></div>
+      <div class="growth-stat"><div class="k">国内账号总数</div><div class="v accent">${targetCount}</div><div class="s">批量执行 ${targetCount} 个（含已禁用 ${allCnAccounts.filter((x) => x.disabled).length}）</div></div>
+      <div class="growth-stat"><div class="k">可批量任务</div><div class="v">猫猫旅行 · 连登管家 · 接取并领取</div><div class="s">已加载 ${loadedCount} / 目标 ${targetCount}${failedCount ? ` · 失败 ${failedCount}` : ""}${pendingLoadCn.length ? ` · 加载中 ${pendingLoadCn.length}` : ""}</div></div>
       <div class="growth-stat"><div class="k">所有账号待领奖</div><div class="v ${pendingAll ? "accent" : ""}">${pendingAll} 项</div><div class="s">可逐账号领取</div></div>
       <div class="growth-stat"><div class="k">成长能量合计</div><div class="v">${energyAll}</div><div class="s">盲盒需选具体账号</div></div>`;
-    document.getElementById("growthTaskSub").textContent = `全部国内账号 · 总计 ${allCnAccounts.length} 个，批量按钮一次作用于全部国内账号（含已禁用）`;
+    document.getElementById("growthTaskSub").textContent = `全部国内账号 · 目标 ${targetCount} 个，已加载 ${loadedCount}${failedCount ? `，失败 ${failedCount}` : ""}${pendingLoadCn.length ? `，加载中 ${pendingLoadCn.length}` : ""}`;
     body.innerHTML = `<tr><td colspan="7"><div class="empty-state"><strong>已选择「全部国内账号」</strong>点击上方「猫猫旅行 / 连登管家与抽奖 / 接取并领取任务」将对全部国内账号（含已禁用）批量执行；「Buddy 盲盒」「签到」需在下拉中选具体账号后单独执行。</div></td></tr>`;
+    const letterHost = document.getElementById("growthTravelLetter");
+    if (letterHost) letterHost.innerHTML = "";
     renderActivityPager("growth", { page: 1, pages: 1, start: 0, end: 0, total: 0 });
     syncGrowthBatchButtons(true);
     return;
@@ -2326,9 +2384,11 @@ function renderGrowth() {
     // while the selected account's growth data is still loading (or if it has
     // none), so the label never freezes on a previously selected account.
     const selName = a ? a.nickname : (currentId || "—");
-    document.getElementById("growthTaskSub").textContent = `${selName} · 成长数据加载中…`;
+    document.getElementById("growthTaskSub").textContent = `${selName} · ${a && a.growthError ? "读取失败" : "成长数据加载中…"}${a && a.growthErrorAt ? " · " + normalizeTimeShort(a.growthErrorAt / 1000) : ""}`;
     stats.innerHTML = '<div class="section-card empty-state" style="grid-column:1/-1"><strong>正在读取该账号成长数据…</strong>如长时间无响应请刷新页面或选择具体账号。</div>';
     body.innerHTML = '<tr><td colspan="7"><div class="empty-state"><strong>成长数据加载中</strong></div></td></tr>';
+    const letterHost = document.getElementById("growthTravelLetter");
+    if (letterHost) letterHost.innerHTML = "";
     renderActivityPager("growth", { page: 1, pages: 1, start: 0, end: 0, total: 0 });
     return;
   }
@@ -2360,7 +2420,7 @@ function renderGrowth() {
     <div class="growth-stat"><div class="k">猫猫旅行状态</div><div class="v ${g.travel.state === "arrived" ? "ok" : ""}">${travelLabel}</div><div class="s" id="growthTravelSub">${travelSub}</div></div>
     <div class="growth-stat"><div class="k">成长能量余额</div><div class="v">${g.energy}</div><div class="s">可开盲盒 ${g.buddyQuota.affordable} 次</div></div>
     <div class="growth-stat"><div class="k">待领取任务</div><div class="v ${pending ? "accent" : ""}">${pending} 项</div><div class="s">共 ${g.tasks.length} 项任务</div></div>
-    <div class="growth-stat"><div class="k">今日已获取福利积分</div><div class="v ok">+${money(typeof g.todayGranted === "number" ? g.todayGranted : welfareCreditFromPackages(a))}</div><div class="s">今日签到 / 成长 / 旅行 / 抽奖</div></div>`;
+    <div class="growth-stat"><div class="k">今日已获取福利积分</div><div class="v ok">+${money(typeof g.todayGranted === "number" ? g.todayGranted : welfareCreditFromPackages(a))}</div><div class="s">${g.welfareSource === "official" ? "官方积分包快照" : (g.welfareSource === "last_good" ? "上次成功快照" : "本地记录")}${g.welfareAsOf ? " · " + amEscape(String(g.welfareAsOf).slice(0, 19)) : ""}${(g.welfareStale || (g.welfareSource && g.welfareSource !== "official")) ? " · 非实时" : ""}${g.welfareUnknown ? ` · ${g.welfareUnknown} 个包缺发放时间未计入` : ""}</div></div>`;
   document.getElementById("growthTaskSub").textContent = `${a.nickname} · 共 ${g.tasks.length} 项 · 待领奖 ${pending} 项`;
   // Data is now in hand — re-gate the action row against the real availability.
   syncGrowthBatchButtons(false);
@@ -2392,7 +2452,7 @@ function renderGrowth() {
     let action = "";
     if (t.manual) action = '<span class="muted" style="font-size:11px">需人工完成</span>';
     else if (t.desktop) action = '<span class="muted" style="font-size:11px">去桌面端完成</span>';
-    else if (t.status !== "claimed" && Number(t.current) >= Number(t.target)) action = `<button class="btn small" data-growth-claim="${t.code}">领取</button>`;
+    else if (t.status !== "claimed" && (t.state === "claimable" || (t.state === "" && Number(t.current) >= Number(t.target)))) action = `<button class="btn small" data-growth-claim="${t.code}">领取</button>`;
     else if (t.status === "claimed") action = '<span class="muted" style="font-size:11px">—</span>';
     else action = '<span class="muted" style="font-size:11px">自动执行</span>';
     return `<tr>
@@ -2420,7 +2480,7 @@ function renderAutoClaim() {
       <td><input class="input" style="width:92px;min-height:30px" type="number" min="1" max="300" step="1" value="${ac.intervalSeconds || 1}" data-auto-interval="${a.id}" title="同账号相邻任务执行间隔（秒）"></td>
       <td><span class="muted" style="font-size:11.5px">${ac.actions}</span></td>
       <td><span class="muted" style="font-size:11.5px">${ac.next}</span></td>
-      <td><span class="muted" style="font-size:11.5px">${ac.last}</span></td>
+      <td><span class="muted" style="font-size:11.5px">${ac.last}</span>${ac.migrationWarning ? `<div style="font-size:11px;color:var(--warning-color);margin-top:2px">${amEscape(ac.migrationWarning)}</div>` : ""}</td>
       <td><div style="display:flex;gap:6px"><button class="btn small primary" data-auto-run="${a.id}">立即执行</button></div></td>
     </tr>`;
   }).join("");
@@ -2546,7 +2606,7 @@ function renderModels() {
   });
   const accountLabel = data.account_label ? ` · ${data.account_label}` : "";
   document.getElementById("modelListSub").textContent = modelCatalogLoaded
-    ? `${plan} · ${filtered.length} 个模型${accountLabel}`
+    ? (modelCatalogError ? "模型目录加载失败，显示上次结果" : `${plan} · ${filtered.length} 个模型${accountLabel}`)
     : "加载中…";
   const body = document.getElementById("modelTableBody");
   if (!filtered.length) {
@@ -2674,8 +2734,7 @@ function amLiveHtml(kind, a) {
     case "credit-summary": return amCreditSummaryCard(a);
     case "token-overview": return amTokenOverview(a);
     case "top-models": {
-      const modelRows = amModelRows(a);
-      const topRows = modelRows.slice(0, 4);
+      const topRows = amTopModelRows(a, 4);
       return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">模型使用 Top ${topRows.length}</h3><div class="am-card-sub">按总 Token 排序</div></div><button class="btn small" data-am-goto="models">查看全部模型</button></div><div class="am-card-body" style="padding-top:12px">${topRows.length ? amModelTable(a, 4) : '<div class="am-empty">暂无模型使用数据</div>'}</div></div>`;
     }
     case "models-table": return amModelTable(a);
@@ -2832,6 +2891,9 @@ function amTokenQuota(a) {
     usedPercent: Number(raw.used_percent ?? 0) || 0,
     remainingPercent: Number(raw.remaining_percent ?? 0) || 0,
     statusText: raw.status_text || "",
+    effectiveRemaining: Number(raw.effective_remaining ?? raw.remaining ?? 0) || 0,
+    effectiveUnlimited: raw.effective_unlimited === true || raw.unlimited === true,
+    effectiveKnown: raw.effective_known !== false,
     models,
     modelLimits
   };
@@ -2921,6 +2983,9 @@ function amModelRows(a) {
         total,
         limit,
         baseline: limit > 0 ? limit : q.limit,
+        effectiveRemaining: item.effective_remaining,
+        effectiveUnlimited: item.effective_unlimited === true,
+        effectiveKnown: item.effective_known !== false,
         percent: Math.min(100, Number(item.used_percent ?? 0) || 0),
         status: item.status_key || item.status || "ok",
         statusText: item.status_text || ""
@@ -2942,6 +3007,9 @@ function amModelRows(a) {
         output: Number(value.output_tokens ?? 0) || 0,
         total: used,
         limit,
+        effectiveRemaining: value.effective_remaining,
+        effectiveUnlimited: value.effective_unlimited === true,
+        effectiveKnown: value.effective_known !== false,
         percent: Math.min(100, Number(value.used_percent ?? 0) || 0),
         status: value.status_key || "ok",
         statusText: value.status_text || ""
@@ -2950,6 +3018,8 @@ function amModelRows(a) {
     return rows;
   }
   const catalog = (modelCatalogDemo[a.region] || {}).models || [];
+  // Catalogue rows are capability placeholders, not confirmed zero usage: mark
+  // them so Top-N and usage views do not present "no data" as a measured 0.
   return catalog.slice(0, 8).map((model) => ({
     model: model.id,
     name: model.name || model.id,
@@ -2959,8 +3029,23 @@ function amModelRows(a) {
     total: 0,
     limit: 0,
     percent: 0,
-    status: "ok"
+    status: "unknown",
+    statusText: "暂无用量",
+    noUsage: true
   }));
+}
+
+function amTopModelRows(a, limit = 4) {
+  // Sort a copy by total tokens descending; stable model ID breaks ties and the
+  // original catalogue/model list order is never mutated. Catalogue-only
+  // placeholders (no usage data) are excluded from the ranking.
+  const rows = amModelRows(a).filter((row) => !row.noUsage).slice().sort((x, y) => {
+    const diff = (Number(y.total) || 0) - (Number(x.total) || 0);
+    if (diff !== 0) return diff;
+    const xm = String(x.model || ""), ym = String(y.model || "");
+    return xm < ym ? -1 : (xm > ym ? 1 : 0);
+  });
+  return rows.slice(0, limit);
 }
 
 function amModelCount(a) {
@@ -3039,11 +3124,26 @@ function amPackageTable(a) {
 
 function amUsageFlowEntries(a) {
   const flow = state.usageFlow;
-  if (flow && flow.accountId === a.id && flow.loaded && Array.isArray(flow.items) && flow.items.length) {
-    return { entries: flow.items, source: flow.source || "official" };
+  if (flow && flow.accountId === a.id && flow.loaded && flow.range) {
+    // A loaded official response is authoritative even when it is an empty
+    // array. Never fall back to local history for a successful empty result.
+    return { entries: flow.items || [], source: flow.source || "official", loaded: true, error: flow.error || "" };
   }
   const local = (Array.isArray(a.creditHistory) ? a.creditHistory : []).slice().reverse();
-  return { entries: local, source: "local" };
+  return { entries: local, source: "local", loaded: false, error: "" };
+}
+
+function amUsageSourceText(meta, source) {
+  if (source === "local") return "本地记录";
+  const u = meta && meta.usage ? meta.usage : null;
+  const g = meta && meta.grants ? meta.grants : null;
+  if (u && g) {
+    const parts = [];
+    parts.push(u.ok ? `官方消耗 ${u.fetched} 条${u.complete ? "" : "（不完整）"}` : `消耗不可用${u.error ? `：${u.error}` : ""}`);
+    parts.push(g.ok ? `官方福利包 ${g.fetched} 条` : `福利包不可用${g.error ? `：${g.error}` : ""}`);
+    return parts.join(" + ");
+  }
+  return source === "official" ? "官方消耗明细 + 官方积分包" : "本地记录";
 }
 
 function amCreditHistoryTable(a) {
@@ -3051,10 +3151,13 @@ function amCreditHistoryTable(a) {
   if (flow.accountId === a.id && flow.loading && !flow.loaded) {
     return '<div class="am-empty">正在加载官方积分流水…</div>';
   }
-  const { entries, source } = amUsageFlowEntries(a);
+  const { entries, source, loaded, error } = amUsageFlowEntries(a);
   if (!entries.length) {
-    if (flow.accountId === a.id && flow.loaded && flow.error) {
-      return `<div class="am-empty">官方流水加载失败：${amEscape(flow.error)}<br><button class="btn small" type="button" data-am-usage-retry="${amEscape(a.id)}">重试</button></div>`;
+    if (loaded && error) {
+      return `<div class="am-empty">官方流水加载失败：${amEscape(error)}<br><button class="btn small" type="button" data-am-usage-retry="${amEscape(a.id)}">重试</button></div>`;
+    }
+    if (loaded) {
+      return `<div class="am-usage-meta" style="padding:8px 16px;color:var(--am-text-muted);font-size:11px">数据来源：${amEscape(amUsageSourceText(flow.meta, source))} · 共 0 条</div><div class="am-empty">暂无积分流水数据</div>`;
     }
     return '<div class="am-empty">暂无积分流水数据</div>';
   }
@@ -3066,7 +3169,8 @@ function amCreditHistoryTable(a) {
     const str = String(v == null ? "" : v).replace(/\s+/g, " ").trim();
     return str.length > n ? str.slice(0, n) + "…" : str;
   };
-  return `${errHint}<div class="am-usage-meta" style="padding:8px 16px;color:var(--am-text-muted);font-size:11px">数据来源：${source === "official" ? "官方消耗明细 + 官方积分包" : "本地记录"} · 共 ${entries.length} 条</div><div class="am-table-scroll"><table class="am-credit-table am-usage-table"><thead><tr><th>时间</th><th>类型</th><th>说明</th><th style="text-align:right">积分变动</th></tr></thead><tbody>${entries.map((entry) => {
+  const sourceText = amUsageSourceText(flow.meta, source);
+  return `${errHint}<div class="am-usage-meta" style="padding:8px 16px;color:var(--am-text-muted);font-size:11px">数据来源：${amEscape(sourceText)} · 共 ${entries.length} 条</div><div class="am-table-scroll"><table class="am-credit-table am-usage-table"><thead><tr><th>时间</th><th>类型</th><th>说明</th><th style="text-align:right">积分变动</th></tr></thead><tbody>${entries.map((entry) => {
     const amount = Number(entry.amount) || 0;
     const amountText = amount > 0 ? "+" + amount.toFixed(2) : amount < 0 ? amount.toFixed(2) : "0.00";
     const color = amount > 0 ? "var(--am-green)" : (amount < 0 ? "var(--am-danger)" : "var(--am-text-muted)");
@@ -3091,21 +3195,47 @@ function amRerenderAccountModal(id, full) {
 }
 
 let usageFlowReqSeq = 0;
+let usageFlowReloadPending = false;
+let usageFlowAbort = null;
 async function hydrateAccountUsage(id, range, opts) {
   const flow = state.usageFlow;
   const nextRange = range || flow.range || "7d";
   const force = !!(opts && opts.force);
+  const sameContext = flow.accountId === id && flow.range === nextRange;
   // Skip if a fresh result for this account+range already exists.
-  if (!force && flow.accountId === id && flow.range === nextRange && flow.loaded &&
+  if (!force && sameContext && flow.loaded &&
       flow.loadedAt && Date.now() - flow.loadedAt < 30000) {
     return;
   }
+  // Hidden page: do not fire requests; mark the flow stale so the next
+  // visibility/activity refresh re-reads once.
+  if (typeof document !== "undefined" && document.hidden) {
+    flow.stale = true;
+    usageFlowReloadPending = true;
+    return;
+  }
+  // Coalesce repeated invalidations while a request is already in flight.
+  if (flow.loading && sameContext && !force) {
+    usageFlowReloadPending = true;
+    return;
+  }
+  usageFlowReloadPending = false;
+  if (usageFlowAbort) {
+    try { usageFlowAbort.abort(); } catch (_) {}
+    usageFlowAbort = null;
+  }
   const reqSeq = ++usageFlowReqSeq;
+  const controller = (typeof AbortController !== "undefined") ? new AbortController() : null;
+  usageFlowAbort = controller;
+  const previous = sameContext ? { items: flow.items, meta: flow.meta, source: flow.source, loaded: flow.loaded, loadedAt: flow.loadedAt } : null;
   flow.accountId = id;
   flow.range = nextRange;
+  flow.requestedRange = nextRange;
   flow.loading = true;
   flow.error = "";
-  if (!flow.loaded || flow.items.length === 0) {
+  if (!sameContext) {
+    flow.items = [];
+    flow.meta = {};
     flow.loaded = false;
   }
   if (state.accountModalId === id) {
@@ -3117,21 +3247,31 @@ async function hydrateAccountUsage(id, range, opts) {
   }
   try {
     const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(nextRange)}&_=${Date.now()}`;
-    const response = await managementFetch(url, { credentials: "same-origin", timeoutMs: 15000 });
+    const init = { credentials: "same-origin", timeoutMs: 15000 };
+    if (controller) init.signal = controller.signal;
+    const response = await managementFetch(url, init);
     const data = await response.json().catch(() => ({}));
     if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
     if (state.usageFlow.accountId !== id || state.usageFlow.range !== nextRange || reqSeq !== usageFlowReqSeq) return;
     flow.items = Array.isArray(data.items) ? data.items : [];
     flow.source = data.source || "official";
+    flow.meta = data.sources || {};
+    flow.complete = data.complete !== false;
+    flow.truncated = data.truncated === true;
+    flow.snapshotId = data.snapshot_id || "";
+    flow.snapshotAt = data.snapshot_at || "";
     flow.loaded = true;
     flow.loadedAt = Date.now();
+    flow.error = "";
   } catch (err) {
     if (state.usageFlow.accountId === id && state.usageFlow.range === nextRange && reqSeq === usageFlowReqSeq) {
-      // Keep whatever rows we already had (local ledger fallback) instead of
-      // blanking the table on a transient network failure.
-      flow.source = "local";
-      flow.loaded = true;
-      flow.loadedAt = Date.now();
+      // Keep rows only for the same account/range; never attach an old range's
+      // rows to the newly selected range after a failed request.
+      flow.source = previous ? (previous.source || "local") : "local";
+      flow.items = previous ? previous.items : [];
+      flow.meta = previous ? previous.meta : {};
+      flow.loaded = previous ? previous.loaded : true;
+      flow.loadedAt = previous ? previous.loadedAt : Date.now();
       flow.error = String(err && err.message ? err.message : err);
     }
   } finally {
@@ -3152,8 +3292,28 @@ async function exportAccountUsage(id) {
   const flow = state.usageFlow || {};
   const range = flow.accountId === id && flow.range ? flow.range : "7d";
   try {
-    const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(range)}&format=csv&_=${Date.now()}`;
-    const response = await managementFetch(url, { credentials: "same-origin" });
+    let url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(range)}&format=csv&_=${Date.now()}`;
+    if (flow.snapshotId) url += `&snapshot_id=${encodeURIComponent(flow.snapshotId)}`;
+    let response = await managementFetch(url, { credentials: "same-origin" });
+    if (response.status === 409) {
+      const conflict = await response.json().catch(() => ({}));
+      const message = conflict.error || "当前流水快照已失效或不完整";
+      if (conflict.snapshot_id && !flow.snapshotId) {
+        // Backend returned a fresh snapshot id; re-query first.
+        toast("需要重新查询", message, "err");
+        hydrateAccountUsage(id, range, { force: true });
+        return;
+      }
+      if (flow.complete === false && flow.snapshotId) {
+        const allow = window.confirm(`${message}\n\n仍要导出当前不完整/已变更的快照吗？`);
+        if (!allow) return;
+        response = await managementFetch(url + "&allow_partial=1", { credentials: "same-origin" });
+      } else {
+        toast("导出被阻止", message, "err");
+        hydrateAccountUsage(id, range, { force: true });
+        return;
+      }
+    }
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const blob = await response.blob();
     const link = document.createElement("a");
@@ -3180,7 +3340,10 @@ function amDailyCard(a) {
 }
 
 function amSelectHtml(attr, name, options, selectedValue) {
-  const selected = options.find((opt) => opt.value === selectedValue) || options[0] || { value: "", label: "" };
+  const found = options.find((opt) => opt.value === selectedValue);
+  // Preserve an unknown persisted value instead of silently selecting the first
+  // option (the old behavior changed weekly quotas to daily on save).
+  const selected = found || (selectedValue ? { value: selectedValue, label: `${selectedValue}（未知）` } : (options[0] || { value: "", label: "" }));
   const opts = options.map((opt) => `<div class="am-select-option${opt.value === selected.value ? " selected" : ""}" data-value="${amEscape(opt.value)}">${amEscape(opt.label)}</div>`).join("");
   return `<div class="am-select" ${attr}="${name}" data-value="${amEscape(selected.value)}"><input type="hidden" data-am-select-value value="${amEscape(selected.value)}"><div class="am-select-trigger">${amEscape(selected.label)}</div><div class="am-select-menu">${opts}</div></div>`;
 }
@@ -3188,15 +3351,19 @@ function amSelectHtml(attr, name, options, selectedValue) {
 function amPeriodLabel(period) {
   switch (String(period || "").toLowerCase()) {
     case "daily": return "日";
+    case "weekly": return "周";
     case "total": return "永久";
-    default: return "月";
+    case "monthly": return "月";
+    default: return String(period || "未知");
   }
 }
 
 function amTokenOverview(a) {
   const q = amTokenQuota(a);
   const hasData = q.enabled || q.used > 0;
-  const percent = q.limit > 0 ? Math.min(100, q.used / q.limit * 100) : 0;
+  // Prefer the backend's period-filtered percentage so detail and poll views
+  // never alternate between client-derived and server-derived thresholds.
+  const percent = q.limit > 0 ? Math.min(100, Number(q.usedPercent) || (q.used / q.limit * 100)) : 0;
   if (!hasData) {
     return `<div class="am-card" style="margin-bottom:14px"><div class="am-card-head"><div><h3 class="am-card-title">Token 用量</h3><div class="am-card-sub">按账号总额度统计</div></div><button class="btn small" data-am-goto="quota">配置限额</button></div><div class="am-card-body"><div class="am-empty">尚未启用 Token 统计<br><span style="font-size:11px">在「Token 限额」中设置额度后，这里会显示已用、剩余和模型分布。</span></div></div></div>`;
   }
@@ -3217,7 +3384,8 @@ function amTokenOverview(a) {
   const sparkLabel = modelTotals.length
     ? `<div class="am-spark-label"><span>${amEscape(modelTotals[0].model)}</span><span>共 ${modelTotals.length} 个模型</span></div>`
     : "";
-  return `<div class="am-card" style="margin-bottom:14px"><div class="am-card-head"><div><h3 class="am-card-title">Token 用量</h3><div class="am-card-sub">按账号总额度统计 · ${amEscape(q.period)} 周期</div></div><span class="badge badge-plan">${amEscape(q.period)}</span></div><div class="am-card-body"><div class="am-token-hero"><div><div class="am-token-used">${amInt(q.used)} <small>/ ${amQuotaLimitText(q.limit)} tokens</small></div><div class="am-progress-meta"><span>已用 ${percent.toFixed(1)}%</span><span>剩余 ${q.limit > 0 ? amInt(Math.max(0, q.limit - q.used)) : "不限制"}</span><span>周期 ${amEscape(q.periodKey || "—")}</span></div></div><div class="am-token-limit">${cumulativeLabel}<br><strong style="color:var(--am-text)">${percent.toFixed(1)}%</strong></div></div><div class="am-progress" style="height:10px"><i style="width:${percent}%"></i></div><div class="am-token-stats"><div class="am-token-stat"><div class="k">输入 Token</div><div class="v">${amInt(q.input)}</div></div><div class="am-token-stat"><div class="k">输出 Token</div><div class="v">${amInt(q.output)}</div></div><div class="am-token-stat"><div class="k">缓存命中</div><div class="v">${amInt(q.cached)}</div></div></div><div class="am-spark-wrap">${bars}</div><div class="am-spark-label">${sparkLabel ? "" : ""}</div>${sparkLabel}</div></div>`;
+  const effectiveText = q.effectiveKnown === false ? "未知" : (q.effectiveUnlimited ? "不限制" : amInt(q.effectiveRemaining));
+  return `<div class="am-card" style="margin-bottom:14px"><div class="am-card-head"><div><h3 class="am-card-title">Token 用量</h3><div class="am-card-sub">按账号总额度统计 · ${amEscape(q.period)} 周期</div></div><span class="badge badge-plan">${amEscape(q.period)}</span></div><div class="am-card-body"><div class="am-token-hero"><div><div class="am-token-used">${amInt(q.used)} <small>/ ${amQuotaLimitText(q.limit)} tokens</small></div><div class="am-progress-meta"><span>已用 ${percent.toFixed(1)}%</span><span>剩余 ${q.limit > 0 ? amInt(Math.max(0, q.limit - q.used)) : "不限制"}</span><span>周期 ${amEscape(q.periodKey || "—")}</span></div></div><div class="am-token-limit">${cumulativeLabel}<br><strong style="color:var(--am-text)">${percent.toFixed(1)}%</strong></div></div><div class="am-progress" style="height:10px"><i style="width:${percent}%"></i></div><div class="am-token-stats"><div class="am-token-stat"><div class="k">输入 Token</div><div class="v">${amInt(q.input)}</div></div><div class="am-token-stat"><div class="k">输出 Token</div><div class="v">${amInt(q.output)}</div></div><div class="am-token-stat"><div class="k">缓存命中</div><div class="v">${amInt(q.cached)}</div></div><div class="am-token-stat"><div class="k">账号有效剩余</div><div class="v">${effectiveText}</div></div></div><div class="am-spark-wrap">${bars}</div><div class="am-spark-label">${sparkLabel ? "" : ""}</div>${sparkLabel}</div></div>`;
 }
 
 function amModelTable(a, limit) {
@@ -3226,11 +3394,17 @@ function amModelTable(a, limit) {
   const visible = typeof limit === "number" ? rows.slice(0, limit) : rows;
   if (!visible.length) return '<div class="am-empty">暂无模型数据</div>';
   return `<table class="am-model-table"><thead><tr><th>模型</th><th>请求数</th><th>输入 Token</th><th>输出 Token</th><th>总 Token</th><th>Token 限额</th><th>使用率</th><th>状态</th></tr></thead><tbody>${visible.map((row) => {
-    const statusClass = row.status === "exhausted" ? "danger" : (row.status === "warn" ? "warn" : "ok");
-    const statusLabel = row.status === "exhausted" ? "已超限" : (row.status === "warn" ? "接近限额" : (row.requests ? "正常" : "可用"));
+    const statusClass = row.status === "exhausted" ? "danger" : (row.status === "warn" ? "warn" : (row.status === "unknown" ? "muted" : "ok"));
+    const statusLabel = row.status === "exhausted" ? "已超限" : (row.status === "warn" ? "接近限额" : (row.status === "unknown" ? "暂无用量" : (row.requests ? "正常" : "可用")));
     const limitText = row.limit > 0 ? amInt(row.limit) : "未单独限制";
     const baseline = Number(row.baseline || row.limit || 0) || 0;
-    const remainText = baseline > 0 ? amInt(Math.max(0, baseline - row.total)) + " 剩余" : (quota.limit > 0 ? "仅受账号总额度" : "账号不限制");
+    let remainText;
+    if (row.effectiveRemaining !== undefined && row.effectiveRemaining !== null) {
+      remainText = row.effectiveKnown === false ? "剩余未知"
+        : (row.effectiveUnlimited ? "不限制" : amInt(row.effectiveRemaining) + " 可用");
+    } else {
+      remainText = baseline > 0 ? amInt(Math.max(0, baseline - row.total)) + " 剩余" : (quota.limit > 0 ? "仅受账号总额度" : "账号不限制");
+    }
     return `<tr><td><div class="am-model-name"><span class="am-model-dot"></span><div><strong>${amEscape(row.name || row.model)}</strong><small>${amEscape(row.model)}</small></div></div></td><td class="am-num">${amInt(row.requests)}</td><td class="am-num">${amInt(row.input)}</td><td class="am-num">${amInt(row.output)}</td><td class="am-num"><strong>${amInt(row.total)}</strong></td><td class="am-num">${limitText}</td><td><div class="am-model-progress"><div class="am-progress"><i style="width:${row.percent}%"></i></div><div class="am-progress-meta"><span>${row.percent.toFixed(1)}%</span><span>${remainText}</span></div></div></td><td><span class="am-status ${statusClass}">${statusLabel}</span></td></tr>`;
   }).join("")}</tbody></table>`;
 }
@@ -3240,7 +3414,7 @@ function renderAccountModalPanels(a) {
   const totalRequests = Number(a.success || 0) + Number(a.failed || 0);
   const successRate = totalRequests ? (Number(a.success || 0) / totalRequests * 100) : 0;
   const modelRows = amModelRows(a);
-  const topRows = modelRows.slice(0, 4);
+  const topRows = amTopModelRows(a, 4);
   const quotaPercent = q.usedPercent || 0;
   // Model sub-quota rows reflect the user's CONFIGURED limits (model_limits),
   // not usage records (q.models). Default is empty — a model with usage but no
@@ -3285,6 +3459,7 @@ function renderAccountModalPanels(a) {
     <div class="am-quota-editor">
       <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">Token 限额配置</h3><div class="am-card-sub">账号总额度 + 模型子额度</div></div><span class="badge badge-plan">${amEscape(q.period)}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>账号总额度</label><input data-am-quota-limit value="${q.limit}"><span class="hint">0 表示不限制；当前 ${amQuotaLimitText(q.limit)}</span></div><div class="am-field"><label>限额周期</label>${amSelectHtml("data-am-quota-period", "period", [
         { value: "daily", label: "daily（自然日）" },
+        { value: "weekly", label: "weekly（自然周）" },
         { value: "monthly", label: "monthly（自然月）" },
         { value: "total", label: "total（永久累计）" },
       ], q.period || "monthly")}<span class="hint">按周期筛选用量 · 周期 ${amEscape(q.periodKey || "—")}</span></div></div><div style="margin-top:16px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><label style="color:var(--am-text-muted);font-size:11px;font-weight:650">模型子额度</label><button class="btn small" type="button" data-am-add-model>+ 添加模型</button></div><div class="am-model-limit-list">${modelLimitRows || '<div class="am-empty">暂无模型子额度</div>'}</div><div class="am-quota-note">模型子额度是账号总额度下的上限，不是额外赠送。下拉列表展示模型 ID、倍率与属性（限时活动 / Pro 专属等）；未配置的模型只受账号总额度约束。</div></div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-quota-save>保存配置</button><button class="btn small" type="button" data-am-quota-default>应用默认 2 亿</button><button class="btn small" type="button" data-am-quota-reset>清零用量</button></div></div></div>
@@ -3295,7 +3470,7 @@ function renderAccountModalPanels(a) {
     <div class="am-card" style="margin-bottom:14px"><div class="am-card-head"><div><h3 class="am-card-title">保底积分</h3><div class="am-card-sub">触底自动换号</div></div><span class="badge ${acctUI(a).floor_triggered ? "badge-error" : (acctUI(a).floor_active ? "badge-active" : "badge-plan")}">${acctUI(a).floor_active ? (acctUI(a).floor_triggered ? "已触底" : "保护中") : "未启用"}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>保底积分（credit）</label><input data-am-floor value="${a.creditsFloor || 0}"><span class="hint">剩余积分 ≤ 此值时，执行器返回 429 让 CPA 换号；0 表示不保护。当前剩余 ${amInt(a.credits.remain)}</span></div></div><div class="am-quota-note" style="margin-top:14px">保底只是“停放”：账号不会被禁用，充值后把保底改回 0 或提高保底即可恢复派单。</div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-floor-save>保存保底</button></div></div></div>
   </section>
   <section class="am-panel" data-am-panel="proxy">
-    <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">代理设置</h3><div class="am-card-sub">该账号出网代理，留空表示直连</div></div><span class="badge ${a.proxy ? "badge-active" : "badge-plan"}">${a.proxy ? "已配置" : "直连"}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>代理地址</label><input data-am-proxy value="${amEscape(a.proxy || "")}" placeholder="http:// 或 socks5:// 主机:端口"><span class="hint">支持 http / https / socks5 / socks5h；导出文件展开的账号同样可保存。留空保存即恢复直连。</span></div></div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-proxy-save>保存代理</button><button class="btn small" type="button" data-am-proxy-save data-am-proxy-clear>清空并直连</button></div></div></div>
+    <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">代理设置</h3><div class="am-card-sub">该账号出网代理，留空保存不修改；清空请用「清空并直连」</div></div><span class="badge ${a.proxy ? "badge-active" : "badge-plan"}">${a.proxy ? "已配置" : "直连"}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>代理地址</label><input data-am-proxy value="${amEscape(a.proxy || "")}" placeholder="http:// 或 socks5:// 主机:端口"><span class="hint">支持 http / https / socks5 / socks5h；导出文件展开的账号同样可保存。留空点击保存不会清除代理；如需恢复直连请点击「清空并直连」。</span></div></div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-proxy-save>保存代理</button><button class="btn small" type="button" data-am-proxy-save data-am-proxy-clear>清空并直连</button></div></div></div>
   </section>
   <section class="am-panel" data-am-panel="credits">
     <div class="am-grid-2" data-am-live="credits-cards">
@@ -3312,6 +3487,7 @@ function setAccountModalTab(tab) {
   document.querySelectorAll("#accountModalBody .am-panel").forEach((panel) => panel.classList.toggle("active", panel.dataset.amPanel === tab));
   if (tab === "credits" && state.accountModalId && state.usageFlow) {
     const stale = !state.usageFlow.loaded || state.usageFlow.accountId !== state.accountModalId ||
+      state.usageFlow.stale === true ||
       (state.usageFlow.loadedAt && Date.now() - state.usageFlow.loadedAt > 30000);
     if (stale) hydrateAccountUsage(state.accountModalId, state.usageFlow.range || "7d");
   }
@@ -3344,6 +3520,11 @@ function openAccountModal(id) {
   disableButton.dataset.amDisable = a.id;
   setAccountModalTab("overview");
   if (!state.usageFlow || state.usageFlow.accountId !== id) {
+    usageFlowReqSeq++;
+    if (usageFlowAbort) {
+      try { usageFlowAbort.abort(); } catch (_) {}
+      usageFlowAbort = null;
+    }
     state.usageFlow = { accountId: id, range: "7d", loading: false, loaded: false, items: [], source: "", error: "" };
   }
   modal.classList.add("open");
@@ -3361,6 +3542,14 @@ function closeAccountModal() {
   const modal = document.getElementById("accountModalMask");
   modal.classList.remove("open");
   modal.setAttribute("aria-hidden", "true");
+  // Invalidate any in-flight usage response so a closed modal's late result
+  // cannot populate the next open (reopen re-fetches if stale).
+  usageFlowReqSeq++;
+  if (usageFlowAbort) {
+    try { usageFlowAbort.abort(); } catch (_) {}
+    usageFlowAbort = null;
+  }
+  if (state.usageFlow) state.usageFlow.loading = false;
 }
 
 function closeModelDrawer() {
@@ -3551,6 +3740,11 @@ async function submitManualCallback(realm) {
     const st = data.status || data.Status;
     const msg = data.message || data.Message;
     if (st === "success") {
+      if (data.saved !== true) {
+        if (status) status.textContent = "授权成功，但凭证尚未确认保存，请重试或检查存储";
+        toast("授权成功但未保存", "未收到 saved:true，账号列表未更新", "err");
+        return;
+      }
       toast("OAuth 登录成功", isCA ? "CodeArts 账号已加入" : "账号已加入 WorkBuddy");
       await hydrateFromManagement(true);
       await hydrateModelCatalog();
@@ -3615,9 +3809,11 @@ async function startOAuthFlowFromDialog(realm) {
     const url = data.url || data.URL;
     const state = data.state || data.State;
     if (!response.ok || !url) throw new Error(data.error || "OAuth 登录启动失败");
+    if (token !== oauthPollToken) return;
     oauthStepsReady({ url, state }, realm);
     await pollOAuthState(state, token, realm);
   } catch (err) {
+    if (token !== oauthPollToken) return;
     const box = document.getElementById("oauthSteps");
     if (box) box.innerHTML = `<div class="oauth-step current"><span class="num">!</span><div>无法向 ${meta.host} 申请授权：${escapeHtml(err && err.message ? err.message : err)}</div></div>`;
     toast("OAuth 登录启动失败", String(err && err.message ? err.message : err), "err");
@@ -3641,11 +3837,17 @@ async function pollOAuthState(state, token, realm) {
         body: JSON.stringify({ state, provider: isCA ? "codearts" : (realm === "cn" ? "workbuddy-cn" : "workbuddy") })
       });
       const data = await response.json().catch(() => ({}));
+      if (token !== oauthPollToken) return;
       // CodeArts poll returns {Status: success|pending, Message, Auth}; WB returns {status}
       const st = data.status || data.Status;
       const msg = data.message || data.Message;
       status = document.getElementById("oauthLoginStatus");
       if (st === "success") {
+        if (data.saved !== true) {
+          if (status) status.textContent = "授权成功，但凭证尚未确认保存，请重试或检查存储";
+          document.getElementById("modalConfirm").textContent = "重新生成链接";
+          return;
+        }
         if (status) status.textContent = "登录成功，账号已加入";
         toast("OAuth 登录成功", isCA ? "CodeArts 账号已加入" : "账号已加入 WorkBuddy");
         await hydrateFromManagement(true);
@@ -3661,6 +3863,7 @@ async function pollOAuthState(state, token, realm) {
       }
       if (status) status.textContent = msg || "login ing...";
     } catch (_) {
+      if (token !== oauthPollToken) return;
       return;
     }
   }
@@ -3858,21 +4061,88 @@ document.getElementById("activityRefreshBtn").addEventListener("click", async (e
   const btn = e.currentTarget;
   busy(btn, true);
   try {
-    await refreshActivityData(state.growthAccountId);
-    toast("活动数据已刷新", "积分、每日任务与成长任务已重新读取");
+    const ok = await refreshActivityData(state.growthAccountId);
+    if (ok) toast("活动数据已刷新", "积分、每日任务与成长任务已重新读取");
+    else toast("活动刷新失败", "未获取到最新活动数据，已保留上次结果", "err");
   } catch (err) {
-    toast("活动刷新失败", err.message || String(err));
+    toast("活动刷新失败", err.message || String(err), "err");
   } finally {
     busy(btn, false);
   }
 });
-document.getElementById("healthRefreshBtn").addEventListener("click", () => {
-  renderHealth();
-  toast("巡检完成", `已检查 ${accounts.length} 个账号`);
+async function refreshStatusOnly() {
+  try {
+    const response = await managementFetch("/v0/management/plugins/workbuddy/accounts/status", { credentials: "same-origin" });
+    if (!response.ok) return false;
+    const data = await response.json();
+    const items = Array.isArray(data.items) ? data.items : [];
+    if (!items.length) return false;
+    const byId = new Map(items.map((item) => [item.auth_index || item.auth_id, item]));
+    let changed = false;
+    accounts.forEach((account) => {
+      const item = byId.get(account.id);
+      if (!item) return;
+      const disabled = !!item.disabled;
+      const status = item.status || "unknown";
+      const statusMessage = item.status_message || "";
+      const unavailable = !!item.unavailable;
+      const latestStatus = item.latest_request_status || item.last_status || account.latestRequestStatus || "";
+      const lastRequestAt = item.last_request_at ? normalizeTimeShort(item.last_request_at) : (account.lastRequestAt || "");
+      if (account.disabled !== disabled || account.status !== status || account.statusMessage !== statusMessage ||
+          account.unavailable !== unavailable || account.latestRequestStatus !== latestStatus || account.lastRequestAt !== lastRequestAt) {
+        account.disabled = disabled;
+        account.status = status;
+        account.statusMessage = statusMessage;
+        account.unavailable = unavailable;
+        account.latestRequestStatus = latestStatus;
+        account.lastRequestAt = lastRequestAt;
+        changed = true;
+      }
+      if (item.ui && typeof item.ui === "object") {
+        account.ui = Object.assign({}, account.ui || {}, item.ui);
+        changed = true;
+      }
+    });
+    if (changed) {
+      renderAccountDataViews();
+      refreshOpenAccountModalIfSafe();
+      saveAccountCache();
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+document.getElementById("healthRefreshBtn").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  busy(btn, true);
+  try {
+    const ok = accounts.length ? await refreshStatusOnly() : await hydrateFromManagement(true);
+    renderHealth();
+    if (ok) toast("状态已刷新", `已读取 ${accounts.length} 个账号的最新状态`);
+    else toast("状态刷新失败", "未获取到最新账号状态，已保留上次结果", "err");
+  } catch (err) {
+    toast("状态刷新失败", err && err.message ? err.message : String(err), "err");
+  } finally {
+    busy(btn, false);
+  }
 });
 
 const schedRefreshBtn = document.getElementById("schedRefreshBtn");
-if (schedRefreshBtn) schedRefreshBtn.addEventListener("click", () => { renderScheduling(); toast("已刷新", "调度状态已更新"); });
+if (schedRefreshBtn) schedRefreshBtn.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  busy(btn, true);
+  try {
+    const ok = accounts.length ? await refreshStatusOnly() : await hydrateFromManagement(true);
+    renderScheduling();
+    if (ok) toast("状态已刷新", "调度状态已更新");
+    else toast("调度刷新失败", "未获取到最新调度状态，已保留上次结果", "err");
+  } catch (err) {
+    toast("调度刷新失败", err && err.message ? err.message : String(err), "err");
+  } finally {
+    busy(btn, false);
+  }
+});
 // 调度中心独立翻页（不干扰账号列表）
 document.addEventListener("click", (e) => {
   const th = e.target.closest("[data-sched-sort]");
@@ -3899,21 +4169,50 @@ document.addEventListener("change", (e) => {
   if (jump) { state.schedPage = Math.max(1, Number(jump.value) || 1); renderScheduling(); }
 });
 const schedToggle = document.getElementById("schedToggle");
+let schedStateKnown = false;
 async function syncSchedToggle() {
   if (!schedToggle) return;
+  schedToggle.disabled = true;
   try {
     const resp = await managementFetch("/v0/management/plugins/workbuddy/scheduling", { credentials: "same-origin" });
     if (resp.ok) {
       const data = await resp.json();
       const en = (data && (data.enabled !== undefined ? data.enabled : (data.result && data.result.enabled)));
-      if (typeof en === "boolean") { schedToggle.checked = en; state.schedEnabled = en; }
+      if (typeof en === "boolean" && !data.unknown) {
+        schedToggle.checked = en;
+        state.schedEnabled = en;
+        schedStateKnown = true;
+        schedToggle.disabled = false;
+      } else {
+        schedStateKnown = false;
+        schedToggle.checked = false;
+        toast("调度状态未知", "无法读取持久化调度状态，请重试", "err");
+      }
+    } else {
+      schedStateKnown = false;
+      schedToggle.checked = false;
     }
-  } catch (_) {}
+  } catch (_) {
+    schedStateKnown = false;
+    schedToggle.checked = false;
+    toast("调度状态未知", "无法读取调度状态，请重试", "err");
+  } finally {
+    if (schedStateKnown) schedToggle.disabled = false;
+  }
+}
+if (schedToggle) {
+  schedToggle.addEventListener("click", (e) => {
+    if (!schedStateKnown) {
+      e.preventDefault();
+      syncSchedToggle();
+    }
+  });
 }
 if (schedToggle) {
   syncSchedToggle();
   schedToggle.addEventListener("change", async (e) => {
     const want = e.target.checked;
+    const previous = !want;
     state.schedEnabled = want;
     schedToggle.disabled = true;
     try {
@@ -3921,10 +4220,21 @@ if (schedToggle) {
       const en = (data && (data.enabled !== undefined ? data.enabled : (data.result && data.result.enabled)));
       if (typeof en === "boolean") { schedToggle.checked = en; state.schedEnabled = en; }
       toast("调度模式", en ? "智能调度已开启，将按临期/积分写回优先级与权重" : "已关闭智能调度（仅使用手动优先级/权重）");
+      if (data && data.cleanup_failed) {
+        toast("调度已关闭，部分账号清理失败", data.cleanup_error || "请重试清理", "err");
+        // Persisted disable already succeeded; retry ONLY cleanup without
+        // flipping the switch back.
+        try {
+          const retry = await postManagementJSON("/v0/management/plugins/workbuddy/scheduling/cleanup", {});
+          if (retry && retry.ok) toast("账号调度清理完成", "已恢复账号手动优先级/权重");
+        } catch (cleanupErr) {
+          toast("账号调度清理仍失败", cleanupErr && cleanupErr.message ? cleanupErr.message : String(cleanupErr), "err");
+        }
+      }
       renderScheduling();
     } catch (err) {
-      schedToggle.checked = !want;
-      state.schedEnabled = !want;
+      schedToggle.checked = previous;
+      state.schedEnabled = previous;
       toast("切换失败", err && err.message ? err.message : String(err));
     } finally {
       schedToggle.disabled = false;
@@ -3936,18 +4246,23 @@ document.getElementById("refreshAllBtn").addEventListener("click", async (e) => 
   const btn = e.currentTarget;
   busy(btn, true);
   try {
-    await hydrateFromManagement(true);
-    await hydrateModelCatalog();
+    const [accountsOK, modelOK] = await Promise.all([
+      hydrateFromManagement(true),
+      hydrateModelCatalog().catch(() => false),
+    ]);
     document.getElementById("updatedAt").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-    toast("刷新完成", "账号、积分与模型数据已刷新");
+    if (accountsOK && modelOK) {
+      toast("刷新完成", "账号、积分与模型数据已刷新");
+    } else if (accountsOK || modelOK) {
+      toast("刷新部分完成", `${accountsOK ? "账号已刷新" : "账号刷新失败"}，${modelOK ? "模型已刷新" : "模型刷新失败"}`, "err");
+    } else {
+      toast("刷新失败", "账号与模型数据均未更新，请检查连接或管理密钥", "err");
+    }
+  } catch (err) {
+    toast("刷新失败", err && err.message ? err.message : String(err), "err");
+  } finally {
     busy(btn, false);
-    return;
-  } catch (_) { /* static preview fallback */ }
-  setTimeout(() => {
-    busy(btn, false);
-    document.getElementById("updatedAt").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-    toast("刷新完成", "已刷新账号演示数据");
-  }, 900);
+  }
 });
 
 document.getElementById("pasteJsonBtn").addEventListener("click", () => openImportDialog(""));
@@ -3964,10 +4279,11 @@ document.getElementById("creditsRefreshBtn").addEventListener("click", async (e)
   const btn = e.currentTarget;
   busy(btn, true);
   try {
-    await hydrateFromManagement(true);
-    toast("积分已刷新", "账号积分与套餐数据已更新");
+    const ok = await hydrateFromManagement(true);
+    if (ok) toast("积分已刷新", "账号积分与套餐数据已更新");
+    else toast("积分刷新失败", "未获取到最新账号数据，已保留上次结果", "err");
   } catch (err) {
-    toast("积分刷新失败", err.message || String(err));
+    toast("积分刷新失败", err.message || String(err), "err");
   } finally {
     busy(btn, false);
   }
@@ -3977,55 +4293,50 @@ async function doCheckin(id, force = false) {
   const a = accounts.find((x) => x.id === id);
   if (!a || !a.checkin.supported || (a.checkin.done && !force)) return;
   const isCA = a.region === "codearts";
-  // Route to the matching provider's check-in — clicking one account only
-  // signs THAT account (never a cross-provider batch).
   const endpoint = isCA
     ? "/v0/management/plugins/codearts/checkin"
     : "/v0/management/plugins/workbuddy/checkin";
   try {
     const data = await postManagementJSON(endpoint, { auth_index: id });
-    let ok, credit, streak, msg;
-    if (isCA) {
-      // CodeArts returns { ok, credits, message, campaigns[] } for one auth.
-      ok = !!data.ok;
-      credit = Number(data.credits) || 0;
-      streak = Number(a.checkin.streak) || 0;
-      msg = data.message || (ok ? "签到成功" : "签到失败");
-      if (!ok && !credit) {
-        // not a hard error if already claimed; surface message
-        toast("签到", `${a.nickname} · ${msg}`);
-      }
-    } else {
-      const result = (data.results || []).find((item) => item.auth_index === id) || (data.results || [])[0] || data || {};
-      if (result.status === "failed") throw new Error(result.error || "签到失败");
-      ok = result.status !== "failed";
-      credit = Number(result.credit ?? result.today_credit ?? (result.checkin && result.checkin.today_credit) ?? a.checkin.daily) || 0;
-      streak = Number(result.streak_days ?? a.checkin.streak) || 0;
-      const already = result.status === "already";
-      a.checkin.done = true;
-      a.checkin.today = credit;
+    const result = isCA ? data : ((data.results || []).find((item) => item.auth_index === id) || (data.results || [])[0] || data || {});
+    const status = result.status || (result.ok === false ? "failed" : (result.already ? "already" : "ok"));
+    if (status === "failed") throw new Error(result.error || result.message || "签到失败");
+    const already = status === "already";
+    const noActivity = status === "no_activity";
+    const added = Number(result.credit_added ?? result.credits) || 0;
+    const today = Number(result.today_credit ?? result.daily_credit) || 0;
+    const streak = Number(result.streak_days ?? a.checkin.streak) || 0;
+    const unconfirmed = status === "unconfirmed";
+    const partial = status === "partial";
+    if (!noActivity && !unconfirmed) {
+      a.checkin.done = result.checked_in !== false;
+      a.checkin.today = today;
       a.checkin.streak = streak;
-      if (!already) {
-        // Balance/percent are recomputed by the backend; refresh the detail
-        // instead of doing arithmetic in the browser.
-        refreshAccountDetail(id).catch(() => {});
-      }
-      renderAll();
-      toast(already ? "今日已签到" : "签到成功", `${a.nickname} 获得 ${credit} 积分，已连签 ${a.checkin.streak} 天`);
-      return;
     }
-    // CodeArts success path
-    if (ok) {
-      a.checkin.done = true;
-      if (credit > 0) {
-        a.checkin.today = credit;
-        refreshAccountDetail(id).catch(() => {});
-      }
-      renderAll();
-      toast("签到成功", `${a.nickname} · ${msg}${credit ? "（+" + credit + " 积分）" : ""}`);
+    if (!already && !noActivity) {
+      refreshAccountDetail(id).catch(() => {});
+    }
+    renderAll();
+    if (noActivity) {
+      toast("签到", `${a.nickname} · ${result.message || "暂无签到活动"}`);
+    } else if (unconfirmed) {
+      toast("签到未确认", `${a.nickname} · 上游未确认今日已签到，请稍后刷新核对`, "err");
+    } else if (partial) {
+      toast("签到部分完成", `${a.nickname} · 本次 +${added} 积分，部分活动失败${today ? ` · 今日累计 ${today}` : ""}`, "err");
+    } else if (already) {
+      toast("今日已签到", `${a.nickname} · 本次新增 0 积分${today ? ` · 今日累计 ${today}` : ""}`);
+    } else {
+      toast("签到成功", `${a.nickname} · 本次 +${added} 积分${today ? ` · 今日累计 ${today}` : ""}`);
     }
   } catch (err) {
-    toast("签到失败", err && err.message ? err.message : String(err));
+    const d = err && err.data;
+    if (d && (d.status === "no_activity" || d.status === "skipped")) {
+      toast("签到", `${a.nickname} · ${d.message || "暂无签到活动"}`);
+    } else if (d && d.status === "already") {
+      toast("今日已签到", `${a.nickname} · 本次新增 0 积分`);
+    } else {
+      toast("签到失败", err && err.message ? err.message : String(err));
+    }
   }
 }
 
@@ -4054,13 +4365,20 @@ async function doToggleAccount(input) {
 async function doTestAccount(id, button) {
   const a = accounts.find((item) => item.id === id);
   if (!a) return;
-  if (button) busy(button, true);
+  if (button && button.dataset.testBusy === "1") return;
+  if (button) {
+    button.dataset.testBusy = "1";
+    busy(button, true);
+  }
   const isCA = a.region === "codearts";
   const endpoint = isCA
     ? "/v0/management/plugins/codearts/accounts/test"
     : "/v0/management/plugins/workbuddy/accounts/test";
+  // The backend credential test runs a real chat with a >=90s budget; the
+  // default 25s fetch timeout aborted every reasoning-model test mid-flight.
+  const testTimeoutMs = 120000;
   try {
-    const data = await postManagementJSON(endpoint, { auth_index: id });
+    const data = await postManagementJSON(endpoint, { auth_index: id }, testTimeoutMs);
     if (data.ok) {
       // Backend returns {model, question, reply, message}. Show the model's
       // actual answer so the operator sees real output, not just "已返回回复".
@@ -4072,9 +4390,16 @@ async function doTestAccount(id, button) {
       toast("凭证测试失败", `${a.nickname} · ${data.message || data.error || "unknown error"}`);
     }
   } catch (err) {
-    toast("凭证测试失败", err && err.message ? err.message : String(err));
+    if (err && err.kind === "network") {
+      toast("凭证测试结果未知", "请求已发出但等待超时或连接中断，请稍后重新测试确认", "err");
+    } else {
+      toast("凭证测试失败", err && err.message ? err.message : String(err));
+    }
   } finally {
-    if (button) busy(button, false);
+    if (button) {
+      delete button.dataset.testBusy;
+      busy(button, false);
+    }
   }
 }
 
@@ -4123,7 +4448,19 @@ async function runBatchActivity(region, btnId, label) {
       { auth_index: "all", region },
       batchTimeout
     );
-    toast(`${label}完成`, `新增 ${data.checked || 0}，已签到 ${data.already || 0}，失败 ${data.failed || 0}`);
+    const partial = data.partial === true || Number(data.failed || 0) > 0 || data.ok === false;
+    const credits = Number(data.credit_added ?? data.credits ?? 0) || 0;
+    toast(partial ? `${label}部分完成` : `${label}完成`,
+      `新增 ${data.checked || 0}，已签到 ${data.already || 0}，失败 ${data.failed || 0}${data.skipped ? `，跳过 ${data.skipped}` : ""}${credits ? `，本次 +${credits}` : ""}`,
+      partial ? "err" : "ok");
+  } catch (err) {
+    if (err && err.data) {
+      const d = err.data;
+      const credits = Number(d.credit_added ?? d.credits ?? 0) || 0;
+      toast(`${label}部分完成`, `新增 ${d.checked || 0}，已签到 ${d.already || 0}，失败 ${d.failed || 0}${d.skipped ? `，跳过 ${d.skipped}` : ""}${credits ? `，本次 +${credits}` : ""}`, "err");
+    } else {
+      throw err;
+    }
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = origLabel; }
   }
@@ -4163,11 +4500,16 @@ document.addEventListener("click", (e) => {
   if (action === "renew-account") doRenewAccount(id, btn);
   if (action === "checkin") doCheckin(id);
   if (action === "refresh") {
+    if (btn.dataset.refreshBusy === "1") return;
+    btn.dataset.refreshBusy = "1";
     busy(btn, true);
     refreshAccountDetail(id)
-      .then(() => toast("已刷新", `${btn.closest(".account-card")?.querySelector(".account-name")?.textContent || "账号"} 的积分已更新`))
-      .catch((err) => toast("刷新失败", err.message || String(err)))
-      .finally(() => busy(btn, false));
+      .then((ok) => {
+        if (ok) toast("已刷新", `${btn.closest(".account-card")?.querySelector(".account-name")?.textContent || "账号"} 的积分已更新`);
+        else toast("刷新失败", "未获取到最新账号详情，已保留上次结果", "err");
+      })
+      .catch((err) => toast("刷新失败", err.message || String(err), "err"))
+      .finally(() => { delete btn.dataset.refreshBusy; busy(btn, false); });
   }
 });
 document.getElementById("accountModalClose").addEventListener("click", closeAccountModal);
@@ -4257,6 +4599,10 @@ document.getElementById("accountModalBody").addEventListener("click", async (e) 
     const proxyInput = document.querySelector("[data-am-proxy]");
     const isClear = proxySave.hasAttribute("data-am-proxy-clear");
     const proxyValue = isClear ? "" : (proxyInput ? String(proxyInput.value || "").trim() : "");
+    if (!proxyValue && !isClear) {
+      toast("代理未修改", "留空点击保存不会清除代理；如需恢复直连请点击「清空并直连」", "err");
+      return;
+    }
     busy(proxySave, true);
     try {
       const account0 = accounts.find((item) => item.id === id);
@@ -4287,12 +4633,21 @@ document.getElementById("accountModalBody").addEventListener("click", async (e) 
     const floor = Math.max(0, Number(input && input.value) || 0);
     busy(floorSave, true);
     try {
-      await postManagementJSON("/v0/management/plugins/workbuddy/credits-floor", {
+      const data = await postManagementJSON("/v0/management/plugins/workbuddy/credits-floor", {
         auth_index: id,
         floor
       });
       const account = accounts.find((item) => item.id === id);
-      if (account) account.creditsFloor = floor;
+      if (account) {
+        account.creditsFloor = floor;
+        if (data && typeof data.trigger === "boolean") {
+          account.ui = Object.assign({}, account.ui || {}, {
+            floor_active: floor > 0,
+            floor_triggered: data.trigger,
+          });
+        }
+      }
+      await refreshAccountDetail(id);
       openAccountModal(id);
       toast("保底积分已保存", floor > 0 ? `剩余积分 ≤ ${floor} 时自动换号` : "已关闭保底保护");
     } catch (err) {
@@ -4320,6 +4675,10 @@ document.getElementById("accountModalBody").addEventListener("click", async (e) 
     try {
       const limitTokens = Number(limitInput && limitInput.value) || 0;
       const period = amSelectValue(periodSelect) || "monthly";
+      if (!["daily", "weekly", "monthly", "total"].includes(period)) {
+        toast("周期无效", `未知周期 ${period}，请重新选择后再保存`, "err");
+        return;
+      }
       const data = await postManagementJSON("/v0/management/plugins/workbuddy/token-quota", {
         auth_index: id,
         enabled: true,
@@ -4383,14 +4742,21 @@ document.getElementById("accountModalRefreshBtn").addEventListener("click", asyn
   const id = state.accountModalId;
   if (!id) return;
   const btn = e.currentTarget;
+  if (btn.dataset.refreshBusy === "1") return;
+  btn.dataset.refreshBusy = "1";
   busy(btn, true);
   try {
-    await refreshAccountDetail(id);
-    openAccountModal(id);
-    toast("已刷新", "账号积分与额度数据已更新");
+    const ok = await refreshAccountDetail(id);
+    if (ok) {
+      openAccountModal(id);
+      toast("已刷新", "账号积分与额度数据已更新");
+    } else {
+      toast("刷新失败", "未获取到最新账号详情，已保留上次结果", "err");
+    }
   } catch (err) {
-    toast("刷新失败", err && err.message ? err.message : String(err));
+    toast("刷新失败", err && err.message ? err.message : String(err), "err");
   } finally {
+    delete btn.dataset.refreshBusy;
     busy(btn, false);
   }
 });
@@ -4423,9 +4789,17 @@ document.addEventListener("keydown", (e) => {
 document.getElementById("growthAccountSelect").addEventListener("change", async (e) => {
   state.growthAccountId = e.target.value;
   activityPages.growth = 1;
+  const log = document.getElementById("growthLog");
+  const letter = document.getElementById("growthTravelLetter");
+  if (letter) letter.innerHTML = "";
   const account = accounts.find((item) => item.id === state.growthAccountId);
   // Reflect the new selection in the section header immediately so the label
   // always matches the dropdown, then hydrate and re-render with real data.
+  if (state.growthAccountId === "all") {
+    if (log) log.textContent = "任务日志：已选择全部国内账号，可执行批量操作。";
+  } else if (log) {
+    log.textContent = "任务日志：正在读取该账号成长数据…";
+  }
   if (account) {
     document.getElementById("growthTaskSub").textContent = `${account.nickname} · 成长数据加载中…`;
   }
@@ -4456,27 +4830,78 @@ async function runGrowthCommand(endpoint, a, button, logLabel) {
   try {
     const data = await postManagementJSON(endpoint, { auth_index: a.id });
     const row = (data.results || []).find((item) => item.auth_index === a.id) || (data.results || [])[0] || data;
+    if (row && row.ok === false) {
+      throw new Error(row.error || row.msg || "执行失败");
+    }
     return row;
   } finally {
     if (button) busy(button, false);
   }
 }
 
-async function runGrowthBatch(endpoint, button, logLabel, title) {
+let growthBatchInFlight = false;
+async function pollGrowthBatchStatus(batchId, title, logLabel) {
   const log = document.getElementById("growthLog");
+  for (let i = 0; i < 200; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    try {
+      const response = await managementFetch(`/v0/management/plugins/workbuddy/growth/batch/status?batch_id=${encodeURIComponent(batchId)}`, { credentials: "same-origin" });
+      if (!response.ok) continue;
+      const data = await response.json();
+      if (data.found === false) {
+        toast(title + "状态未知", "未找到批次记录，请稍后重新查询", "err");
+        return;
+      }
+      if (log && Array.isArray(data.logs) && data.logs.length) log.textContent = data.logs.join("\n");
+      if (!data.running) {
+        const okN = Number(data.ok_count || 0);
+        const failN = Number(data.failed || 0);
+        toast(title, `批量${data.partial ? "部分完成" : "完成"}：成功 ${okN} 个${failN ? `，失败 ${failN} 个` : ""}`, failN ? "err" : "ok");
+        await refreshActivityData(state.growthAccountId || "all");
+        return;
+      }
+    } catch (_) { /* transient poll error */ }
+  }
+  toast(title + "仍在后台执行", "可稍后刷新页面查看结果");
+}
+
+async function runGrowthBatch(endpoint, button, logLabel, title) {
+  if (growthBatchInFlight) return;
+  const log = document.getElementById("growthLog");
+  growthBatchInFlight = true;
   if (button) busy(button, true);
   if (log && logLabel) log.textContent = logLabel;
+  const batchTimeout = Math.max(150000, (accounts.filter((a) => a.region === "cn").length + 2) * 25000);
   try {
-    const data = await postManagementJSON(endpoint, { auth_index: "all" });
+    const data = await postManagementJSON(endpoint, { auth_index: "all", async: true }, batchTimeout);
+    if (data.async === true && data.batch_id) {
+      toast(title + "已受理", "后台批量执行中，完成后自动刷新");
+      if (log) log.textContent = (logLabel || "") + "\n批次 " + data.batch_id + " 执行中…";
+      pollGrowthBatchStatus(data.batch_id, title, logLabel);
+      return;
+    }
+    // Legacy synchronous response (backend without async support).
     const results = data.results || [];
     const okN = results.filter((r) => r.ok).length;
     const failN = results.length - okN;
-    if (log) log.textContent = results.map((r) => `${r.ok ? "✓" : "✗"} ${r.nickname || r.auth_index}：${r.msg || r.error || ""}`).join("\n") || logLabel;
-    toast(title, `批量完成：成功 ${okN} 个${failN ? `，失败 ${failN} 个` : ""}`);
+    if (log) log.textContent = results.map((r) => `${r.ok ? "✓" : "✗"} ${r.nickname || r.auth_index}：${r.msg || r.error || (r.logs || []).slice(-1)[0] || ""}`).join("\n") || logLabel;
+    toast(title, `批量完成：成功 ${okN} 个${failN ? `，失败 ${failN} 个` : ""}`, failN ? "err" : "ok");
     await refreshActivityData(state.growthAccountId || "all");
   } catch (err) {
-    toast(title + "失败", err.message || String(err));
+    if (err && err.data && Array.isArray(err.data.results)) {
+      const results = err.data.results;
+      const okN = results.filter((r) => r.ok).length;
+      const failN = results.length - okN;
+      if (log) log.textContent = results.map((r) => `${r.ok ? "✓" : "✗"} ${r.nickname || r.auth_index}：${r.msg || r.error || (r.logs || []).slice(-1)[0] || ""}`).join("\n") || logLabel;
+      toast(title, `批量部分完成：成功 ${okN} 个${failN ? `，失败 ${failN} 个` : ""}`, failN ? "err" : "ok");
+      await refreshActivityData(state.growthAccountId || "all");
+    } else if (err && err.kind === "network") {
+      toast(title + "结果未知", "批量请求已发出但等待超时，请稍后刷新查看结果，勿重复提交", "err");
+    } else {
+      toast(title + "失败", err.message || String(err), "err");
+    }
   } finally {
+    growthBatchInFlight = false;
     if (button) busy(button, false);
   }
 }
@@ -4490,27 +4915,52 @@ document.getElementById("growthTravelBtn").addEventListener("click", async (e) =
   if (!a) return;
   try {
     const row = await runGrowthCommand("/v0/management/plugins/workbuddy/growth/travel", a, e.currentTarget, "猫猫旅行执行中...");
-    toast("猫猫旅行", row.msg || (row.ok ? "执行完成" : row.error || "执行失败"));
+    toast("猫猫旅行", row.msg || "执行完成");
     await Promise.all([refreshAccountDetail(a.id), hydrateGrowthFor(a.id)]);
-  } catch (err) { toast("猫猫旅行失败", err.message || String(err)); }
+  } catch (err) { toast("猫猫旅行失败", err.message || String(err), "err"); }
 });
 
 // 猫猫自动旅行开关：加载同步 + 切换持久化
 (function () {
   const tg = document.getElementById("autoTravelToggle");
   if (!tg) return;
+  let known = false;
+  let syncSeq = 0;
   const sync = async () => {
+    const seq = ++syncSeq;
+    tg.disabled = true;
     try {
       const resp = await managementFetch("/v0/management/plugins/workbuddy/growth/auto-travel", { credentials: "same-origin" });
-      if (resp.ok) {
-        const data = await resp.json();
-        const en = data && (data.enabled !== undefined ? data.enabled : (data.result && data.result.enabled));
-        if (typeof en === "boolean") tg.checked = en;
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const data = await resp.json();
+      const en = data && (data.enabled !== undefined ? data.enabled : (data.result && data.result.enabled));
+      if (seq !== syncSeq) return;
+      if (typeof en === "boolean") {
+        tg.checked = en;
+        known = true;
+        tg.disabled = false;
+      } else {
+        throw new Error("missing enabled");
       }
-    } catch (_) {}
+    } catch (err) {
+      if (seq !== syncSeq) return;
+      // Never show an unchecked switch as "off" when the real state is unknown.
+      known = false;
+      tg.checked = false;
+      tg.disabled = true;
+      tg.title = "自动旅行状态未知，点击重试查询";
+      toast("自动旅行状态未知", "无法读取设置，请稍后重试", "err");
+    }
   };
   sync();
+  tg.addEventListener("click", (e) => {
+    if (!known) {
+      e.preventDefault();
+      sync();
+    }
+  });
   tg.addEventListener("change", async () => {
+    if (!known) return;
     const want = tg.checked;
     tg.disabled = true;
     try {
@@ -4536,9 +4986,9 @@ document.getElementById("growthStreakBtn").addEventListener("click", async (e) =
   if (!a) return;
   try {
     const row = await runGrowthCommand("/v0/management/plugins/workbuddy/growth/streak-bonus", a, e.currentTarget, "连登管家与抽奖执行中...");
-    toast("连登管家与抽奖", row.msg || (row.ok ? "执行完成" : row.error || "执行失败"));
+    toast("连登管家与抽奖", row.msg || "执行完成");
     await Promise.all([refreshAccountDetail(a.id), hydrateGrowthFor(a.id)]);
-  } catch (err) { toast("连登管家执行失败", err.message || String(err)); }
+  } catch (err) { toast("连登管家执行失败", err.message || String(err), "err"); }
 });
 
 document.getElementById("growthOpenBtn").addEventListener("click", async (e) => {
@@ -4552,24 +5002,40 @@ document.getElementById("growthOpenBtn").addEventListener("click", async (e) => 
   } catch (err) { toast("Buddy 盲盒开启失败", err.message || String(err)); }
 });
 
-async function pollGrowthRunStatus(id) {
+async function pollGrowthRunStatus(id, runId) {
   const log = document.getElementById("growthLog");
   for (let i = 0; i < 100; i++) {
+    if (!accounts.some((entry) => entry.id === id)) return;
     await new Promise((resolve) => setTimeout(resolve, 3000));
     try {
-      const response = await managementFetch(`/v0/management/plugins/workbuddy/growth/tasks/run/status?auth_index=${encodeURIComponent(id)}`, { credentials: "same-origin" });
+      const query = `/v0/management/plugins/workbuddy/growth/tasks/run/status?auth_index=${encodeURIComponent(id)}${runId ? `&run_id=${encodeURIComponent(runId)}` : ""}`;
+      const response = await managementFetch(query, { credentials: "same-origin" });
       if (!response.ok) continue;
       const data = await response.json();
-      if (log && Array.isArray(data.logs) && data.logs.length) log.textContent = data.logs.join("\n");
+      const isCurrentAccount = state.growthAccountId === id;
+      if (log && isCurrentAccount && Array.isArray(data.logs) && data.logs.length) log.textContent = data.logs.join("\n");
       if (!data.running) {
-        if (data.error) toast("接取并领取任务失败", data.error);
-        else toast("接取并领取任务", data.earned ? `+${data.earned} 积分` : "当前无可用任务");
+        if (data.found === false || data.run_state === "unknown") {
+          if (isCurrentAccount) toast("接取并领取任务状态未知", "未找到任务记录，请稍后重新查询", "err");
+          return;
+        }
+        if (isCurrentAccount) {
+          if (data.error && data.partial) {
+            toast("接取并领取任务部分完成", `部分步骤失败（${data.failed || 0} 项），已获得 +${data.earned || 0} 积分`);
+          } else if (data.error) {
+            toast("接取并领取任务失败", data.error);
+          } else {
+            toast("接取并领取任务", data.earned ? `+${data.earned} 积分` : "当前无可用任务");
+          }
+        }
         await Promise.all([refreshAccountDetail(id), hydrateGrowthFor(id)]);
         return;
       }
     } catch (_) { /* transient polling error */ }
   }
-  toast("接取并领取任务仍在后台执行", "可稍后刷新页面查看结果");
+  if (state.growthAccountId === id) {
+    toast("接取并领取任务仍在后台执行", "可稍后刷新页面查看结果");
+  }
 }
 
 document.getElementById("growthNightBtn").addEventListener("click", async (e) => {
@@ -4589,15 +5055,23 @@ document.getElementById("growthNightBtn").addEventListener("click", async (e) =>
     const log = document.getElementById("growthLog");
     if (btn) busy(btn, true);
     if (log) log.textContent = "接取并领取任务（全部国内账号）执行中，请稍候...";
+    const batchTimeout = Math.max(150000, (accounts.filter((a) => a.region === "cn").length + 2) * 25000);
     try {
-      const data = await postManagementJSON("/v0/management/plugins/workbuddy/growth/tasks/run", { auth_index: "all" });
+      const data = await postManagementJSON("/v0/management/plugins/workbuddy/growth/tasks/run", { auth_index: "all", async: true }, batchTimeout);
+      if (data.async === true && data.batch_id) {
+        toast("接取并领取任务已受理", "后台批量执行中，完成后自动刷新");
+        if (log) log.textContent = "批次 " + data.batch_id + " 执行中…";
+        pollGrowthBatchStatus(data.batch_id, "接取并领取任务", "");
+        return;
+      }
       const results = data.results || [];
       const okN = results.filter((r) => r.ok).length;
       if (log) log.textContent = results.map((r) => `${r.ok ? "✓" : "✗"} ${r.nickname || r.auth_index}：${(r.logs || []).slice(-1)[0] || ""}`).join("\n") || log.textContent;
       toast("接取并领取任务", `批量完成：成功 ${okN}/${results.length}，共 +${data.credit_added || 0} 积分`);
       await refreshActivityData("all");
     } catch (err) {
-      toast("接取并领取任务失败", err.message || String(err));
+      if (err && err.kind === "network") toast("接取并领取任务结果未知", "请求已发出但等待超时，请稍后刷新查看，勿重复提交", "err");
+      else toast("接取并领取任务失败", err.message || String(err));
     } finally {
       if (btn) busy(btn, false);
     }
@@ -4610,9 +5084,13 @@ document.getElementById("growthNightBtn").addEventListener("click", async (e) =>
   const log = document.getElementById("growthLog");
   if (log) log.textContent = "任务已触发，后台执行中...";
   try {
-    await postManagementJSON("/v0/management/plugins/workbuddy/growth/tasks/run", { auth_index: a.id, async: true });
+    const data = await postManagementJSON("/v0/management/plugins/workbuddy/growth/tasks/run", { auth_index: a.id, async: true });
+    if (data.async !== true || !data.run_id) {
+      toast("接取并领取任务未受理", data.error || "后端未返回任务标识", "err");
+      return;
+    }
     toast("接取并领取任务已触发", "后台执行中，完成后自动刷新");
-    pollGrowthRunStatus(a.id);
+    pollGrowthRunStatus(a.id, data.run_id || "");
   } catch (err) {
     toast("接取并领取任务失败", err.message || String(err));
   } finally {
@@ -4635,25 +5113,42 @@ document.addEventListener("click", async (e) => {
       refreshAccountDetail(a.id).catch(() => {});
     }
     renderAll();
-    toast("领取成功", `${task.name} +${credit || task.reward || 0} 积分`);
+    if (data.already_claimed || data.status === "already") {
+      toast("已领取", `${task.name} 此前已领取，本次不重复加分`);
+    } else if (credit <= 0) {
+      toast("已领取", `${task.name} 本次奖励为 0 积分`);
+    } else {
+      toast("领取成功", `${task.name} +${credit} 积分`);
+    }
   } catch (err) { toast("领取失败", err.message || String(err)); }
 });
 
-async function pollAutoClaimRun(a, baselineAt, baselineLast) {
+async function pollAutoClaimRun(a, baselineAt, baselineLast, runId) {
   for (let i = 0; i < 60; i++) {
     await new Promise((resolve) => setTimeout(resolve, 3000));
+    if (!accounts.some((entry) => entry.id === a.id)) return;
     try {
       const response = await managementFetch("/v0/management/plugins/workbuddy/growth/auto-claim", { credentials: "same-origin" });
       if (!response.ok) continue;
       const data = await response.json();
       const item = (data.items || []).find((entry) => entry.auth_index === a.id);
       if (!item) continue;
-      if ((item.last_run_at || "") !== (baselineAt || "") || (item.last_result || "") !== (baselineLast || "")) {
+      if (runId && item.run_id && item.run_id !== runId) continue;
+      const state = item.run_state || "";
+      const terminal = state === "succeeded" || state === "failed" || state === "partial" || state === "unknown";
+      const changed = (item.last_run_at || "") !== (baselineAt || "") || (item.last_result || "") !== (baselineLast || "");
+      if (changed || (terminal && (!runId || item.run_id === runId) && item.run_id === runId)) {
         a.autoClaim.lastRunAt = item.last_run_at || "";
         a.autoClaim.last = item.last_result || a.autoClaim.last;
         a.autoClaim.next = item.next_run_at || a.autoClaim.next;
         renderAutoClaim();
-        toast("自动领取执行完成", item.last_result || "执行完成");
+        if (state === "failed" || state === "unknown") {
+          toast("自动领取执行失败", item.last_result || "执行失败", "err");
+        } else if (state === "partial") {
+          toast("自动领取部分完成", item.last_result || "部分动作失败", "err");
+        } else {
+          toast("自动领取执行完成", item.last_result || "执行完成", "ok");
+        }
         return;
       }
     } catch (_) { /* transient polling error */ }
@@ -4681,9 +5176,13 @@ async function saveAutoClaim(a, extra = {}) {
   }
   if (data.run_triggered) {
     a.autoClaim.last = "已触发，后台执行中…";
+    a.autoClaim.runId = data.run_id || "";
     renderAutoClaim();
-    pollAutoClaimRun(a, baselineAt, baselineLast);
+    pollAutoClaimRun(a, baselineAt, baselineLast, data.run_id || "");
     return data;
+  }
+  if (data.run_error) {
+    throw new Error(data.run_error);
   }
   renderAutoClaim();
   // The auto-claim summary card (auto_on / active) is backend-computed; pull a
@@ -4953,9 +5452,17 @@ document.addEventListener("click", async (e) => {
     if (!a) return;
     try {
       const data = await saveAutoClaim(a, { run_now: true });
+      if (data && data.run_error) {
+        toast("立即执行未受理", data.run_error, "err");
+        return;
+      }
+      if (!data || !data.run_triggered) {
+        toast("立即执行未受理", "后台未确认触发，请稍后重试", "err");
+        return;
+      }
       toast("自动领取已触发", `${a.nickname} · ${data.run_result || "后台执行中"}`);
     } catch (err) {
-      toast("立即执行失败", err.message || String(err));
+      toast("立即执行失败", err.message || String(err), "err");
     }
     return;
   }
@@ -5102,23 +5609,49 @@ async function managementFetch(url, init = {}) {
   return response;
 }
 
+// ManagementError preserves HTTP status and parsed body so callers can show
+// partial-success results (for example check-in counts) instead of collapsing
+// every business failure into "HTTP 200".
+class ManagementError extends Error {
+  constructor(message, status, data) {
+    super(message);
+    this.name = "ManagementError";
+    this.status = status;
+    this.data = data || null;
+  }
+}
+
 async function postManagementJSON(url, payload, timeoutMs) {
-  const response = await managementFetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload || {}),
-    ...(timeoutMs ? { timeoutMs } : {})
-  });
+  let response;
+  try {
+    response = await managementFetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+      ...(timeoutMs ? { timeoutMs } : {})
+    });
+  } catch (err) {
+    const e = new ManagementError(`网络请求失败：${err && err.message ? err.message : err}`, 0, null);
+    e.kind = "network";
+    throw e;
+  }
   const data = await response.json().catch(() => null);
-  if (!response.ok || !data || data.ok === false) {
-    throw new Error((data && (data.error || data.message)) || ("HTTP " + response.status));
+  if (!data || typeof data !== "object") {
+    const e = new ManagementError(`HTTP ${response.status}：响应不是有效 JSON`, response.status, null);
+    e.kind = "parse";
+    throw e;
+  }
+  if (!response.ok || data.ok === false) {
+    const e = new ManagementError((data.error || data.message || `HTTP ${response.status}`), response.status, data);
+    e.kind = "business";
+    throw e;
   }
   return data;
 }
 
 async function refreshActivityData(preferredId, force = true) {
   const keepGrowthId = preferredId || state.growthAccountId;
-  await hydrateFromManagement(force);
+  const ok = await hydrateFromManagement(force);
   if (keepGrowthId) {
     const account = accounts.find((item) => item.id === keepGrowthId);
     if (account && account.region === "cn") {
@@ -5126,6 +5659,7 @@ async function refreshActivityData(preferredId, force = true) {
       await hydrateGrowthFor(keepGrowthId);
     }
   }
+  return ok;
 }
 
 async function hydrateModelCatalog() {
@@ -5153,12 +5687,16 @@ async function hydrateModelCatalog() {
       };
     });
     modelCatalogLoaded = true;
+    modelCatalogError = false;
     renderModels();
+    return true;
   } catch (_) {
     // Non-CPA host / offline: leave the catalogue empty rather than fabricating
     // entries. renderModels still paints the counts (0) and an empty-state row.
     modelCatalogLoaded = true;
+    modelCatalogError = true;
     renderModels();
+    return false;
   }
 }
 
@@ -5344,11 +5882,29 @@ function mapAccountItem(item, prev) {
   };
 }
 
+// Per-account request generations: any async response for an account checks
+// its generation before committing, so an older slow response cannot overwrite
+// a newer refresh or a re-opened modal.
+const accountRequestSeq = {};
+const accountAbortCtrls = {};
+function nextAccountRequestSeq(id) {
+  accountRequestSeq[id] = (accountRequestSeq[id] || 0) + 1;
+  const prev = accountAbortCtrls[id];
+  if (prev) { try { prev.abort(); } catch (_) {} }
+  const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+  accountAbortCtrls[id] = ctrl;
+  return { seq: accountRequestSeq[id], controller: ctrl };
+}
+function isCurrentAccountRequestSeq(id, seq) {
+  return (accountRequestSeq[id] || 0) === seq;
+}
+
 function invalidateAccountUsage(id) {
   const flow = state.usageFlow;
   if (flow && (!id || flow.accountId === id)) {
     flow.loaded = false;
     flow.loadedAt = 0;
+    flow.stale = true;
   }
 }
 
@@ -5413,11 +5969,15 @@ function applyAccountDetail(rawItem) {
 }
 
 async function refreshAccountDetail(id) {
+  const { seq, controller } = nextAccountRequestSeq(id);
   try {
-    const response = await managementFetch(`/v0/management/plugins/workbuddy/accounts/detail?auth_index=${encodeURIComponent(id)}`, { credentials: "same-origin" });
+    const init = { credentials: "same-origin" };
+    if (controller) init.signal = controller.signal;
+    const response = await managementFetch(`/v0/management/plugins/workbuddy/accounts/detail?auth_index=${encodeURIComponent(id)}`, init);
     if (!response.ok) return false;
     const body = await response.json();
     if (!body || body.error) return false;
+    if (!isCurrentAccountRequestSeq(id, seq)) return false;
     // Backend detail route returns {ok:true, account:{...}}. Unwrap it; only
     // pass the account object to mapAccountItem (passing the wrapper made every
     // field undefined and reset credits/status to zero).
@@ -5472,11 +6032,14 @@ function saveAccountCache() {
 // The status endpoint only reads local host credential metadata. Populate the
 // account list from it before the richer /accounts request so a slow WorkBuddy
 // upstream can never leave the panel blank.
+let accountListFastSeq = 0;
 async function hydrateAccountListFast() {
+  const seq = ++accountListFastSeq;
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/accounts/status", { credentials: "same-origin" });
     if (!response.ok) return false;
     const data = await response.json();
+    if (seq !== accountListFastSeq) return false;
     const items = Array.isArray(data.items) ? data.items : [];
     if (!items.length) return false;
     // The status endpoint now includes CodeArts rows (local credential metadata,
@@ -5542,24 +6105,32 @@ async function hydrateAccountListFast() {
   }
 }
 
+let accountsHydrateSeq = 0;
 async function hydrateFromManagement(force = false) {
+  const seq = ++accountsHydrateSeq;
   try {
     if (!accounts.length) await hydrateAccountListFast();
     const suffix = force ? "?fresh=1" : "";
     const response = await managementFetch("/v0/management/plugins/workbuddy/accounts" + suffix, { credentials: "same-origin" });
     if (!response.ok) return false;
-    const data = await response.json();
-    if (!data || !Array.isArray(data.accounts) || data.accounts.length === 0) return false;
+    const data = await response.json().catch(() => null);
+    // A successful response with accounts:[] is a LEGAL empty list (all auth
+    // files removed); only a missing/corrupt accounts field is a failure.
+    if (!data || !Array.isArray(data.accounts)) return false;
+    if (seq !== accountsHydrateSeq) return false;
     if (data.ui_summary && typeof data.ui_summary === "object") uiSummary = data.ui_summary;
-    // Carry forward the previously hydrated autoClaim so the rebuild doesn't
-    // flash the default 09:00 before hydrateAutoClaim returns.
     const existingById = new Map(accounts.map((a) => [a.id, a]));
     const mapped = data.accounts.map((item) => mapAccountItem(item, existingById.get(item.auth_index || item.auth_id || item.name)));
+    // Stable-ID set merge: replace in place, drop removed IDs and clean their
+    // per-account UI state (selection, modal, cached flow, growth hydration).
+    const nextIds = new Set(mapped.map((item) => item.id));
+    accounts.forEach((old) => {
+      if (!nextIds.has(old.id)) cleanupRemovedAccount(old.id);
+    });
     accounts.splice(0, accounts.length, ...mapped);
     const keepGid = state.growthAccountId;
     const gidStillValid = keepGid === "all" || mapped.some((item) => item.id === keepGid);
-    state.growthAccountId = gidStillValid ? keepGid : (mapped.find((item) => item.region === "cn") || mapped[0]).id;
-    // Hydrate the schedule BEFORE rendering so the first paint is correct.
+    state.growthAccountId = gidStillValid ? keepGid : ((mapped.find((item) => item.region === "cn") || mapped[0] || {}).id || "");
     await hydrateAutoClaim();
     renderAll();
     saveAccountCache();
@@ -5567,6 +6138,31 @@ async function hydrateFromManagement(force = false) {
   } catch (_) {
     // Static preview (file://) or a non-CPA host: leave the account list empty.
     return false;
+  }
+}
+
+// cleanupRemovedAccount drops every per-account UI/cache entry for an account
+// that disappeared from the authoritative full list.
+function cleanupRemovedAccount(id) {
+  if (!id) return;
+  delete state.growthHydrated[id];
+  delete state.creditExpanded[id];
+  if (state.growthAccountId === id) state.growthAccountId = "";
+  if (state.accountModalId === id) {
+    state.accountModalId = "";
+    const modal = document.getElementById("accountModalMask");
+    if (modal) {
+      modal.classList.remove("open");
+      modal.setAttribute("aria-hidden", "true");
+    }
+  }
+  if (state.usageFlow && state.usageFlow.accountId === id) {
+    state.usageFlow = { accountId: "", range: "7d", loading: false, loaded: false, items: [], source: "", error: "" };
+    usageFlowReqSeq++;
+    if (usageFlowAbort) {
+      try { usageFlowAbort.abort(); } catch (_) {}
+      usageFlowAbort = null;
+    }
   }
 }
 
@@ -5580,15 +6176,16 @@ async function syncAccountStatuses() {
     const data = await response.json();
     const items = Array.isArray(data.items) ? data.items : [];
     if (!items.length) return;
-    // Compare id SETS, not counts by region: the status endpoint covers every
-    // provider now, and a region-derived count would mismatch whenever the tab
-    // filter differs (or during the first paint before CA rows exist), which
-    // would retrigger a full /accounts refresh on every 2.5s poll.
-    if (items.length !== accounts.length) {
-      // Credential added/removed elsewhere: render the cheap status rows
-      // immediately, then refresh the rich account view in the background.
-      await hydrateAccountListFast();
-      hydrateFromManagement();
+    // Compare stable ID SETS, not counts: an equal-length A→B replacement
+    // (same count, different auth_index) must trigger a full refresh and drop
+    // the removed account. A partial poll that omits rows does not clear.
+    const statusIds = new Set(items.map((item) => item.auth_index || item.auth_id || item.name));
+    const accountIds = new Set(accounts.map((a) => a.id));
+    const sameSet = statusIds.size === accountIds.size && [...statusIds].every((id) => accountIds.has(id));
+    if (!sameSet) {
+      // Credential added/removed elsewhere: refresh the rich account view in
+      // the background (the full list is authoritative for deletions).
+      hydrateFromManagement(true);
       return;
     }
     const byId = new Map(items.map((item) => [item.auth_index || item.auth_id, item]));
@@ -5904,6 +6501,7 @@ async function hydrateAutoClaim() {
         next: item.next_run_at || (item.enabled ? `明天 ${item.time || "09:00"}` : "未启用"),
         last: item.last_result || "—",
         lastRunAt: item.last_run_at || "",
+        migrationWarning: item.migration_warning || "",
         configured: item.configured !== false
       };
     });
@@ -5928,16 +6526,46 @@ function reportGrowthFocus(authIndex) {
   } catch (_) {}
 }
 
+const growthHydrateSeq = {};
 async function hydrateGrowthFor(authIndex) {
+  const seq = (growthHydrateSeq[authIndex] || 0) + 1;
+  growthHydrateSeq[authIndex] = seq;
   try {
     reportGrowthFocus(authIndex);
     const response = await managementFetch(`/v0/management/plugins/workbuddy/growth/tasks?auth_index=${encodeURIComponent(authIndex)}`, { credentials: "same-origin" });
-    if (!response.ok) return;
-    const data = await response.json();
+    if (growthHydrateSeq[authIndex] !== seq) return;
+    const account0 = accounts.find((entry) => entry.id === authIndex);
+    if (!response.ok) {
+      if (account0) { account0.growthError = true; account0.growthErrorAt = Date.now(); }
+      if (account0 && state.growthAccountId === authIndex) {
+        const letter = document.getElementById("growthTravelLetter");
+        if (letter) letter.innerHTML = "";
+      }
+      if (account0) renderGrowth();
+      return;
+    }
+    const data = await response.json().catch(() => null);
+    if (growthHydrateSeq[authIndex] !== seq) return;
+    if (!data || data.error) {
+      if (account0) { account0.growthError = true; account0.growthErrorAt = Date.now(); }
+      if (account0) renderGrowth();
+      return;
+    }
     const account = accounts.find((entry) => entry.id === authIndex);
     if (!account) return;
+    if (growthHydrateSeq[authIndex] !== seq) return;
+    account.growthError = false;
+    account.growthErrorAt = 0;
     const summary = data.summary || {};
     const quota = summary.buddy_quota || {};
+    const prevTravel = account.growth && account.growth.travel;
+    const nextTravelState = summary.travel ? summary.travel.state : "unknown";
+    const nextRemaining = summary.travel ? Number(summary.travel.remaining_seconds) || 0 : 0;
+    // Never let a replayed snapshot with the same state/arrival increase the
+    // displayed countdown; the backend now decays remaining_seconds by cache age.
+    const travelRemaining = prevTravel && prevTravel.state === nextTravelState &&
+      prevTravel.arriveAtLocal === ((summary.travel && summary.travel.arrive_at_local) || "") &&
+      nextRemaining > (Number(prevTravel.remaining) || 0) ? (Number(prevTravel.remaining) || 0) : nextRemaining;
     account.growth = {
       streakDays: Number(summary.streak_days) || 0,
       makeupCards: Number(summary.makeup_cards) || 0,
@@ -5958,23 +6586,25 @@ async function hydrateGrowthFor(authIndex) {
       },
       totalGranted: Number(summary.total_granted) || 0,
       todayGranted: typeof summary.today_granted === "number" ? summary.today_granted : null,
+      welfareSource: summary.welfare_source || "",
+      welfareAsOf: summary.welfare_as_of || "",
+      welfareAvailable: summary.welfare_available !== false,
+      welfareStale: summary.welfare_stale === true,
+      welfareUnknown: Number(summary.welfare_unknown_packages) || 0,
       travel: {
         state: summary.travel ? summary.travel.state : "unknown",
         dailyLimit: !!(summary.travel && summary.travel.daily_limit_reached),
         reward: summary.travel ? Number(summary.travel.reward_credit) || 0 : 0,
-        // Countdown is computed server-side (arrive_at - server_now) so a skewed
-        // local clock cannot shift it. The panel only decrements `remaining`
-        // once per second; it never re-derives the deadline itself.
         locationName: (summary.travel && summary.travel.location_name) || "",
-        remaining: summary.travel ? Number(summary.travel.remaining_seconds) || 0 : 0,
+        remaining: travelRemaining,
         readyAt: (summary.travel && summary.travel.ready_at) || "",
+        arriveAtLocal: (summary.travel && summary.travel.arrive_at_local) || "",
         canDepart: !!(summary.travel && summary.travel.can_depart),
         canClaim: !!(summary.travel && summary.travel.can_claim),
-        // Postcard prose from travel/status. Upstream sends full text with
-        // newlines and a destination sign-off; kept verbatim.
         letter: (summary.travel && summary.travel.letter) || null,
-        // Anchor for the local tick: epoch ms when `remaining` was received.
-        syncedAt: Date.now()
+        // Anchor local decay to the backend-adjusted remaining seconds; use the
+        // snapshot collection time when present so replay never extends it.
+        syncedAt: (summary.travel && Number(summary.travel.snapshot_at_unix)) ? Number(summary.travel.snapshot_at_unix) * 1000 : Date.now()
       },
       tiers: Array.isArray(summary.tiers) ? summary.tiers.map((tier) => ({
         name: tier.tier,
@@ -5992,7 +6622,11 @@ async function hydrateGrowthFor(authIndex) {
         target: Number(task.target) || 1,
         reward: Number(task.reward_credit) || 0,
         energy: Number(task.reward_energy) || 0,
-        status: task.claimed ? "claimed" : (task.claimable ? "completed" : (task.status || "not_accepted")),
+        // Prefer the backend-derived state (explicit claimable/claimed aware)
+        // over re-deriving it from progress in the browser.
+        state: task.state || "",
+        stateReason: task.state_reason || "",
+        status: task.state === "claimed" ? "claimed" : (task.state === "claimable" ? "completed" : (task.status || "not_accepted")),
         desktop: /^(Buddy_App|Buddy_App_QQ)$/.test(task.task_code || ""),
         manual: task.task_code === "wb_wechat_oa_subscribe_task" || task.task_code === "Expert_Philanthropy"
       }))
@@ -6114,6 +6748,9 @@ document.addEventListener("visibilitychange", () => {
     syncTokenQuota();
     syncAccountCredits();
     hydrateFromManagement(true).catch(() => {});
+    if (state.accountModalId && state.usageFlow && state.usageFlow.stale) {
+      hydrateAccountUsage(state.accountModalId, state.usageFlow.range || "7d");
+    }
   }
 });
 window.addEventListener("focus", () => {

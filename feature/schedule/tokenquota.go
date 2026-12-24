@@ -20,6 +20,7 @@ package schedule
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -257,6 +258,76 @@ func modelLimitFor(q *tokenQuotaConfig, model string) (int64, string) {
 	return 0, model
 }
 
+// quotaEffectiveRemaining derives the usable remaining tokens for a model from
+// the shared account quota and the model-specific quota. Multiple finite limits
+// take the minimum (clamped at 0); when neither limit is finite the result is
+// unlimited; an unknown (not-yet-computable) state is reported separately so the
+// UI never renders unknown as 0.
+type quotaEffective struct {
+	Remaining        int64
+	Unlimited        bool
+	Known            bool
+	AccountRemaining int64
+	AccountUnlimited bool
+	ModelRemaining   int64
+	ModelLimit       int64
+	ModelUnlimited   bool
+	LimitSource      string
+}
+
+func quotaEffectiveRemaining(q *tokenQuotaConfig, bucket *periodBucketCounters, model string) quotaEffective {
+	out := quotaEffective{Known: true, LimitSource: "unlimited"}
+	if q == nil {
+		out.Known = false
+		return out
+	}
+	if q.LimitTokens > 0 {
+		accRem := q.LimitTokens - bucket.UsedTokens
+		if accRem < 0 {
+			accRem = 0
+		}
+		out.AccountRemaining = accRem
+	} else {
+		out.AccountRemaining = -1
+		out.AccountUnlimited = true
+	}
+	limit, key := modelLimitFor(q, model)
+	if limit > 0 {
+		used := int64(0)
+		if c := quotaBucketModel(bucket, key); c != nil {
+			used = c.UsedTokens
+		}
+		rem := limit - used
+		if rem < 0 {
+			rem = 0
+		}
+		out.ModelRemaining = rem
+		out.ModelLimit = limit
+	} else {
+		out.ModelRemaining = -1
+		out.ModelUnlimited = true
+	}
+	switch {
+	case out.AccountUnlimited && out.ModelUnlimited:
+		out.Unlimited = true
+		out.Remaining = -1
+		out.LimitSource = "unlimited"
+	case out.AccountUnlimited:
+		out.Remaining = out.ModelRemaining
+		out.LimitSource = "model"
+	case out.ModelUnlimited:
+		out.Remaining = out.AccountRemaining
+		out.LimitSource = "account"
+	default:
+		out.Remaining = out.AccountRemaining
+		if out.ModelRemaining < out.Remaining {
+			out.Remaining = out.ModelRemaining
+		}
+		out.LimitSource = "both"
+	}
+	return out
+}
+
 // quotaView is the UI-facing shape (returned under `account`/`items`). Usage
 // fields are filtered to the configured period window (daily = CST day,
 // weekly = CST Mon-Sun week, monthly = CST month, total = lifetime cumulative);
@@ -273,6 +344,7 @@ func (q *tokenQuotaConfig) view() map[string]any {
 	seen := map[string]bool{}
 	addModelRow := func(name string, c *tokenCounters, limit int64) {
 		seen[name] = true
+		eff := quotaEffectiveRemaining(q, bucket, name)
 		models[name] = map[string]any{
 			"used_tokens":   c.UsedTokens,
 			"input_tokens":  c.InputTokens,
@@ -284,6 +356,14 @@ func (q *tokenQuotaConfig) view() map[string]any {
 			"used_percent":  quotaUsedPercent(c.UsedTokens, limit),
 			"status_text":   quotaStatusText(c.UsedTokens, limit),
 			"status_key":    quotaStatusKey(c.UsedTokens, limit),
+			// Unified availability: the model can use at most the smaller of
+			// the shared account remainder and its own remaining quota.
+			"effective_remaining": eff.Remaining,
+			"effective_unlimited": eff.Unlimited,
+			"effective_known":     eff.Known,
+			"limit_source":        eff.LimitSource,
+			"account_remaining":   eff.AccountRemaining,
+			"model_remaining":     eff.ModelRemaining,
 		}
 	}
 	for name, limit := range q.ModelLimits {
@@ -311,19 +391,26 @@ func (q *tokenQuotaConfig) view() map[string]any {
 			c = &tokenCounters{}
 		}
 		limit := q.ModelLimits[name]
+		eff := quotaEffectiveRemaining(q, bucket, name)
 		modelUsage = append(modelUsage, map[string]any{
-			"model":         name,
-			"used_tokens":   c.UsedTokens,
-			"total_tokens":  c.UsedTokens,
-			"input_tokens":  c.InputTokens,
-			"output_tokens": c.OutputTokens,
-			"cached_tokens": c.CachedTokens,
-			"requests":      c.Requests,
-			"limit":         limit,
-			"limit_tokens":  limit,
-			"used_percent":  quotaUsedPercent(c.UsedTokens, limit),
-			"status_text":   quotaStatusText(c.UsedTokens, limit),
-			"status_key":    quotaStatusKey(c.UsedTokens, limit),
+			"model":               name,
+			"used_tokens":         c.UsedTokens,
+			"total_tokens":        c.UsedTokens,
+			"input_tokens":        c.InputTokens,
+			"output_tokens":       c.OutputTokens,
+			"cached_tokens":       c.CachedTokens,
+			"requests":            c.Requests,
+			"limit":               limit,
+			"limit_tokens":        limit,
+			"used_percent":        quotaUsedPercent(c.UsedTokens, limit),
+			"status_text":         quotaStatusText(c.UsedTokens, limit),
+			"status_key":          quotaStatusKey(c.UsedTokens, limit),
+			"effective_remaining": eff.Remaining,
+			"effective_unlimited": eff.Unlimited,
+			"effective_known":     eff.Known,
+			"limit_source":        eff.LimitSource,
+			"account_remaining":   eff.AccountRemaining,
+			"model_remaining":     eff.ModelRemaining,
 		})
 	}
 	limit := q.LimitTokens
@@ -336,23 +423,26 @@ func (q *tokenQuotaConfig) view() map[string]any {
 		}
 	}
 	return map[string]any{
-		"enabled":           q.Enabled,
-		"limit_tokens":      limit,
-		"unlimited":         unlimited,
-		"period":            internal.FirstNonEmptyLocal(q.Period, "monthly"),
-		"period_key":        quotaPeriodKey(q.Period, q.PeriodStart),
-		"used_tokens":       bucket.UsedTokens,
-		"input_tokens":      bucket.InputTokens,
-		"output_tokens":     bucket.OutputTokens,
-		"cached_tokens":     bucket.CachedTokens,
-		"remaining":         remaining,
-		"used_percent":      quotaUsedPercent(bucket.UsedTokens, limit),
-		"remaining_percent": quotaRemainPercent(bucket.UsedTokens, limit),
-		"status_text":       quotaViewStatusText(q.Enabled, limit),
-		"model_limits":      q.ModelLimits,
-		"models":            models,
-		"model_usage":       modelUsage,
-		"period_start":      q.PeriodStart,
+		"enabled":             q.Enabled,
+		"limit_tokens":        limit,
+		"unlimited":           unlimited,
+		"period":              internal.FirstNonEmptyLocal(q.Period, "monthly"),
+		"period_key":          quotaPeriodKey(q.Period, q.PeriodStart),
+		"used_tokens":         bucket.UsedTokens,
+		"input_tokens":        bucket.InputTokens,
+		"output_tokens":       bucket.OutputTokens,
+		"cached_tokens":       bucket.CachedTokens,
+		"remaining":           remaining,
+		"effective_remaining": remaining,
+		"effective_unlimited": unlimited,
+		"effective_known":     q.Enabled,
+		"used_percent":        quotaUsedPercent(bucket.UsedTokens, limit),
+		"remaining_percent":   quotaRemainPercent(bucket.UsedTokens, limit),
+		"status_text":         quotaViewStatusText(q.Enabled, limit),
+		"model_limits":        q.ModelLimits,
+		"models":              models,
+		"model_usage":         modelUsage,
+		"period_start":        q.PeriodStart,
 		// Lifetime cumulative counters are retained for reference/backward
 		// compatibility; period-scoped fields above drive limits and display.
 		"cumulative_tokens": q.UsedTokens,
@@ -471,7 +561,15 @@ func HandleTokenQuotaSet(body []byte) internal.ManagementResponse {
 	err := hostauth.UpdateAuth(idx, func(doc map[string]json.RawMessage) (bool, error) {
 		q := loadQuota(doc)
 		prevPeriod := strings.ToLower(strings.TrimSpace(q.Period))
-		nextPeriod := internal.FirstNonEmptyLocal(req.Period, "monthly")
+		nextPeriod := strings.ToLower(strings.TrimSpace(req.Period))
+		if nextPeriod == "" {
+			nextPeriod = "monthly"
+		}
+		switch nextPeriod {
+		case "daily", "weekly", "monthly", "total":
+		default:
+			return false, fmt.Errorf("unsupported quota period %q", req.Period)
+		}
 		q.Enabled = req.Enabled
 		q.LimitTokens = req.LimitTokens
 		q.Period = nextPeriod
@@ -731,8 +829,10 @@ func findQuotaByAuth(authIndex, authID string) (name string, q *tokenQuotaConfig
 	return resp.Name, loadQuota(doc), true
 }
 
-// precheckTokenQuota runs before the upstream call from the executor: returns
+// PrecheckTokenQuota runs before the upstream call from the executor: returns
 // exceeded=true (with a cool-down hint) when the account/model is already over.
+// The shared account remainder and the model-specific remainder are both
+// checked; the effective remainder is the smaller of the two.
 func PrecheckTokenQuota(authIndex, authID, model string, body []byte) (bool, int, string) {
 	// Normalise the ref to a real auth_index so quota lookup AND the pending-key
 	// match the reservations created by intercept_after (keyed on auth_index).
@@ -750,9 +850,11 @@ func PrecheckTokenQuota(authIndex, authID, model string, body []byte) (bool, int
 	m := quotaModelName(model)
 	estimate := estimateTokenQuotaRequest(body)
 	pending := quotaPendingTokens("uid:"+authIndex, "", now)
+	accountExceeded := false
 	if q.LimitTokens > 0 && bucket.UsedTokens+pending+estimate > q.LimitTokens {
-		return true, 60, "WorkBuddy account token quota exceeded for " + m
+		accountExceeded = true
 	}
+	modelExceeded := false
 	if limit, key := modelLimitFor(q, m); limit > 0 {
 		used := int64(0)
 		if c := quotaBucketModel(bucket, key); c != nil {
@@ -760,8 +862,17 @@ func PrecheckTokenQuota(authIndex, authID, model string, body []byte) (bool, int
 		}
 		modelPending := quotaPendingTokens("uid:"+authIndex, key, now)
 		if used+modelPending+estimate > limit {
-			return true, 60, "WorkBuddy model token quota exceeded for " + key
+			modelExceeded = true
 		}
+	}
+	if accountExceeded && modelExceeded {
+		return true, 60, "WorkBuddy account and model token quota exceeded for " + m
+	}
+	if accountExceeded {
+		return true, 60, "WorkBuddy account token quota exceeded for " + m
+	}
+	if modelExceeded {
+		return true, 60, "WorkBuddy model token quota exceeded for " + m
 	}
 	return false, 0, ""
 }
@@ -799,6 +910,9 @@ func quotaRemainPercent(used, limit int64) float64 {
 func quotaStatusKey(used, limit int64) string {
 	if limit > 0 && used >= limit {
 		return "exhausted"
+	}
+	if limit > 0 && float64(used) >= float64(limit)*0.8 {
+		return "warn"
 	}
 	return "ok"
 }

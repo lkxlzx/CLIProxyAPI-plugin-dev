@@ -26,6 +26,7 @@ func invalidateGrowthCache(authIndex string) {
 	}
 	growthCacheMu.Lock()
 	delete(growthCache, authIndex)
+	growthCacheGen[authIndex]++
 	growthCacheMu.Unlock()
 }
 
