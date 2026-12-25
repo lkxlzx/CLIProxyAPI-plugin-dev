@@ -3719,6 +3719,33 @@ function oauthStepsReady(data, realm) {
   if (submitBtn) submitBtn.addEventListener("click", () => submitManualCallback(realm));
 }
 
+// finishOAuthSuccess gives in-dialog success feedback, kicks the account-list
+// and model-catalog refresh off in the background, then auto-closes the dialog
+// briefly after. Previously both the auto-poll and manual-callback paths awaited
+// hydrateFromManagement + hydrateModelCatalog before closeConfirm: when
+// /accounts or /models was slow the dialog stayed open with the stale
+// "正在用回调 code 换取凭证..." status long after the account was already saved.
+let oauthCloseTimer = null;
+function finishOAuthSuccess(realm, statusEl) {
+  const isCA = realm === "codearts";
+  const status = statusEl || document.getElementById("oauthLoginStatus");
+  if (status) {
+    status.textContent = "登录成功，账号已加入";
+    status.classList.add("ok");
+    status.style.color = "var(--success-color)";
+  }
+  toast("OAuth 登录成功", isCA ? "CodeArts 账号已加入" : "账号已加入 WorkBuddy");
+  // Fire-and-forget: the dialog must never block on slow list/model reads.
+  hydrateFromManagement(true).then(() => hydrateModelCatalog()).catch(() => {});
+  const closeToken = oauthPollToken;
+  if (oauthCloseTimer) clearTimeout(oauthCloseTimer);
+  oauthCloseTimer = setTimeout(() => {
+    oauthCloseTimer = null;
+    if (oauthPollToken !== closeToken) return; // user restarted the flow
+    try { closeConfirm(); } catch (_) {}
+  }, 800);
+}
+
 // submitManualCallback parses a pasted callback URL and completes the CodeArts
 // login by exchanging the code with the session's PKCE verifier + DPoP key.
 async function submitManualCallback(realm) {
@@ -3765,10 +3792,7 @@ async function submitManualCallback(realm) {
         toast("授权成功但未保存", "未收到 saved:true，账号列表未更新", "err");
         return;
       }
-      toast("OAuth 登录成功", isCA ? "CodeArts 账号已加入" : "账号已加入 WorkBuddy");
-      await hydrateFromManagement(true);
-      await hydrateModelCatalog();
-      try { closeConfirm(); } catch (_) {}
+      finishOAuthSuccess(realm, status);
       return;
     }
     if (status) status.textContent = msg || "换取失败，请检查 code 是否已使用/过期";
@@ -3868,12 +3892,8 @@ async function pollOAuthState(state, token, realm) {
           document.getElementById("modalConfirm").textContent = "重新生成链接";
           return;
         }
-        if (status) status.textContent = "登录成功，账号已加入";
-        toast("OAuth 登录成功", isCA ? "CodeArts 账号已加入" : "账号已加入 WorkBuddy");
-        await hydrateFromManagement(true);
-        await hydrateModelCatalog();
-        // 自动返回：无需用户再点确认，直接关闭弹窗并刷新账号列表
-        try { closeConfirm(); } catch (_) {}
+        finishOAuthSuccess(realm, status);
+        // 自动返回：无需用户再点确认，稍后自动关闭弹窗，账号列表在后台刷新
         return;
       }
       if (st === "error") {

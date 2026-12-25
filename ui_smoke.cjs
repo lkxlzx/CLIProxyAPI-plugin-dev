@@ -439,7 +439,39 @@ const runSyncAudit = async () => {
   }
 };
 
-Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).finally(() => {
+// 12) OAuth 授权成功（手动提交回调路径）：弹窗内必须立即显示成功状态并自动
+//     关闭，且不能被慢速的 /accounts 或 /models 刷新阻塞（曾经 toast 已弹出
+//     但弹窗仍停在“正在用回调 code 换取凭证...”）。
+const runOAuthSuccessAudit = async () => {
+  const origFetch = vm.runInContext('managementFetch', sandbox);
+  const origHydrate = vm.runInContext('hydrateFromManagement', sandbox);
+  const origHydrateModels = vm.runInContext('hydrateModelCatalog', sandbox);
+  try {
+    sandbox.window.__caOauthState = 'state-1';
+    const cbInput = document.getElementById('callbackUrlInput');
+    cbInput.value = 'http://127.0.0.1:8788/oauth/callback?code=abc&state=state-1';
+    const modalMask = document.getElementById('modalMask');
+    modalMask.classList.add('open');
+    const loginStatus = document.getElementById('oauthLoginStatus');
+    loginStatus.textContent = '正在用回调 code 换取凭证...';
+    // 模拟 /accounts 与 /models 刷新长期不返回：弹窗仍须立即给出成功提示并关闭
+    vm.runInContext('hydrateFromManagement = () => new Promise(() => {}); hydrateModelCatalog = () => new Promise(() => {});', sandbox);
+    vm.runInContext('managementFetch = async () => ({ ok: true, json: async () => ({ status: "success", saved: true }) })', sandbox);
+    await vm.runInContext('submitManualCallback("codearts")', sandbox);
+    const statusText = loginStatus.textContent;
+    if (!String(statusText).includes('登录成功')) { fail('OAuth 成功状态未写入弹窗: ' + statusText); return; }
+    if (modalMask.classList.contains('open')) { fail('OAuth 成功后弹窗未自动关闭'); return; }
+    pass('OAuth 成功提示并自动关闭（不被慢刷新阻塞）');
+  } catch (e) {
+    fail('OAuth 成功关闭回归检查: ' + e.message);
+  } finally {
+    vm.runInContext('managementFetch = __origFetch', Object.assign(sandbox, { __origFetch: origFetch }));
+    vm.runInContext('hydrateFromManagement = __origHydrate', Object.assign(sandbox, { __origHydrate: origHydrate }));
+    vm.runInContext('hydrateModelCatalog = __origHydrateModels', Object.assign(sandbox, { __origHydrateModels: origHydrateModels }));
+  }
+};
+
+Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).then(() => runOAuthSuccessAudit()).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });
