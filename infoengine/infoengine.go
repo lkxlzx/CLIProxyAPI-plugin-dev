@@ -691,6 +691,83 @@ func (ie *InfoEngine) RefreshModelsAsync(acc *core.Account) {
 	})
 }
 
+// modelWarmRegisterGrace bounds how long WaitModels waits for a just-kicked
+// warm to register its singleflight call. A goroutine that is actually running
+// registers within microseconds; no registration in this window means the kick
+// was deduplicated away or already finished.
+const modelWarmRegisterGrace = 750 * time.Millisecond
+
+// WaitModels waits up to d for a background model warm (kicked by
+// RefreshModelsAsync) to land in the cache and returns the catalogue as soon as
+// it is available. It returns nil when the budget elapses or the in-flight
+// fetch finished without leaving a catalogue (upstream failure, or a result
+// discarded by a concurrent Invalidate).
+//
+// Why this exists: HandleModelsGet is non-blocking, so a cold catalogue used to
+// answer before its own warm finished and the model centre rendered 0 models
+// until the next manual refresh. Waiting on the singleflight call gives the
+// FIRST request the warm result without running a cold upstream fetch on the
+// handler goroutine (and without waiting the full upstream timeout on failure).
+func (ie *InfoEngine) WaitModels(acc *core.Account, d time.Duration) []core.ModelInfo {
+	if acc == nil {
+		return nil
+	}
+	if m := ie.GetCachedModels(acc); len(m) > 0 {
+		return m
+	}
+	if d <= 0 {
+		return nil
+	}
+	k := key("models", cacheKey(acc.Provider, acc.UID))
+	deadline := time.Now().Add(d)
+	start := time.Now()
+	sawInflight := false
+	for {
+		if m := ie.GetCachedModels(acc); len(m) > 0 {
+			return m
+		}
+		ie.mu.Lock()
+		c := ie.sf[k]
+		ie.mu.Unlock()
+		if c != nil {
+			sawInflight = true
+			wait := time.Until(deadline)
+			if wait <= 0 {
+				return ie.GetCachedModels(acc)
+			}
+			t := time.NewTimer(wait)
+			select {
+			case <-c.done:
+				t.Stop()
+			case <-t.C:
+				t.Stop()
+				return ie.GetCachedModels(acc)
+			}
+			// doFetch closes done BEFORE it stores the result and removes the
+			// singleflight entry; wait (briefly) for that removal so the read
+			// below observes the stored catalogue.
+			for time.Now().Before(deadline) {
+				ie.mu.Lock()
+				_, still := ie.sf[k]
+				ie.mu.Unlock()
+				if !still {
+					break
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+			return ie.GetCachedModels(acc)
+		}
+		now := time.Now()
+		if !now.Before(deadline) {
+			return nil
+		}
+		if !sawInflight && now.Sub(start) > modelWarmRegisterGrace {
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // doFetch runs fetch under singleflight (per key) and stores result.
 func (ie *InfoEngine) doFetch(ctx context.Context, k string, acc *core.Account, fetch func(core.Core) (any, error)) (any, error) {
 	if ctx == nil {

@@ -24,6 +24,13 @@ var (
 // catalogue (UI-focus hand-off). See infoengine.RefreshModelsAsync.
 func RefreshModelsAsync(acc *core.Account) { Info.RefreshModelsAsync(acc) }
 
+// WaitModels waits up to d for a background model warm to land in the cache
+// and returns the catalogue, or nil on timeout/failure. See
+// infoengine.WaitModels.
+func WaitModels(acc *core.Account, d time.Duration) []core.ModelInfo {
+	return Info.WaitModels(acc, d)
+}
+
 // defaultReqTimeout bounds a single upstream call when the caller has no
 // request-scoped context (host RPC carries none). Mirrors the root V2 pattern
 // (cli_sidecar WithTimeout). V3 #10.

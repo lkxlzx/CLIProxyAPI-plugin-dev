@@ -2602,7 +2602,7 @@ function renderModels() {
   const proCount = Number(counts.pro || 0);
   const promoCount = Number(counts.promo || 0);
   document.getElementById("modelSummary").innerHTML = `
-    <div class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">模型总数</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg></span></div><div class="summary-value">${all.length}</div><div class="summary-sub">${modelState.realm === "cn" ? "WorkBuddy/CodeBuddy CN 可用模型" : "WorkBuddy/CodeBuddy 可用模型"}</div>${SC_WAVE}</div>
+    <div class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">模型总数</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg></span></div><div class="summary-value">${all.length}</div><div class="summary-sub">${modelState.realm === "cn" ? "WorkBuddy/CodeBuddy CN 可用模型" : (modelState.realm === "codearts" ? "CodeArts 可用模型" : "WorkBuddy/CodeBuddy 可用模型")}</div>${SC_WAVE}</div>
     <div class="summary-card" style="--summary-accent: var(--success-color)"><div class="summary-top"><span class="summary-label">免费 / 限时免费</span><span class="summary-icon green"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg></span></div><div class="summary-value">${freeCount}</div><div class="summary-sub">积分为 0 或当前活动免费</div>${SC_WAVE}</div>
     <div class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">付费模型</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg></span></div><div class="summary-value">${paidCount}</div><div class="summary-sub">按积分倍率计费</div>${SC_WAVE}</div>
     <div class="summary-card" style="--summary-accent: #8b5cf6"><div class="summary-top"><span class="summary-label">Pro 专属</span><span class="summary-icon violet"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4Z"/></svg></span></div><div class="summary-value">${proCount}</div><div class="summary-sub">需 Pro 套餐解锁</div>${SC_WAVE}</div>
@@ -2652,7 +2652,7 @@ function openModelDrawer(id) {
   const plan = data.plan || "-";  // backend-reported only
   document.getElementById("modelDrawerAvatar").textContent = (m.name || "M").replace(/\s+/g, "").slice(0, 2).toUpperCase();
   document.getElementById("modelDrawerName").textContent = m.name;
-  document.getElementById("modelDrawerId").textContent = `${m.id} · ${modelState.realm === "cn" ? "WorkBuddy/CodeBuddy CN" : "WorkBuddy/CodeBuddy"}`;
+  document.getElementById("modelDrawerId").textContent = `${m.id} · ${modelState.realm === "cn" ? "WorkBuddy/CodeBuddy CN" : (modelState.realm === "codearts" ? "CodeArts" : "WorkBuddy/CodeBuddy")}`;
   const mui = modelUI(m);
   const access = modelAccess(m);
   const variant = mui.variant_text ? mui.variant_text.replace("↔", " ↔ ") : "无";
@@ -2830,6 +2830,11 @@ function setTab(tab) {
   // 调度中心打开时拉取最新额度，保证优先级/权重跟随当前积分实时变化。
   if (actual === "sched") {
     hydrateFromManagement(true).then(() => { try { renderAccountDataViews(); renderScheduling(); } catch (_) {} }).catch(() => {});
+  }
+  // 模型中心打开时重拉目录：上一次响应可能早于后台预热/凭证轮换完成，
+  // 不重拉就会一直显示 0 个模型直到手动刷新整页。
+  if (actual === "models") {
+    hydrateModelCatalog().catch(() => {});
   }
   // Opening the activity centre: render sub-lists (sets growth gid) and pull
   // the selected growth account's live state so travel/task status is fresh.

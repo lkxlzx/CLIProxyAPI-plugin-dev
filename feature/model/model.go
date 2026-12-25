@@ -19,6 +19,12 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
+// modelWarmBudget bounds how long HandleModelsGet waits for the background
+// warm of a cold account catalogue (CodeArts has no anonymous catalogue) before
+// answering with whatever is cached. Shared across all pending accounts so the
+// handler stays bounded regardless of how many accounts are cold.
+const modelWarmBudget = 4 * time.Second
+
 // HandleModelsGet returns {realms:{cn:{models},intl:{...},codearts:{...}}}.
 // Account-first (mirrors V2): each account's catalogue is fetched WITH its token
 // and filtered by its plan (free accounts drop PRO-only models). The PUBLIC
@@ -78,6 +84,11 @@ func HandleModelsGet() internal.ManagementResponse {
 	files, _ := hostauth.ListAuthFiles()
 	realmPlan := map[string]string{}
 	realmPaid := map[string]bool{}
+	type pendingWarm struct {
+		region string
+		acc    *core.Account
+	}
+	var pending []pendingWarm
 	for _, e := range files {
 		acc, err := internal.AccountFromEntry(e)
 		if err != nil || acc == nil {
@@ -96,20 +107,35 @@ func HandleModelsGet() internal.ManagementResponse {
 			}
 			continue
 		}
-		// NON-BLOCKING: cached models or a background warm; never a cold 30s
-		// upstream fetch inside the management handler.
-		//
-		// Kick an expiring short-lived credential's refresh first: CodeArts model
-		// reads are STS-signed, so a stale token made every warm return 401 and
-		// the model centre stayed at 0 models. The async path only schedules the
-		// rotation; the infoengine pre-fetch hook reuses the rotated credential.
-		internal.EnsureFreshCredentialAsync(core.Dispatch(acc.Provider), acc, e.AuthIndex)
+		// Refresh an expiring short-lived credential BEFORE warming/reading the
+		// catalogue. CodeArts signs model reads with its ~2h STS, so a stale
+		// token made every warm return 401 and the model centre stayed at 0.
+		// Synchronous on purpose (a no-op unless the credential is actually
+		// expiring): the warm kicked below must be signed with the rotated
+		// token, and a concurrent background rotation's Invalidate would discard
+		// that warm's result and leave the cache empty again.
+		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
+			acc = fresh
+		}
+		// Cached catalogue first; a cold/empty entry kicks a background warm and
+		// is waited on (bounded, shared deadline across accounts) so the FIRST
+		// request already carries the catalogue instead of rendering 0 models
+		// until the next manual refresh. Still never a cold 30s upstream fetch
+		// on the handler goroutine.
 		models := internal.Info.GetCachedModels(acc)
 		if len(models) == 0 {
 			internal.RefreshModelsAsync(acc)
-		}
-		if len(models) > 0 {
+			pending = append(pending, pendingWarm{region: region, acc: acc})
+		} else {
 			addModels(region, models)
+		}
+	}
+	if len(pending) > 0 {
+		deadline := time.Now().Add(modelWarmBudget)
+		for _, p := range pending {
+			if m := internal.WaitModels(p.acc, time.Until(deadline)); len(m) > 0 {
+				addModels(p.region, m)
+			}
 		}
 	}
 	for _, region := range []string{"cn", "intl", "codearts"} {
