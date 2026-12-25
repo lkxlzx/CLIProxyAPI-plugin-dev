@@ -114,9 +114,17 @@ func HandleAccountTest(body []byte) internal.ManagementResponse {
 	// GetModels return an empty list and the test reported "无法获取模型列表: nil"
 	// while check-in (which refreshes first) kept working.
 	if rc, ok := c.(core.RefreshableCredential); ok && rc.ExpiresSoon(sa) {
-		if fresh := internal.RefreshCredentialLocked(c, e.AuthIndex, sa); fresh != nil {
-			sa = fresh
+		fresh := internal.RefreshCredentialLocked(c, e.AuthIndex, sa)
+		if fresh == nil {
+			// Rotation failed (spent single-use refresh_token) or is inside its
+			// failure backoff. Don't fall through to GetModels with a dead STS:
+			// that upstream call blocks for the full fetch budget and then fails
+			// anyway, leaving the test button hanging until the browser aborts
+			// ("management handler ... context canceled"). Report it up front.
+			return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "auth_index": e.AuthIndex,
+				"message": "凭证已过期且刷新失败（refresh_token 可能已失效或处于重试退避期），请重新登录该账号或稍后重试"})
 		}
+		sa = fresh
 	}
 	ctx, cancel := internal.ReqCtx()
 	defer cancel()
@@ -197,6 +205,9 @@ func HandleAccountRenew(body []byte) internal.ManagementResponse {
 	if err := core.Dispatch(sa.Provider).RefreshToken(sa); err != nil {
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 	}
+	// Manual renew bypassed the failure-backoff gate; clear it so the next
+	// automatic refresh (fast-path check) sees the freshly rotated credential.
+	internal.ClearRefreshFailure(e.AuthIndex)
 	if len(sa.Raw) == 0 {
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": "refreshed but no credential to save"})
 	}

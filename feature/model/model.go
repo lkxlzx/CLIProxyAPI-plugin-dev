@@ -124,8 +124,17 @@ func HandleModelsGet() internal.ManagementResponse {
 		// on the handler goroutine.
 		models := internal.Info.GetCachedModels(acc)
 		if len(models) == 0 {
-			internal.RefreshModelsAsync(acc)
-			pending = append(pending, pendingWarm{region: region, acc: acc})
+			// Only warm + wait when the credential can actually sign the fetch.
+			// A CodeArts account still expiring after the refresh attempt
+			// (refresh_token dead / failure backoff active) cannot fetch a
+			// catalogue anyway; waiting the full modelWarmBudget on every
+			// /models request kept the management handler open for seconds and
+			// the host logged "management handler ... context canceled" when the
+			// browser moved on. Answer with the cached (empty) list immediately.
+			if credentialUsable(core.Dispatch(acc.Provider), acc) {
+				internal.RefreshModelsAsync(acc)
+				pending = append(pending, pendingWarm{region: region, acc: acc})
+			}
 		} else {
 			addModels(region, models)
 		}
@@ -156,6 +165,21 @@ func HandleModelsGet() internal.ManagementResponse {
 		realms[region]["paid"] = paid
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{"object": "list", "realms": realms})
+}
+
+// credentialUsable reports whether acc can sign an upstream model fetch right
+// now. Only providers with a short-lived credential (CodeArts STS) can be
+// unusable; a credential that still reads as expiring after the refresh
+// attempt means the rotation failed (or is in failure backoff) and a warm
+// would 401 — so callers must not block waiting for it.
+func credentialUsable(c core.Core, acc *core.Account) bool {
+	if acc == nil {
+		return false
+	}
+	if rc, ok := c.(core.RefreshableCredential); ok {
+		return !rc.ExpiresSoon(acc)
+	}
+	return true
 }
 
 // realmCounts precomputes the model-centre summary card numbers so the panel

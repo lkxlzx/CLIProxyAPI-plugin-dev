@@ -129,3 +129,21 @@ func TestRefreshFailureBackoffSchedule(t *testing.T) {
 		}
 	}
 }
+
+// A manual renew / host auth.refresh rotates the credential outside
+// refreshCredentialLocked; it must clear the backoff so the fast-path check
+// does not keep answering nil for a now-fresh account.
+func TestClearRefreshFailure(t *testing.T) {
+	resetRefreshFailState()
+	defer resetRefreshFailState()
+
+	now := time.Now()
+	noteRefreshFailure("idx-clear", now)
+	if active, _ := refreshFailureActive("idx-clear", now); !active {
+		t.Fatal("backoff not recorded")
+	}
+	ClearRefreshFailure("idx-clear")
+	if active, _ := refreshFailureActive("idx-clear", now); active {
+		t.Fatal("ClearRefreshFailure did not drop the backoff")
+	}
+}

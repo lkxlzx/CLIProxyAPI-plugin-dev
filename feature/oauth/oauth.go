@@ -263,6 +263,9 @@ func HandleAuthRefresh(raw []byte) ([]byte, error) {
 		shared.Log("error", "auth.refresh failed", map[string]any{"auth": lockKey, "err": err.Error()})
 		return shared.UpstreamErr(401, 0, err.Error()), nil
 	}
+	// Host-driven refresh bypassed the failure-backoff gate; clear it so the
+	// next automatic refresh (fast-path check) sees the rotated credential.
+	internal.ClearRefreshFailure(lockKey)
 	// Rotate the one-time refresh_token back to disk HERE, decoupled from the
 	// host's store outcome. Otherwise a host save 500 leaves a spent token on
 	// disk and the NEXT auto-refresh fails until a manual renew.

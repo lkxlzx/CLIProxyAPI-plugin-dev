@@ -197,6 +197,16 @@ func refreshCredentialLocked(c core.Core, authID string, acc *core.Account, forc
 	if c == nil || acc == nil {
 		return nil
 	}
+	// Failure backoff fast path: when authID already is the auth_index (every
+	// management poll passes e.AuthIndex) an active backoff is answered before
+	// any host RPC (ResolveAuthIndex / auth.get), so polls stay cheap and no
+	// "skipped" log line is emitted — only the original "refresh failed" (with
+	// its retry_in) is logged, once per backoff window.
+	if !force && authID != "" {
+		if active, _ := refreshFailureActive(authID, time.Now()); active {
+			return nil
+		}
+	}
 	authIndex := ResolveAuthIndex(authID)
 	lockKey := authIndex
 	if lockKey == "" {
@@ -205,6 +215,18 @@ func refreshCredentialLocked(c core.Core, authID string, acc *core.Account, forc
 	lock := AuthRefreshLock(lockKey)
 	lock.Lock()
 	defer lock.Unlock()
+	// Failure backoff: a failed rotation (spent single-use refresh_token,
+	// upstream 4xx, transport error) must not be retried on every management
+	// poll — status/detail are polled every ~2.5s, so a credential that still
+	// reads as expiring on disk would otherwise hammer the upstream and spam
+	// "refresh failed" once per poll. Forced/manual refreshes bypass the gate.
+	// Checked before the re-read below: a peer's successful rotation clears
+	// the state, so an active backoff means there is nothing fresh to reuse.
+	if !force {
+		if active, _ := refreshFailureActive(lockKey, time.Now()); active {
+			return nil
+		}
+	}
 	// Under the lock: re-read the persisted credential. A peer may have rotated
 	// while we waited — reuse its result instead of spending another token.
 	if authIndex != "" {
@@ -216,17 +238,6 @@ func refreshCredentialLocked(c core.Core, authID string, acc *core.Account, forc
 	}
 	if rc, ok := c.(core.RefreshableCredential); !ok || (!force && !rc.ExpiresSoon(acc)) {
 		return acc // already fresh (refreshed by a peer)
-	}
-	// Failure backoff: a failed rotation (spent single-use refresh_token,
-	// upstream 4xx, transport error) must not be retried on every management
-	// poll — status/detail are polled every ~2.5s, so a credential that still
-	// reads as expiring on disk would otherwise hammer the upstream and spam
-	// "refresh failed" once per poll. Forced/manual refreshes bypass the gate.
-	if !force {
-		if active, wait := refreshFailureActive(lockKey, time.Now()); active {
-			shared.Log("warn", "refresh skipped (backoff)", map[string]any{"auth": lockKey, "retry_in": wait.Round(time.Second).String()})
-			return nil
-		}
 	}
 	if rerr := c.RefreshToken(acc); rerr != nil {
 		backoff := noteRefreshFailure(lockKey, time.Now())
@@ -321,6 +332,22 @@ func clearRefreshFailure(lockKey string) {
 	refreshFailMu.Lock()
 	delete(refreshFails, lockKey)
 	refreshFailMu.Unlock()
+}
+
+// ClearRefreshFailure drops the failure backoff for an auth after a rotation
+// performed outside refreshCredentialLocked (manual renew, host auth.refresh).
+// Without it the fast-path backoff check would keep answering nil for an
+// account whose credential was just rotated successfully. key may be an
+// auth_index, a file name, or a "provider|uid" lock key.
+func ClearRefreshFailure(key string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	clearRefreshFailure(key)
+	if idx := ResolveAuthIndex(key); idx != "" && idx != key {
+		clearRefreshFailure(idx)
+	}
 }
 
 // credentialFieldKeys are token-bearing fields that MUST always come from the
