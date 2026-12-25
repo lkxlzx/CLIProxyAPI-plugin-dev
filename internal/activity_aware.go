@@ -83,9 +83,11 @@ func RunGlobalCreditTick() {
 		if aerr != nil || acc == nil {
 			continue
 		}
-		cctx, ccancel := ReqCtx()
-		cr, cerr := Info.GetCredits(cctx, acc)
-		ccancel()
+		// Non-blocking read: serves the cached snapshot and refreshes stale/cold
+		// entries in the background. A blocking GetCredits here (30s timeout per
+		// account) stalled the 2.5s global tick behind one slow upstream and held
+		// engine slots needed by foreground management reads.
+		cr, cerr := Info.GetCachedCredits(acc)
 		// Piggyback smart-scheduling on the same pass (we just pulled credits for
 		// this account) — a no-op when the toggle is off, and writes only when the
 		// value changes. Avoids a second full-account traversal on a separate ticker.

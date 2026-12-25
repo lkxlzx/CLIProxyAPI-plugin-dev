@@ -125,6 +125,51 @@ func EnsureFreshCredential(c core.Core, acc *core.Account, authIndex string) *co
 	return acc
 }
 
+var (
+	refreshAsyncMu       sync.Mutex
+	refreshAsyncInflight = map[string]bool{}
+)
+
+// EnsureFreshCredentialAsync is the NON-BLOCKING counterpart of
+// EnsureFreshCredential for read-only poll handlers: an expiring credential is
+// refreshed in the background (deduplicated per auth index) instead of making
+// the handler wait on a token-refresh HTTP round-trip. The caller keeps using
+// the current account; the next poll sees the rotated credential.
+func EnsureFreshCredentialAsync(c core.Core, acc *core.Account, authIndex string) *core.Account {
+	if c == nil || acc == nil {
+		return acc
+	}
+	rc, ok := c.(core.RefreshableCredential)
+	if !ok || !rc.ExpiresSoon(acc) {
+		return acc
+	}
+	key := ResolveAuthIndex(authIndex)
+	if key == "" {
+		key = string(acc.Provider) + "|" + acc.UID
+	}
+	refreshAsyncMu.Lock()
+	if refreshAsyncInflight[key] {
+		refreshAsyncMu.Unlock()
+		return acc
+	}
+	refreshAsyncInflight[key] = true
+	refreshAsyncMu.Unlock()
+	go func() {
+		defer func() {
+			refreshAsyncMu.Lock()
+			delete(refreshAsyncInflight, key)
+			refreshAsyncMu.Unlock()
+			if r := recover(); r != nil {
+				shared.Log("error", "async credential refresh panic", map[string]any{"auth": key, "panic": fmt.Sprintf("%v", r)})
+			}
+		}()
+		if fresh := RefreshCredentialLocked(c, authIndex, acc); fresh != nil {
+			Info.Invalidate(fresh)
+		}
+	}()
+	return acc
+}
+
 // RefreshCredentialLocked refreshes acc under the shared per-auth lock. The
 // lock name is the resolved auth_index so every entry point (executor, ticker,
 // manual renew, auth.refresh) serializes on the SAME key — the CA refresh_token

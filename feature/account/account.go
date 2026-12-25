@@ -125,7 +125,7 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 			}
 			view["credits"] = creditSnapshotView(cr)
 			view["credit_history"] = internal.CreditHistoryFor(acc)
-			view["today_consumed"] = todayConsumedFor(acc)
+			view["today_consumed"] = todayConsumedForCached(acc)
 			if !e.Disabled {
 				internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
 			}
@@ -133,11 +133,11 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 		if acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderCodeArts {
 			view["welfare_granted"] = internal.RoundCredit(internal.WelfareGrantedFor(acc))
 		}
-		// Check-in status for the "每日任务" board. WB has a status endpoint;
-		// CodeArts has none, so we infer from the credit packages: a successful
-		// check-in grants a "赠送积分包" (bonus, +100) which appears on the next
-		// credit refresh — that package's presence == checked-in today.
-		if ckv := internal.CheckinView(acc, e.AuthIndex); ckv != nil {
+		// Check-in status for the "每日任务" board. NON-BLOCKING: the cached view
+		// is served immediately and a stale/missing entry is refreshed in the
+		// background, so the list poll never waits on an upstream probe (which
+		// used to hold the HTTP request past the browser's timeout).
+		if ckv := internal.CheckinViewCached(acc, e.AuthIndex); ckv != nil {
 			view["checkin"] = ckv
 		}
 		if pkg := shared.FirstNonEmpty(acc.PackageName); pkg != "" {
@@ -565,8 +565,6 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 			}
 		}
 	}
-	ctx, cancel := internal.ReqCtx()
-	defer cancel()
 	view := map[string]any{
 		"auth_index": e.AuthIndex, "auth_id": e.ID, "name": e.Name, "label": shared.FirstNonEmpty(e.Label, e.Name), "uid": acc.UID,
 		"nickname": acc.Nickname, "domain": acc.Domain, "proxy_url": acc.ProxyURL,
@@ -644,7 +642,14 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 			view["chat_endpoint"] = ep
 		}
 	}
-	cr, cerr := internal.Info.GetCredits(ctx, acc)
+	// Async STS refresh: the detail endpoint is polled (event-driven hits and
+	// modal refreshes), so it must not block on a token-refresh round-trip.
+	internal.EnsureFreshCredentialAsync(core.Dispatch(acc.Provider), acc, e.AuthIndex)
+	// Non-blocking cached reads: the detail poll must return immediately and let
+	// the background refresh update the cache for the next poll. Blocking here
+	// (cold cache → up to 30s per upstream call) let the browser abort the
+	// request, which surfaced as host "context canceled" warnings.
+	cr, cerr := internal.Info.GetCachedCredits(acc)
 	if (cerr != nil || cr == nil) && acc != nil && acc.Provider == core.ProviderWBCN {
 		cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
 		cerr = nil
@@ -659,14 +664,14 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 		// no 今日消耗 / 余额流水 / 签到, so opening an account showed less than the
 		// row it was opened from.
 		view["credit_history"] = internal.CreditHistoryFor(acc)
-		view["today_consumed"] = todayConsumedFor(acc)
+		view["today_consumed"] = todayConsumedForCached(acc)
 	}
 	// Check-in state is cached for a few seconds, so this costs no extra upstream
 	// call when the list poll just fetched it.
-	if ckv := internal.CheckinView(acc, e.AuthIndex); ckv != nil {
+	if ckv := internal.CheckinViewCached(acc, e.AuthIndex); ckv != nil {
 		view["checkin"] = ckv
 	}
-	if ai, aerr := internal.Info.GetAccountInfo(ctx, acc); aerr == nil && ai != nil {
+	if ai := internal.Info.GetCachedAccountInfo(acc); ai != nil {
 		if _, ok := view["package"]; !ok {
 			view["package"] = ai.Package
 		}
@@ -753,19 +758,19 @@ func HandleAccountsCredits() internal.ManagementResponse {
 	if err != nil {
 		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error(), "items": []any{}})
 	}
-	// The 2.5s foreground poll must return REAL balances. We fetch each account's
-	// credits CONCURRENTLY (bounded) via GetCreditsFresh — which synchronously
-	// refreshes stale entries instead of the background stale-while-revalidate
-	// path (that path served old balances, making the panel look slow). One
-	// bounded round-trip window covers the whole batch.
-	ctx, cancel := internal.ReqCtxFor(20 * time.Second)
-	defer cancel()
+	// The 2.5s foreground poll must return promptly. It used to block on a
+	// synchronous GetCreditsFresh (20s budget) + blocking CheckinView (10s) +
+	// synchronous official-ledger walk per account; whenever that exceeded the
+	// browser's fetch timeout the request was canceled and the host logged
+	// "management handler ... context canceled". Every read below is now the
+	// non-blocking cached variant that refreshes stale entries in the
+	// background (deduplicated), so the handler returns in milliseconds and the
+	// next poll carries the fresh value.
 
 	// Include disabled accounts in the poll: their read-only status (check-in,
 	// daily activity, cached credits) must stay visible and live. Only the
-	// credit fetch differs: disabled accounts use the non-blocking cached read
-	// instead of a foreground upstream fetch, so a revoked/expired credential
-	// can never slow the 2.5s poll for everyone else.
+	// credit fetch differs: disabled accounts use the persisted last-good
+	// snapshot instead of any upstream read.
 	entries := make([]hostauth.HostAuthEntry, 0, len(files))
 	for _, e := range files {
 		entries = append(entries, e)
@@ -786,12 +791,9 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			if aerr != nil || acc == nil {
 				return
 			}
-			// Piggyback short-lived STS refresh so CodeArts never 401s on the read.
-			if rc, ok := core.Dispatch(acc.Provider).(core.RefreshableCredential); ok && rc.ExpiresSoon(acc) {
-				if fresh := internal.RefreshCredentialLocked(core.Dispatch(acc.Provider), e.AuthIndex, acc); fresh != nil {
-					acc = fresh
-				}
-			}
+			// Piggyback a short-lived STS refresh in the BACKGROUND so CodeArts
+			// never 401s on the read without blocking the poll.
+			acc = internal.EnsureFreshCredentialAsync(core.Dispatch(acc.Provider), acc, e.AuthIndex)
 			it := map[string]any{"auth_index": e.AuthIndex, "auth_id": e.ID, "disabled": e.Disabled}
 			// Event-driven flag: set once per request hit (consumed by the
 			// frontend to pull the full account detail), never an always-true
@@ -803,17 +805,16 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			var cr *core.CreditSnapshot
 			var cerr error
 			if e.Disabled {
-				// Disabled accounts are not routed: no foreground upstream fetch,
-				// just the persisted last-good snapshot.
+				// Disabled accounts are not routed: no upstream read, just the
+				// persisted last-good snapshot.
 				cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
 			} else {
-				cr, cerr = internal.Info.GetCreditsFresh(ctx, acc)
+				cr, cerr = internal.Info.GetCachedCredits(acc)
 				if (cerr != nil || cr == nil) && acc.Provider != core.ProviderCodeArts {
-					// Sustained upstream failure: keep showing the persisted last-good
-					// balance instead of dropping remain/used/size (which rendered 0).
-					// Applies to intl as well as CN: a failed intl snapshot would
-					// otherwise drop the whole item (no credit_history/today_consumed),
-					// making the cards appear frozen.
+					// Cold cache / sustained upstream failure: keep showing the
+					// persisted last-good balance instead of dropping remain/used/size
+					// (which rendered 0). The background refresh fills the cache for
+					// the next poll.
 					cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
 					cerr = nil
 				}
@@ -842,11 +843,12 @@ func HandleAccountsCredits() internal.ManagementResponse {
 					internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
 				}
 				it["credit_history"] = internal.CreditHistoryFor(acc)
-				it["today_consumed"] = todayConsumedFor(acc)
+				it["today_consumed"] = todayConsumedForCached(acc)
 			}
 			// Piggyback check-in / daily-activity state so the same poll refreshes the
-			// "每日任务" board (CheckinView is 8s-cached, no extra upstream load).
-			if ckv := internal.CheckinView(acc, e.AuthIndex); ckv != nil {
+			// "每日任务" board (cached, non-blocking; stale entries refresh in the
+			// background).
+			if ckv := internal.CheckinViewCached(acc, e.AuthIndex); ckv != nil {
 				it["checkin"] = ckv
 			}
 			it["ui"] = internal.AccountCreditsUI(it)
@@ -919,6 +921,18 @@ func HandleAccountsCredits() internal.ManagementResponse {
 // must not blank the card.
 func todayConsumedFor(acc *core.Account) float64 {
 	if v, ok := internal.TodayConsumedFromAPILedger(acc); ok {
+		return v
+	}
+	return internal.TodayConsumedFromLedger(acc)
+}
+
+// todayConsumedForCached is the NON-BLOCKING variant for poll handlers: it
+// serves the cached official-ledger total and refreshes stale entries in the
+// background, falling back to the local ledger while the cache is cold. A
+// synchronous ledger walk (up to 20 pages) inside the 2.5s poll blocked the
+// request long enough for the browser to abort it.
+func todayConsumedForCached(acc *core.Account) float64 {
+	if v, ok := internal.TodayConsumedFromAPILedgerCached(acc); ok {
 		return v
 	}
 	return internal.TodayConsumedFromLedger(acc)

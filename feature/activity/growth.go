@@ -19,6 +19,7 @@ import (
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
@@ -160,80 +161,157 @@ func HandleGrowth(req internal.ManagementRequest) internal.ManagementResponse {
 	return resp
 }
 
+// growthSpecTimeout bounds one growth-center request made by the summary poll.
+// The engine default is 30s; seven sequential calls with that budget could
+// keep /growth/tasks blocked for minutes, past the browser's fetch timeout
+// (the host then logs "management handler ... context canceled").
+const growthSpecTimeout = 8 * time.Second
+
+// growthActionTimeout bounds one request inside a manual action handler
+// (claim/travel/streak/buddy) so a slow upstream cannot hold the HTTP request
+// past the browser's fetch timeout.
+const growthActionTimeout = 20 * time.Second
+
+// growthDoBounded runs GrowthDo with spec.Timeout clamped to max.
+func growthDoBounded(spec *engine.RequestSpec, max time.Duration) (json.RawMessage, error) {
+	if spec == nil {
+		return nil, fmt.Errorf("nil spec")
+	}
+	if spec.Timeout <= 0 || spec.Timeout > max {
+		spec.Timeout = max
+	}
+	return internal.GrowthDo(spec)
+}
+
 func buildGrowthResponse(authIndex string) internal.ManagementResponse {
-	acc, e, err := resolveGrowthAccount(authIndex)
+	acc, e, err := resolveGrowthAccountForPoll(authIndex)
 	if err != nil {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"error": err.Error()})
 	}
 	c := wb_cn.Core{}
 
-	listSpec, _ := c.GrowthListTasksSpec(acc)
-	listData, err := internal.GrowthDo(listSpec)
-	if err != nil {
-		return internal.JSONResp(http.StatusBadGateway, map[string]any{"error": shared.Truncate(err.Error(), 200)})
+	// The summary poll fetches independent upstream blocks concurrently with a
+	// bounded timeout instead of serially (list → streak → lottery → travel →
+	// checkin → energy → buddy quota used to add up to ~7×30s).
+	doGrowth := func(spec *engine.RequestSpec, e error) (json.RawMessage, error) {
+		if e != nil {
+			return nil, e
+		}
+		if spec == nil {
+			return nil, fmt.Errorf("nil spec")
+		}
+		if spec.Timeout <= 0 || spec.Timeout > growthSpecTimeout {
+			spec.Timeout = growthSpecTimeout
+		}
+		return internal.GrowthDo(spec)
 	}
-	tasks := wb_cn.ParseGrowthTasks(listData)
+	type growthResult struct {
+		listData json.RawMessage
+		listErr  error
+		streak   json.RawMessage
+		streakE  error
+		lottery  int
+		lotteryK bool
+		energy   int64
+		energyK  bool
+		buddyAff int
+		buddyCst int
+		buddyMax int
+		buddyErr error
+	}
+	res := growthResult{}
+	var wg sync.WaitGroup
+	wg.Add(5)
+	go func() {
+		defer wg.Done()
+		spec, e1 := c.GrowthListTasksSpec(acc)
+		res.listData, res.listErr = doGrowth(spec, e1)
+	}()
+	go func() {
+		defer wg.Done()
+		spec, e1 := c.GrowthStreakSpec(acc)
+		res.streak, res.streakE = doGrowth(spec, e1)
+	}()
+	go func() {
+		defer wg.Done()
+		res.lottery, res.lotteryK = fetchLotteryChances(acc)
+	}()
+	go func() {
+		defer wg.Done()
+		spec, e1 := c.GrowthEnergySpec(acc)
+		if data, e2 := doGrowth(spec, e1); e2 == nil {
+			var en wb_cn.GrowthEnergy
+			if json.Unmarshal(data, &en) == nil {
+				res.energy, res.energyK = en.Balance, true
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		res.buddyAff, res.buddyCst, res.buddyMax, res.buddyErr = fetchBuddyQuota(acc)
+	}()
+	wg.Wait()
+
+	if res.listErr != nil {
+		return internal.JSONResp(http.StatusBadGateway, map[string]any{"error": shared.Truncate(res.listErr.Error(), 200)})
+	}
+	tasks := wb_cn.ParseGrowthTasks(res.listData)
 
 	summary := map[string]any{}
-	if spec, e1 := c.GrowthStreakSpec(acc); e1 == nil {
-		if data, e2 := internal.GrowthDo(spec); e2 == nil {
-			var s wb_cn.GrowthStreakFull
-			if json.Unmarshal(data, &s) == nil {
-				summary["streak_days"] = s.Streak.Days
-				summary["makeup_cards"] = s.MakeupCards.Balance
-				// Reward detail per tier, keyed by tier name so the panel can
-				// show "28d: 150 积分" without a second request.
-				rewards := map[string]wb_cn.GrowthTier{}
-				for _, t := range s.RedemptionStatus.Tiers {
-					if t.Tier != "" {
-						rewards[t.Tier] = t
-					}
+	if res.streakE == nil {
+		var s wb_cn.GrowthStreakFull
+		if json.Unmarshal(res.streak, &s) == nil {
+			summary["streak_days"] = s.Streak.Days
+			summary["makeup_cards"] = s.MakeupCards.Balance
+			// Reward detail per tier, keyed by tier name so the panel can
+			// show "28d: 150 积分" without a second request.
+			rewards := map[string]wb_cn.GrowthTier{}
+			for _, t := range s.RedemptionStatus.Tiers {
+				if t.Tier != "" {
+					rewards[t.Tier] = t
 				}
-				tierRow := func(name, status string) map[string]any {
-					row := map[string]any{"tier": name, "status": internal.FirstNonEmptyLocal(status, "locked")}
-					if r, ok := rewards[name]; ok {
-						row["days"] = r.Days
-						row["credit"] = r.Credit
-						row["energy"] = r.Energy
-						row["cards"] = r.Cards
-						row["chances"] = r.Chances
-					}
-					return row
+			}
+			tierRow := func(name, status string) map[string]any {
+				row := map[string]any{"tier": name, "status": internal.FirstNonEmptyLocal(status, "locked")}
+				if r, ok := rewards[name]; ok {
+					row["days"] = r.Days
+					row["credit"] = r.Credit
+					row["energy"] = r.Energy
+					row["cards"] = r.Cards
+					row["chances"] = r.Chances
 				}
-				summary["tiers"] = []map[string]any{
-					tierRow("7d", s.RedemptionStatus.Tier7dStatus),
-					tierRow("14d", s.RedemptionStatus.Tier14dStatus),
-					tierRow("28d", s.RedemptionStatus.Tier28dStatus),
-				}
+				return row
+			}
+			summary["tiers"] = []map[string]any{
+				tierRow("7d", s.RedemptionStatus.Tier7dStatus),
+				tierRow("14d", s.RedemptionStatus.Tier14dStatus),
+				tierRow("28d", s.RedemptionStatus.Tier28dStatus),
 			}
 		}
 	}
-	if ch, ok := fetchLotteryChances(acc); ok {
-		summary["lottery_chances"] = ch
+	if res.lotteryK {
+		summary["lottery_chances"] = res.lottery
 	}
 	// Travel state: read the backend cache first (kept warm by the 15s ticker,
-	// independent of auto-travel and of any open browser), falling back to a
-	// live fetch only when it is cold. record_id is not part of TravelView, so
-	// carry it on the cached summary too — the claim path needs it.
-	if tv, ok := travelSummaryFor(acc, authIndex); ok {
+	// independent of auto-travel and of any open browser). On a cold cache the
+	// refresh runs in the BACKGROUND and this poll returns the previous/stale
+	// view (if any) instead of blocking on a live fetch. record_id is not part
+	// of TravelView, so carry it on the cached summary too — the claim path
+	// needs it.
+	if tv, ok := travelSummaryCached(acc, authIndex); ok {
 		summary["travel"] = tv
 	}
 	// Check-in state rides in the same response so the growth panel's
-	// "今日已签到" card and the Buddy 加油站签到 button share one poll (the
-	// backend CheckinView is cached 8s, so no extra upstream load).
-	if ckv := internal.CheckinView(acc, authIndex); ckv != nil {
+	// "今日已签到" card and the Buddy 加油站签到 button share one poll. Cached,
+	// non-blocking: a stale/missing entry refreshes in the background.
+	if ckv := internal.CheckinViewCached(acc, authIndex); ckv != nil {
 		summary["checkin"] = ckv
 	}
-	if spec, e1 := c.GrowthEnergySpec(acc); e1 == nil {
-		if data, e2 := internal.GrowthDo(spec); e2 == nil {
-			var en wb_cn.GrowthEnergy
-			if json.Unmarshal(data, &en) == nil {
-				summary["energy"] = en.Balance
-			}
-		}
+	if res.energyK {
+		summary["energy"] = res.energy
 	}
-	if affordable, cost, maxOpen, qerr := fetchBuddyQuota(acc); qerr == nil {
-		summary["buddy_quota"] = map[string]any{"affordable": affordable, "cost_per_open": cost, "max_open_count": maxOpen}
+	if res.buddyErr == nil {
+		summary["buddy_quota"] = map[string]any{"affordable": res.buddyAff, "cost_per_open": res.buddyCst, "max_open_count": res.buddyMax}
 	}
 	// 今日已获取福利积分: sum only packages granted TODAY (CycleStart date ==
 	// today CST) by grantSource — the server's own breakdown. The local
@@ -339,11 +417,20 @@ func sumWelfarePackages(pkgs []core.CreditPackage, forDate string) float64 {
 
 func fetchLotteryChances(acc *core.Account) (int, bool) {
 	c := wb_cn.Core{}
+	do := func(spec *engine.RequestSpec, e error) (json.RawMessage, error) {
+		if e != nil {
+			return nil, e
+		}
+		if spec.Timeout <= 0 || spec.Timeout > growthSpecTimeout {
+			spec.Timeout = growthSpecTimeout
+		}
+		return internal.GrowthDo(spec)
+	}
 	// /activity/growth/lottery/summary is the endpoint the web growth center
 	// actually calls (verified in the 2026-12-08 capture); /lottery/chances is
 	// an unverified fallback.
 	if spec, err := c.GrowthLotterySummarySpec(acc); err == nil {
-		if data, e := internal.GrowthDo(spec); e == nil {
+		if data, e := do(spec, err); e == nil {
 			var r wb_cn.GrowthLotteryChances
 			if json.Unmarshal(data, &r) == nil {
 				return r.Chances, true
@@ -351,7 +438,7 @@ func fetchLotteryChances(acc *core.Account) (int, bool) {
 		}
 	}
 	if spec, err := c.GrowthLotteryChancesSpec(acc); err == nil {
-		if data, e := internal.GrowthDo(spec); e == nil {
+		if data, e := do(spec, err); e == nil {
 			var r wb_cn.GrowthLotteryChances
 			if json.Unmarshal(data, &r) == nil {
 				if r.Balance != 0 {
@@ -368,6 +455,9 @@ func fetchBuddyQuota(acc *core.Account) (affordable, cost, maxOpen int, err erro
 	spec, err := (wb_cn.Core{}).GrowthBuddyQuotaSpec(acc)
 	if err != nil {
 		return 0, 0, 0, err
+	}
+	if spec.Timeout <= 0 || spec.Timeout > growthSpecTimeout {
+		spec.Timeout = growthSpecTimeout
 	}
 	data, err := internal.GrowthDo(spec)
 	if err != nil {
@@ -968,7 +1058,7 @@ func HandleGrowthTaskClaim(body []byte) internal.ManagementResponse {
 	// best-effort guard: if the list call fails we still attempt the claim so a
 	// transient list error cannot block a valid reward.
 	if listSpec, lerr := (wb_cn.Core{}).GrowthListTasksSpec(acc); lerr == nil {
-		if listData, lerr2 := internal.GrowthDo(listSpec); lerr2 == nil {
+		if listData, lerr2 := growthDoBounded(listSpec, growthActionTimeout); lerr2 == nil {
 			for _, t := range wb_cn.ParseGrowthTasks(listData) {
 				if t.TaskCode != taskCode {
 					continue
@@ -985,7 +1075,7 @@ func HandleGrowthTaskClaim(body []byte) internal.ManagementResponse {
 		}
 	}
 	spec, _ := (wb_cn.Core{}).GrowthClaimSpec(acc, taskCode)
-	data, cerr := internal.GrowthDo(spec)
+	data, cerr := growthDoBounded(spec, growthActionTimeout)
 	if cerr != nil {
 		return internal.JSONResp(http.StatusBadGateway, map[string]any{"error": shared.Truncate(cerr.Error(), 200)})
 	}
@@ -1085,7 +1175,7 @@ func HandleGrowthTravel(body []byte) internal.ManagementResponse {
 func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
 	c := wb_cn.Core{}
 	spec, _ := c.GrowthTravelStatusSpec(acc)
-	data, err := internal.GrowthDo(spec)
+	data, err := growthDoBounded(spec, growthActionTimeout)
 	if err != nil {
 		return "", err
 	}
@@ -1101,7 +1191,7 @@ func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
 	switch {
 	case st.State == "idle" && !st.DailyLimitReached:
 		dspec, _ := c.GrowthTravelDepartSpec(acc, 4)
-		ddata, derr := internal.GrowthDo(dspec)
+		ddata, derr := growthDoBounded(dspec, growthActionTimeout)
 		if derr != nil {
 			return "", derr
 		}
@@ -1114,7 +1204,7 @@ func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
 		return "猫猫可旅行，已自动出发", nil
 	case st.State == "arrived" && st.RecordID != 0:
 		cspec, _ := c.GrowthTravelClaimSpec(acc, st.RecordID)
-		cdata, cerr := internal.GrowthDo(cspec)
+		cdata, cerr := growthDoBounded(cspec, growthActionTimeout)
 		if cerr != nil {
 			return "", cerr
 		}
@@ -1234,6 +1324,9 @@ func refreshTravelState(acc *core.Account, authIndex string) {
 	if err != nil {
 		return
 	}
+	if spec.Timeout <= 0 || spec.Timeout > growthSpecTimeout {
+		spec.Timeout = growthSpecTimeout
+	}
 	data, err := internal.GrowthDo(spec)
 	if err != nil {
 		return
@@ -1241,15 +1334,78 @@ func refreshTravelState(acc *core.Account, authIndex string) {
 	storeTravelFromResponse(authIndex, data)
 }
 
-// travelSummaryFor builds the panel's travel block from the cache, falling back
-// to a live fetch when the cache is cold.
+var (
+	travelRefreshMu       sync.Mutex
+	travelRefreshInflight = map[string]bool{}
+)
+
+// refreshTravelStateAsync runs refreshTravelState in the background, at most
+// one refresh per auth index at a time, so the summary poll never blocks on a
+// cold travel cache.
+func refreshTravelStateAsync(acc *core.Account, authIndex string) {
+	if authIndex == "" || acc == nil {
+		return
+	}
+	travelRefreshMu.Lock()
+	if travelRefreshInflight[authIndex] {
+		travelRefreshMu.Unlock()
+		return
+	}
+	travelRefreshInflight[authIndex] = true
+	travelRefreshMu.Unlock()
+	go func() {
+		defer func() {
+			travelRefreshMu.Lock()
+			delete(travelRefreshInflight, authIndex)
+			travelRefreshMu.Unlock()
+			if r := recover(); r != nil {
+				shared.Log("error", "travel refresh panic", map[string]any{"auth": authIndex, "panic": fmt.Sprintf("%v", r)})
+			}
+		}()
+		refreshTravelState(acc, authIndex)
+	}()
+}
+
+// travelStateCachedAt returns the capture time of the cached travel view.
+func travelStateCachedAt(authIndex string) time.Time {
+	travelStateMu.RLock()
+	defer travelStateMu.RUnlock()
+	if e, ok := travelStateCache[authIndex]; ok {
+		return e.at
+	}
+	return time.Time{}
+}
+
+// loadTravelStateStale returns a cached view even if older than the stale
+// threshold (remaining seconds clamped at 0), for display while a background
+// refresh is in flight.
+func loadTravelStateStale(authIndex string) (wb_cn.TravelView, int64, bool) {
+	travelStateMu.RLock()
+	defer travelStateMu.RUnlock()
+	e, ok := travelStateCache[authIndex]
+	if !ok || time.Since(e.at) > time.Hour {
+		return wb_cn.TravelView{}, 0, false
+	}
+	v := e.view
+	if v.State == wb_cn.TravelStateTraveling {
+		v.RemainingSeconds = 0
+	}
+	return v, e.recordID, true
+}
+
+// travelSummaryFor builds the panel's travel block from the cache. When the
+// cache is cold or stale it kicks a deduplicated BACKGROUND refresh and serves
+// the stale view (if any) — it never blocks the poll on a live fetch.
 func travelSummaryFor(acc *core.Account, authIndex string) (map[string]any, bool) {
 	v, recordID, ok := loadTravelState(authIndex)
-	if !ok {
-		refreshTravelState(acc, authIndex)
-		v, recordID, ok = loadTravelState(authIndex)
+	if !ok || time.Since(travelStateCachedAt(authIndex)) > travelCacheStaleAfter/2 {
+		refreshTravelStateAsync(acc, authIndex)
 		if !ok {
-			return nil, false
+			// Serve a stale-but-present view while the background refresh runs.
+			v, recordID, ok = loadTravelStateStale(authIndex)
+			if !ok {
+				return nil, false
+			}
 		}
 	}
 	out := travelViewToSummary(v)
@@ -1258,6 +1414,11 @@ func travelSummaryFor(acc *core.Account, authIndex string) (map[string]any, bool
 	// timestamp is the effective observation instant for the remaining value.
 	out["snapshot_at_unix"] = shared.NowCST().Unix()
 	return out, true
+}
+
+// travelSummaryCached is the non-blocking alias used by the summary poll.
+func travelSummaryCached(acc *core.Account, authIndex string) (map[string]any, bool) {
+	return travelSummaryFor(acc, authIndex)
 }
 
 // travelViewToSummary flattens the view into the JSON the panel consumes.
@@ -1348,7 +1509,7 @@ func runAutoStreakLottery(acc *core.Account) (string, error) {
 	var firstErr error
 	succeeded := 0
 	sspec, _ := c.GrowthStreakSpec(acc)
-	if data, err := internal.GrowthDo(sspec); err == nil {
+	if data, err := growthDoBounded(sspec, growthActionTimeout); err == nil {
 		var s wb_cn.GrowthStreakFull
 		if json.Unmarshal(data, &s) == nil {
 			tiers := []struct{ id, status string }{
@@ -1361,7 +1522,7 @@ func runAutoStreakLottery(acc *core.Account) (string, error) {
 					continue
 				}
 				rspec, _ := c.GrowthRedeemSpec(acc, t.id)
-				if _, rerr := internal.GrowthDo(rspec); rerr != nil {
+				if _, rerr := growthDoBounded(rspec, growthActionTimeout); rerr != nil {
 					if strings.Contains(rerr.Error(), "不足") {
 						continue // tier not unlocked — normal skip
 					}
@@ -1388,7 +1549,7 @@ func runAutoStreakLottery(acc *core.Account) (string, error) {
 	drawn := 0
 	for i := 0; i < chances; i++ {
 		dspec, _ := c.GrowthLotteryDrawSpec(acc)
-		if _, derr := internal.GrowthDo(dspec); derr != nil {
+		if _, derr := growthDoBounded(dspec, growthActionTimeout); derr != nil {
 			if firstErr == nil {
 				firstErr = derr
 			}
@@ -1439,7 +1600,7 @@ func HandleGrowthBuddy(body []byte) internal.ManagementResponse {
 		count = maxOpen
 	}
 	spec, _ := (wb_cn.Core{}).GrowthBuddyOpenSpec(acc, count)
-	data, oerr := internal.GrowthDo(spec)
+	data, oerr := growthDoBounded(spec, growthActionTimeout)
 	if oerr != nil {
 		return internal.JSONResp(http.StatusBadGateway, map[string]any{"error": shared.Truncate(oerr.Error(), 200)})
 	}
@@ -1642,6 +1803,36 @@ func reportActivity(acc *core.Account) error {
 
 // resolveGrowthAccount returns the CN account for authIndex ("all"/"" -> first CN).
 func resolveGrowthAccount(authIndex string) (*core.Account, hostauth.HostAuthEntry, error) {
+	acc, e, err := resolveGrowthAccountBase(authIndex)
+	if err != nil {
+		return nil, e, err
+	}
+	// Refresh an about-to-expire token before acting. The background STS
+	// ticker skips disabled accounts, so a disabled account triggered
+	// manually would otherwise sign with an expired access token and fail
+	// upstream (the "猫猫旅行失败" report).
+	if authIndex != "" && authIndex != "all" {
+		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
+			acc = fresh
+		}
+	}
+	return acc, e, nil
+}
+
+// resolveGrowthAccountForPoll resolves the account for READ-ONLY summary polls
+// without blocking on a token refresh (the refresh runs in the background).
+func resolveGrowthAccountForPoll(authIndex string) (*core.Account, hostauth.HostAuthEntry, error) {
+	acc, e, err := resolveGrowthAccountBase(authIndex)
+	if err != nil {
+		return nil, e, err
+	}
+	if authIndex != "" && authIndex != "all" {
+		acc = internal.EnsureFreshCredentialAsync(core.Dispatch(acc.Provider), acc, e.AuthIndex)
+	}
+	return acc, e, nil
+}
+
+func resolveGrowthAccountBase(authIndex string) (*core.Account, hostauth.HostAuthEntry, error) {
 	authIndex = strings.TrimSpace(authIndex)
 	files, err := hostauth.ListAuthFiles()
 	if err != nil {
@@ -1663,15 +1854,6 @@ func resolveGrowthAccount(authIndex string) (*core.Account, hostauth.HostAuthEnt
 				return nil, e, fmt.Errorf("not a CN account")
 			}
 			continue
-		}
-		// Refresh an about-to-expire token before acting. The background STS
-		// ticker skips disabled accounts, so a disabled account triggered
-		// manually would otherwise sign with an expired access token and fail
-		// upstream (the "猫猫旅行失败" report).
-		if authIndex != "" && authIndex != "all" {
-			if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
-				acc = fresh
-			}
 		}
 		return acc, e, nil
 	}

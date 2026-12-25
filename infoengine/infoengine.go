@@ -134,9 +134,10 @@ type entry struct {
 }
 
 type call struct {
-	wg  sync.WaitGroup
-	val any
-	err error
+	wg   sync.WaitGroup
+	done chan struct{}
+	val  any
+	err  error
 }
 
 // New builds an InfoEngine over an engine.
@@ -625,6 +626,14 @@ func parseExpiryLoose(s string) (time.Time, bool) {
 }
 
 func (ie *InfoEngine) refreshAsync(ctx context.Context, k string, acc *core.Account, fetch func(core.Core) (any, error)) {
+	// Deduplicate: if a fetch for this key is already in flight, do not spawn
+	// another waiter goroutine (the poll paths call this every 2.5s).
+	ie.mu.Lock()
+	_, busy := ie.sf[k]
+	ie.mu.Unlock()
+	if busy {
+		return
+	}
 	go func() {
 		bg := context.Background()
 		_, _ = ie.doFetch(bg, k, acc, fetch)
@@ -647,20 +656,30 @@ func (ie *InfoEngine) RefreshModelsAsync(acc *core.Account) {
 
 // doFetch runs fetch under singleflight (per key) and stores result.
 func (ie *InfoEngine) doFetch(ctx context.Context, k string, acc *core.Account, fetch func(core.Core) (any, error)) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ie.mu.Lock()
 	if c, ok := ie.sf[k]; ok {
 		ie.mu.Unlock()
-		c.wg.Wait()
-		return c.val, c.err
+		// A waiter must honour its own context deadline: waiting on another
+		// caller's slow fetch with wg.Wait() ignored the caller's timeout and
+		// kept a management handler blocked for the full upstream timeout.
+		select {
+		case <-c.done:
+			return c.val, c.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	c := &call{}
+	c := &call{done: make(chan struct{})}
 	c.wg.Add(1)
 	ie.sf[k] = c
 	fetchStart := ie.now() // when this fetch began (before touching upstream)
 	ie.mu.Unlock()
 
 	// Always signal waiters even if fetch panics, otherwise concurrent callers
-	// block forever in c.wg.Wait().
+	// block forever.
 	func() {
 		defer c.wg.Done()
 		defer func() {
@@ -670,6 +689,10 @@ func (ie *InfoEngine) doFetch(ctx context.Context, k string, acc *core.Account, 
 		}()
 		c.val, c.err = fetch(core.Dispatch(acc.Provider))
 	}()
+	// Signal waiters as soon as the fetch result is published (c.val/c.err are
+	// written before this close, so receiving from the closed channel gives
+	// waiters a happens-before edge without holding ie.mu).
+	close(c.done)
 
 	ie.mu.Lock()
 	delete(ie.sf, k)

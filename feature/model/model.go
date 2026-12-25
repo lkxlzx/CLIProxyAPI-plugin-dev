@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
@@ -30,8 +31,6 @@ import (
 // trigger a background refresh of ITS catalogue so the next poll returns live
 // data (stale-while-revalidate), instead of every realm re-fetching on each poll.
 func HandleModelsGet() internal.ManagementResponse {
-	ctx, cancel := internal.ReqCtx()
-	defer cancel()
 	realms := map[string]map[string]any{"cn": {"models": []any{}}, "intl": {"models": []any{}}, "codearts": {"models": []any{}}}
 	seen := map[string]map[string]bool{"cn": {}, "intl": {}, "codearts": {}}
 	// collected holds the raw ModelInfo per realm so we can render after the full
@@ -53,11 +52,24 @@ func HandleModelsGet() internal.ManagementResponse {
 	//    model centre must SHOW everything so the operator can see and choose.
 	//    (What actually gets advertised to the host is gated separately in
 	//    HandleModelForAuth by the include-ProOnly switch.)
-	if models, err := internal.AnonModels(core.ProviderWBCN); err == nil {
-		addModels("cn", models)
-	}
-	if models, err := internal.AnonModels(core.ProviderWBIntl); err == nil {
-		addModels("intl", models)
+	//
+	// NON-BLOCKING: a cached catalogue is served immediately; a cold/expired
+	// entry is warmed in the background and waited on for at most a short
+	// window. A synchronous public fetch (30s engine timeout, no negative
+	// cache) held /models past the browser timeout and made the host log
+	// "management handler ... context canceled".
+	for _, prov := range []core.Provider{core.ProviderWBCN, core.ProviderWBIntl} {
+		region := "cn"
+		if prov == core.ProviderWBIntl {
+			region = "intl"
+		}
+		models, err := internal.AnonModelsCached(prov)
+		if err == nil && len(models) == 0 {
+			models = internal.AnonModelsWait(prov, 4*time.Second)
+		}
+		if err == nil && len(models) > 0 {
+			addModels(region, models)
+		}
 	}
 
 	// 2. Account-based fallback for realms the anonymous fetch couldn't cover
@@ -84,11 +96,15 @@ func HandleModelsGet() internal.ManagementResponse {
 			}
 			continue
 		}
-		models, merr := internal.Info.GetModels(ctx, acc)
-		if merr != nil {
-			continue
+		// NON-BLOCKING: cached models or a background warm; never a cold 30s
+		// upstream fetch inside the management handler.
+		models := internal.Info.GetCachedModels(acc)
+		if len(models) == 0 {
+			internal.RefreshModelsAsync(acc)
 		}
-		addModels(region, models)
+		if len(models) > 0 {
+			addModels(region, models)
+		}
 	}
 	for _, region := range []string{"cn", "intl", "codearts"} {
 		known := seen[region]

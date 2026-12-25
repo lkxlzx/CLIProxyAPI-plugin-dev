@@ -8,6 +8,7 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,9 +51,60 @@ type ckEntry struct {
 }
 
 var (
-	ckMu    sync.Mutex
-	ckCache = map[string]ckEntry{}
+	ckMu       sync.Mutex
+	ckCache    = map[string]ckEntry{}
+	ckInflight = map[string]bool{}
 )
+
+// CheckinViewCached is the NON-BLOCKING variant for management poll handlers:
+// it returns the cached check-in view immediately (stale allowed) and kicks a
+// deduplicated background refresh when the entry is missing or older than
+// ckViewTTL. A cold cache returns nil; the next poll has the value. Poll
+// handlers must use this instead of CheckinView so a slow upstream probe
+// cannot hold the HTTP request past the browser's timeout (which cancels the
+// request context and makes the host log "context canceled").
+func CheckinViewCached(acc *core.Account, authIndex string) map[string]any {
+	if acc == nil {
+		return nil
+	}
+	key := ""
+	switch acc.Provider {
+	case core.ProviderCodeArts:
+		key = "ca|" + authIndex
+	case core.ProviderWBCN, core.ProviderWBIntl:
+		key = "wb|" + authIndex
+	default:
+		return nil
+	}
+	ckMu.Lock()
+	e, ok := ckCache[key]
+	need := false
+	if !ok || time.Since(e.at) >= ckViewTTL {
+		if !ckInflight[key] {
+			ckInflight[key] = true
+			need = true
+		}
+	}
+	ckMu.Unlock()
+	if need {
+		go func() {
+			defer func() {
+				ckMu.Lock()
+				delete(ckInflight, key)
+				ckMu.Unlock()
+				if r := recover(); r != nil {
+					shared.Log("error", "checkin view refresh panic", map[string]any{"key": key, "panic": fmt.Sprintf("%v", r)})
+				}
+			}()
+			// CheckinView performs the upstream probe and stores the result.
+			_ = CheckinView(acc, authIndex)
+		}()
+	}
+	if !ok {
+		return nil
+	}
+	return e.val
+}
 
 // ckSweepTTL bounds the check-in view cache. Entries past this TTL are lazily
 // swept on write so the map stays bounded across many accounts (V3 #23).

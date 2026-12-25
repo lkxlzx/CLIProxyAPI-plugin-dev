@@ -58,7 +58,9 @@ func TestLastRequestFromEntryBucketEndFallback(t *testing.T) {
 			{Time: "09:10-09:20"},
 		},
 	}
-	got, hasAny := LastRequestFromEntry(e)
+	// Use the injectable clock: with the real clock falling inside 09:00–09:10
+	// the bucket end is capped to "now" and its minute is not 10.
+	got, hasAny := lastRequestFromEntryAt(e, now)
 	if !hasAny || got == "09:00-09:10" {
 		t.Fatalf("got %q hasAny=%v, want point-in-time fallback", got, hasAny)
 	}

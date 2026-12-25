@@ -423,7 +423,12 @@ func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, u
 		account.Entries = account.Entries[len(account.Entries)-creditHistoryLimit:]
 	}
 	st.Accounts[key] = account
-	SaveCreditHistory(st)
+	// Only touch disk when something actually changed. The credits poll runs
+	// every 2.5s per account; rewriting the whole ledger file on every unchanged
+	// poll was pure I/O on the request path.
+	if changed {
+		SaveCreditHistory(st)
+	}
 	return changed
 }
 

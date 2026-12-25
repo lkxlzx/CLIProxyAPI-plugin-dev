@@ -23,6 +23,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -45,6 +46,12 @@ const (
 	// ledger walk (the CN endpoint accepts up to 200; intl accepts 3000, so
 	// 200 is safe for both).
 	usageDetailPageSize = 200
+	// usageWalkBudget bounds a full ledger walk so a slow/black-holed upstream
+	// cannot keep a management handler busy for minutes (the browser request
+	// would be canceled mid-flight and the host logs "context canceled").
+	usageWalkBudget = 12 * time.Second
+	// usagePageTimeout bounds one ledger page request (engine default is 30s).
+	usagePageTimeout = 10 * time.Second
 )
 
 // errNoLedger marks providers without an official request-usage ledger.
@@ -57,8 +64,9 @@ type ledgerEntry struct {
 }
 
 var (
-	ledgerMu    sync.Mutex
-	ledgerCache = map[string]ledgerEntry{}
+	ledgerMu       sync.Mutex
+	ledgerCache    = map[string]ledgerEntry{}
+	ledgerInflight = map[string]bool{}
 )
 
 func ledgerKey(acc *core.Account) string {
@@ -105,6 +113,51 @@ func TodayConsumedFromAPILedger(acc *core.Account) (float64, bool) {
 		return 0, false
 	}
 	return total, true
+}
+
+// TodayConsumedFromAPILedgerCached is the NON-BLOCKING variant used by poll
+// handlers. It returns the cached total immediately (stale allowed) and
+// refreshes stale/missing entries in the background (deduplicated per account).
+// A cold cache returns (0, false); the next poll has the authoritative value.
+func TodayConsumedFromAPILedgerCached(acc *core.Account) (float64, bool) {
+	if !hasOfficialLedger(acc) {
+		return 0, false
+	}
+	key := ledgerKey(acc)
+	if key == "" {
+		return 0, false
+	}
+	ledgerMu.Lock()
+	e, ok := ledgerCache[key]
+	need := false
+	if !ok || time.Since(e.at) >= ledgerTTL {
+		if !ledgerInflight[key] {
+			ledgerInflight[key] = true
+			need = true
+		}
+	}
+	ledgerMu.Unlock()
+	if need {
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					ledgerMu.Lock()
+					delete(ledgerInflight, key)
+					ledgerMu.Unlock()
+					shared.Log("error", "ledger refresh panic", map[string]any{"auth": key, "panic": fmt.Sprintf("%v", r)})
+				}
+			}()
+			total, ok := fetchTodayFromLedger(acc)
+			ledgerMu.Lock()
+			ledgerCache[key] = ledgerEntry{credit: total, at: time.Now(), failed: !ok}
+			delete(ledgerInflight, key)
+			ledgerMu.Unlock()
+		}()
+	}
+	if !ok || e.failed {
+		return 0, false
+	}
+	return e.credit, true
 }
 
 // UsageRow is one row of the merged credit-flow view: official consumption
@@ -162,7 +215,15 @@ func officialUsagePageData(acc *core.Account, start, end string) (usagePageResul
 	lastTotal := 0
 	totalKnown := false
 	prevSig := ""
+	deadline := time.Now().Add(usageWalkBudget)
 	for page := 1; page <= ledgerMaxPages; page++ {
+		if page > 1 && time.Now().After(deadline) {
+			out.total = lastTotal
+			out.totalKnown = totalKnown
+			out.truncated = true
+			out.reason = "time budget exceeded"
+			return out, nil
+		}
 		pageRows, total, err := fetchUsagePage(acc, start, end, page)
 		if err != nil {
 			return out, err
@@ -262,6 +323,9 @@ func fetchUsagePage(acc *core.Account, start, end string, page int) ([]UsageRow,
 		if err != nil {
 			return nil, 0, err
 		}
+		if spec.Timeout <= 0 || spec.Timeout > usagePageTimeout {
+			spec.Timeout = usagePageTimeout
+		}
 		raw, err := GrowthDoRaw(spec)
 		if err != nil {
 			return nil, 0, err
@@ -286,6 +350,9 @@ func fetchUsagePage(acc *core.Account, start, end string, page int) ([]UsageRow,
 	})
 	if err != nil {
 		return nil, 0, err
+	}
+	if spec.Timeout <= 0 || spec.Timeout > usagePageTimeout {
+		spec.Timeout = usagePageTimeout
 	}
 	raw, err := GrowthDoRaw(spec)
 	if err != nil {

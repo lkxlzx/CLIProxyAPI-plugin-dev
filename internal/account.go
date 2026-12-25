@@ -106,6 +106,13 @@ func AcctStatus(e hostauth.HostAuthEntry) string {
 // (e.g. after a process restart) we convert the newest active bucket to its end
 // instant so the UI still shows a single point in time rather than a range.
 func LastRequestFromEntry(e hostauth.HostAuthEntry) (lastAt string, hasAny bool) {
+	return lastRequestFromEntryAt(e, time.Now())
+}
+
+// lastRequestFromEntryAt is LastRequestFromEntry with an injectable clock so
+// tests do not depend on the wall clock (the bucket-end fallback caps a current
+// bucket at `now`).
+func lastRequestFromEntryAt(e hostauth.HostAuthEntry, now time.Time) (lastAt string, hasAny bool) {
 	if rs, ok := LookupRequestStatus(e.AuthIndex, e.ID); ok && !rs.Time.IsZero() {
 		return rs.Time.Format(time.RFC3339), true
 	}
@@ -115,7 +122,7 @@ func LastRequestFromEntry(e hostauth.HostAuthEntry) (lastAt string, hasAny bool)
 		b := e.RecentRequests[i]
 		if b.Success > 0 || b.Failed > 0 {
 			label := shared.Str(b.Time)
-			if t, ok := recentBucketEnd(label, time.Now()); ok {
+			if t, ok := recentBucketEnd(label, now); ok {
 				return t.Format(time.RFC3339), true
 			}
 			return label, true

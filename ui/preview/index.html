@@ -3222,7 +3222,6 @@ function amRerenderAccountModal(id, full) {
 
 let usageFlowReqSeq = 0;
 let usageFlowReloadPending = false;
-let usageFlowAbort = null;
 async function hydrateAccountUsage(id, range, opts) {
   const flow = state.usageFlow;
   const nextRange = range || flow.range || "7d";
@@ -3246,13 +3245,11 @@ async function hydrateAccountUsage(id, range, opts) {
     return;
   }
   usageFlowReloadPending = false;
-  if (usageFlowAbort) {
-    try { usageFlowAbort.abort(); } catch (_) {}
-    usageFlowAbort = null;
-  }
+  // Never abort an in-flight read: canceling the browser fetch cancels the
+  // host request context and makes the host log "management handler ...
+  // context canceled". The request generation below discards stale responses
+  // instead, so the backend finishes cleanly and its cache stays warm.
   const reqSeq = ++usageFlowReqSeq;
-  const controller = (typeof AbortController !== "undefined") ? new AbortController() : null;
-  usageFlowAbort = controller;
   const previous = sameContext ? { items: flow.items, meta: flow.meta, source: flow.source, loaded: flow.loaded, loadedAt: flow.loadedAt } : null;
   flow.accountId = id;
   flow.range = nextRange;
@@ -3273,8 +3270,7 @@ async function hydrateAccountUsage(id, range, opts) {
   }
   try {
     const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(nextRange)}&_=${Date.now()}`;
-    const init = { credentials: "same-origin", timeoutMs: 15000 };
-    if (controller) init.signal = controller.signal;
+    const init = { credentials: "same-origin", timeoutMs: 45000 };
     const response = await managementFetch(url, init);
     const data = await response.json().catch(() => ({}));
     if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
@@ -3547,10 +3543,6 @@ function openAccountModal(id) {
   setAccountModalTab("overview");
   if (!state.usageFlow || state.usageFlow.accountId !== id) {
     usageFlowReqSeq++;
-    if (usageFlowAbort) {
-      try { usageFlowAbort.abort(); } catch (_) {}
-      usageFlowAbort = null;
-    }
     state.usageFlow = { accountId: id, range: "7d", loading: false, loaded: false, items: [], source: "", error: "" };
   }
   modal.classList.add("open");
@@ -3569,12 +3561,9 @@ function closeAccountModal() {
   modal.classList.remove("open");
   modal.setAttribute("aria-hidden", "true");
   // Invalidate any in-flight usage response so a closed modal's late result
-  // cannot populate the next open (reopen re-fetches if stale).
+  // cannot populate the next open (reopen re-fetches if stale). Do NOT abort
+  // the fetch: canceling it cancels the host request context.
   usageFlowReqSeq++;
-  if (usageFlowAbort) {
-    try { usageFlowAbort.abort(); } catch (_) {}
-    usageFlowAbort = null;
-  }
   if (state.usageFlow) state.usageFlow.loading = false;
 }
 
@@ -5618,7 +5607,7 @@ function readManagementKey() {
 function fetchManagementRequest(url, init, headers) {
   const { timeoutMs, signal, ...fetchInit } = init || {};
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Number(timeoutMs) || 25000);
+  const timer = setTimeout(() => controller.abort(), Number(timeoutMs) || 45000);
   return fetch(url, {
     ...fetchInit,
     headers,
@@ -5928,16 +5917,13 @@ function mapAccountItem(item, prev) {
 
 // Per-account request generations: any async response for an account checks
 // its generation before committing, so an older slow response cannot overwrite
-// a newer refresh or a re-opened modal.
+// a newer refresh or a re-opened modal. Older requests are NOT aborted: a
+// canceled browser fetch cancels the host request context, which the host logs
+// as "management handler ... context canceled".
 const accountRequestSeq = {};
-const accountAbortCtrls = {};
 function nextAccountRequestSeq(id) {
   accountRequestSeq[id] = (accountRequestSeq[id] || 0) + 1;
-  const prev = accountAbortCtrls[id];
-  if (prev) { try { prev.abort(); } catch (_) {} }
-  const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
-  accountAbortCtrls[id] = ctrl;
-  return { seq: accountRequestSeq[id], controller: ctrl };
+  return { seq: accountRequestSeq[id], controller: null };
 }
 function isCurrentAccountRequestSeq(id, seq) {
   return (accountRequestSeq[id] || 0) === seq;
@@ -6013,10 +5999,9 @@ function applyAccountDetail(rawItem) {
 }
 
 async function refreshAccountDetail(id) {
-  const { seq, controller } = nextAccountRequestSeq(id);
+  const { seq } = nextAccountRequestSeq(id);
   try {
     const init = { credentials: "same-origin" };
-    if (controller) init.signal = controller.signal;
     const response = await managementFetch(`/v0/management/plugins/workbuddy/accounts/detail?auth_index=${encodeURIComponent(id)}`, init);
     if (!response.ok) return false;
     const body = await response.json();
@@ -6214,10 +6199,6 @@ function cleanupRemovedAccount(id) {
   if (state.usageFlow && state.usageFlow.accountId === id) {
     state.usageFlow = { accountId: "", range: "7d", loading: false, loaded: false, items: [], source: "", error: "" };
     usageFlowReqSeq++;
-    if (usageFlowAbort) {
-      try { usageFlowAbort.abort(); } catch (_) {}
-      usageFlowAbort = null;
-    }
   }
 }
 
