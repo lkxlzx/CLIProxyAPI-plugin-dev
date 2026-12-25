@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
@@ -216,10 +217,23 @@ func refreshCredentialLocked(c core.Core, authID string, acc *core.Account, forc
 	if rc, ok := c.(core.RefreshableCredential); !ok || (!force && !rc.ExpiresSoon(acc)) {
 		return acc // already fresh (refreshed by a peer)
 	}
+	// Failure backoff: a failed rotation (spent single-use refresh_token,
+	// upstream 4xx, transport error) must not be retried on every management
+	// poll — status/detail are polled every ~2.5s, so a credential that still
+	// reads as expiring on disk would otherwise hammer the upstream and spam
+	// "refresh failed" once per poll. Forced/manual refreshes bypass the gate.
+	if !force {
+		if active, wait := refreshFailureActive(lockKey, time.Now()); active {
+			shared.Log("warn", "refresh skipped (backoff)", map[string]any{"auth": lockKey, "retry_in": wait.Round(time.Second).String()})
+			return nil
+		}
+	}
 	if rerr := c.RefreshToken(acc); rerr != nil {
-		shared.Log("error", "refresh failed", map[string]any{"auth": lockKey, "err": rerr.Error()})
+		backoff := noteRefreshFailure(lockKey, time.Now())
+		shared.Log("error", "refresh failed", map[string]any{"auth": lockKey, "err": rerr.Error(), "retry_in": backoff.String()})
 		return nil // real failure — caller must not treat this as success
 	}
+	clearRefreshFailure(lockKey)
 	if len(acc.Raw) > 0 && authIndex != "" {
 		// Persist the rotated credential under the shared per-document lock, and
 		// merge in any concurrent non-credential edits (proxy/product/disabled/
@@ -241,6 +255,95 @@ func refreshCredentialLocked(c core.Core, authID string, acc *core.Account, forc
 	return acc
 }
 
+// --- refresh failure backoff ------------------------------------------------
+//
+// A failed credential rotation is sticky: the on-disk credential still reads
+// as expiring (the rotation never landed), so every read path that checks
+// ExpiresSoon (account list/detail polls every ~2.5s, model warm, check-in,
+// growth) would retry the upstream refresh forever. That produced a
+// once-per-second "refresh failed" log storm and burned upstream rate limit
+// for accounts whose refresh_token was already invalidated. Failures now back
+// off exponentially per auth; a successful rotation (or a forced/manual
+// renew) clears the state.
+
+const (
+	refreshFailBase = 30 * time.Second
+	refreshFailMax  = 10 * time.Minute
+)
+
+type refreshFailEntry struct {
+	fails int
+	until time.Time
+}
+
+var (
+	refreshFailMu sync.Mutex
+	refreshFails  = map[string]refreshFailEntry{}
+)
+
+// refreshFailureActive reports whether lockKey is still inside its failure
+// backoff window and how long remains.
+func refreshFailureActive(lockKey string, now time.Time) (bool, time.Duration) {
+	refreshFailMu.Lock()
+	e, ok := refreshFails[lockKey]
+	refreshFailMu.Unlock()
+	if !ok || !now.Before(e.until) {
+		return false, 0
+	}
+	return true, e.until.Sub(now)
+}
+
+// noteRefreshFailure records a failed rotation and returns the backoff applied:
+// 30s, 60s, 2m, 4m, 8m, then 10m cap.
+func noteRefreshFailure(lockKey string, now time.Time) time.Duration {
+	refreshFailMu.Lock()
+	defer refreshFailMu.Unlock()
+	if len(refreshFails) > 512 {
+		for k, e := range refreshFails {
+			if !now.Before(e.until) {
+				delete(refreshFails, k)
+			}
+		}
+	}
+	e := refreshFails[lockKey]
+	e.fails++
+	d := refreshFailBase << min(e.fails-1, 5)
+	if d > refreshFailMax || d <= 0 {
+		d = refreshFailMax
+	}
+	e.until = now.Add(d)
+	refreshFails[lockKey] = e
+	return d
+}
+
+// clearRefreshFailure drops the backoff state after a successful rotation.
+func clearRefreshFailure(lockKey string) {
+	refreshFailMu.Lock()
+	delete(refreshFails, lockKey)
+	refreshFailMu.Unlock()
+}
+
+// credentialFieldKeys are token-bearing fields that MUST always come from the
+// freshly rotated credential and never be overwritten by the older on-disk
+// document. They cover OAuth camelCase (WorkBuddy) AND CodeArts' snake_case
+// STS material (cloud_dragon_token / access_key_id / secret_access_key /
+// expiration / refresh_expires_at / updated_at / ...).
+//
+// Omitting the CodeArts fields let `cur` overwrite the rotated STS with the
+// expired one: every successful refresh saved the OLD cloud_dragon_token and
+// expiration back to disk, so ExpiresSoon stayed true, every poll refreshed
+// again and the upstream eventually rejected the churned refresh_token
+// ("refresh failed" in the host log) while the model centre stayed at 0.
+var credentialFieldKeys = map[string]bool{
+	"accessToken": true, "refreshToken": true, "idToken": true,
+	"access_token": true, "refresh_token": true, "id_token": true,
+	"expires_at": true, "expiresAt": true, "expiry": true,
+	"access_key_id": true, "secret_access_key": true, "cloud_dragon_token": true,
+	"security_token": true, "securitytoken": true, "expiration": true,
+	"refresh_expires_at": true, "dpop_private_key": true, "code_verifier": true,
+	"client_id": true, "updated_at": true,
+}
+
 // mergePreservingManagedFields writes the freshly rotated credential (fresh)
 // while carrying over every non-credential field from the current on-disk
 // document (cur), so a token rotation cannot clobber a concurrently-set proxy,
@@ -254,10 +357,10 @@ func MergePreservingManagedFields(cur, fresh []byte) []byte {
 	// Credential fields that MUST come from the freshly rotated document.
 	credentialKeys := map[string]bool{
 		"type": true, "provider": true, "oauth_provider": true,
-		"access_token": true, "refresh_token": true, "id_token": true,
-		"accessToken": true, "refreshToken": true, "idToken": true,
-		"expires_at": true, "expiresAt": true, "expiry": true,
 		"email": true, "project_id": true,
+	}
+	for k := range credentialFieldKeys {
+		credentialKeys[k] = true
 	}
 	for k, v := range curDoc {
 		if credentialKeys[k] {
@@ -275,7 +378,7 @@ func MergePreservingManagedFields(cur, fresh []byte) []byte {
 			var ca, fa map[string]json.RawMessage
 			if json.Unmarshal(curAuth, &ca) == nil && json.Unmarshal(freshAuth, &fa) == nil {
 				for k, v := range ca {
-					if k == "accessToken" || k == "refreshToken" || k == "idToken" || k == "access_token" || k == "refresh_token" || k == "id_token" {
+					if credentialFieldKeys[k] || k == "access" || k == "secret" {
 						continue
 					}
 					fa[k] = v
