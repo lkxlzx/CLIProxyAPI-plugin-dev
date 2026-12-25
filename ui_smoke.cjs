@@ -27,6 +27,7 @@ function mkEl() {
     },
     addEventListener() {}, removeEventListener() {},
     appendChild() {}, removeChild() {}, insertBefore() {}, replaceChildren() {},
+    remove() {}, contains() { return false; },
     querySelector() { return null; }, querySelectorAll() { return []; },
     setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
     click() {}, focus() {}, blur() {}, closest() { return null; },
@@ -42,7 +43,10 @@ const document = {
   querySelector() { return mkEl(); },
   querySelectorAll() { return []; },
   addEventListener() {},
-  createElement(tag) { return mkEl(); },
+  createElement(tag) {
+    // toast() does el.querySelector(".t").textContent on a created node.
+    return Object.assign(mkEl(), { querySelector() { return mkEl(); } });
+  },
   body: mkEl(),
   documentElement: { dataset: {}, style: { setProperty() {} } },
 };
@@ -58,6 +62,8 @@ const sandbox = {
   URLSearchParams, Promise, parseInt, parseFloat, isNaN, isFinite, encodeURIComponent,
   setTimeout: (f) => typeof f === 'function' && f(),
   clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+  requestAnimationFrame: (f) => { if (typeof f === 'function') f(0); return 1; },
+  cancelAnimationFrame() {},
   localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
   sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
   fetch: async () => ({ ok: true, json: async () => ({}) }),
@@ -350,7 +356,90 @@ const runGrowthAudit = async () => {
   }
 };
 
-Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).finally(() => {
+// 11) 账号列表与宿主凭证管理同步回归：
+//     - /accounts 响应慢于轮询周期时，旧的「seq 不再当前就丢弃」逻辑会让列表
+//       永远停在旧数据（宿主删掉的账号不消失、新增的账号不出现），而 tab 计数
+//       已被 /accounts/credits 的 ui_summary 更新，出现计数与列表不一致；
+//     - 删除全部账号后必须清空列表；
+//     - 同一时刻只允许一个 /accounts 请求在飞（单飞 + 至多一次强制重跑）。
+const runSyncAudit = async () => {
+  const syncStart = script.indexOf('async function hydrateFromManagement(');
+  const syncEnd = script.indexOf('let tokenSyncInFlight = false;');
+  if (syncStart < 0 || syncEnd < 0) { fail('账号同步回归: 找不到同步函数区段'); return; }
+  const origSyncFetch = vm.runInContext('managementFetch', sandbox);
+  let hostAccounts = [];
+  let accountsDelay = 0;
+  let accountsInFlight = 0;
+  let maxInFlight = 0;
+  let accountsFetches = 0;
+  const rawAcct = (idx, provider) => ({
+    auth_index: idx, auth_id: 'id-' + idx, name: idx + '.json', label: idx,
+    provider, region: provider === 'codearts' ? 'codearts' : 'cn',
+    disabled: false, status: 'active', nickname: idx, uid_masked: '***',
+    credits: { remain: 1, used: 1, size: 2 }, plan: { name: '体验版' }, ui: {}, token_expires_at: 0,
+  });
+  const mock = async (url) => {
+    const u = String(url);
+    if (u.includes('/accounts/status')) {
+      return { ok: true, json: async () => ({ items: hostAccounts.map((a) => rawAcct(a.idx, a.provider)) }) };
+    }
+    if (u.includes('/plugins/workbuddy/accounts')) {
+      accountsInFlight++; accountsFetches++;
+      maxInFlight = Math.max(maxInFlight, accountsInFlight);
+      if (accountsDelay > 0) await new Promise((r) => setTimeout(r, accountsDelay));
+      accountsInFlight--;
+      return { ok: true, json: async () => ({ accounts: hostAccounts.map((a) => rawAcct(a.idx, a.provider)), ui_summary: { account_count: hostAccounts.length } }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  const ids = () => vm.runInContext('accounts.map(a => a.id).join(",")', sandbox);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    vm.runInContext(script.slice(syncStart, syncEnd), sandbox);
+    vm.runInContext('hydrateAutoClaim = async () => false; renderScheduling = () => {}; renderModels = () => {}; renderAccountDataViews = () => {};', sandbox);
+    vm.runInContext('managementFetch = __syncMock', Object.assign(sandbox, { __syncMock: mock }));
+    vm.runInContext('accounts.splice(0, accounts.length)', sandbox);
+
+    // a) 初始加载
+    hostAccounts = [
+      { idx: 'ca1', provider: 'codearts' }, { idx: 'ca2', provider: 'codearts' },
+      { idx: 'ca3', provider: 'codearts' }, { idx: 'cn1', provider: 'workbuddy-cn' },
+    ];
+    await vm.runInContext('hydrateFromManagement(true)', sandbox);
+    if (ids() !== 'ca1,ca2,ca3,cn1') { fail('同步回归: 初始列表不符 ' + ids()); return; }
+
+    // b) 宿主删 ca1/ca3、加 ca4；/accounts 25ms 慢于 5ms 轮询
+    accountsDelay = 25;
+    hostAccounts = [
+      { idx: 'ca2', provider: 'codearts' }, { idx: 'cn1', provider: 'workbuddy-cn' },
+      { idx: 'ca4', provider: 'codearts' },
+    ];
+    for (let i = 0; i < 10; i++) {
+      await vm.runInContext('syncAccountStatuses()', sandbox);
+      await sleep(5);
+    }
+    await sleep(80);
+    await vm.runInContext('hydrateFromManagement(false)', sandbox);
+    if (ids() !== 'ca2,cn1,ca4') { fail('同步回归: 慢 /accounts 下列表未同步 -> ' + ids()); return; }
+    if (maxInFlight !== 1) { fail('同步回归: /accounts 出现并发请求 maxInFlight=' + maxInFlight); return; }
+
+    // c) 删除全部账号后列表必须清空（空 items 是权威结果）
+    accountsDelay = 0;
+    hostAccounts = [];
+    await vm.runInContext('syncAccountStatuses()', sandbox);
+    await sleep(10);
+    await vm.runInContext('hydrateFromManagement(false)', sandbox);
+    if (ids() !== '') { fail('同步回归: 删除全部账号后列表未清空 -> ' + ids()); return; }
+    if (accountsFetches < 3) { fail('同步回归: /accounts 请求次数异常 ' + accountsFetches); return; }
+    pass('账号列表与宿主增删同步（单飞、慢响应、清空）');
+  } catch (e) {
+    fail('账号同步回归检查: ' + e.message);
+  } finally {
+    vm.runInContext('managementFetch = __syncOrig', Object.assign(sandbox, { __syncOrig: origSyncFetch }));
+  }
+};
+
+Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });

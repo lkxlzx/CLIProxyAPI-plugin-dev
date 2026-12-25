@@ -4096,7 +4096,15 @@ async function refreshStatusOnly() {
     if (!response.ok) return false;
     const data = await response.json();
     const items = Array.isArray(data.items) ? data.items : [];
-    if (!items.length) return false;
+    // Reconcile against the authoritative status ID set: a changed or empty
+    // set means credentials were added/removed in host credential management,
+    // so run the full /accounts refresh (which drops deleted rows and pulls
+    // the rich fields for new ones) instead of patching only existing rows.
+    const statusIds = new Set(items.map((item) => item.auth_index || item.auth_id || item.name));
+    const accountIds = new Set(accounts.map((a) => a.id));
+    const sameSet = statusIds.size === accountIds.size && [...statusIds].every((id) => accountIds.has(id));
+    if (!sameSet) return await hydrateFromManagement(true);
+    if (!items.length) return true;
     const byId = new Map(items.map((item) => [item.auth_index || item.auth_id, item]));
     let changed = false;
     accounts.forEach((account) => {
@@ -6076,12 +6084,11 @@ async function hydrateAccountListFast() {
     if (seq !== accountListFastSeq) return false;
     const items = Array.isArray(data.items) ? data.items : [];
     if (!items.length) return false;
-    // The status endpoint now includes CodeArts rows (local credential metadata,
-    // no upstream call), so the first paint shows every provider. Any CodeArts
-    // row it somehow omits is preserved from a previous hydration so the count
-    // never flickers between 0 and 1 as status-sync and full-sync race.
-    const statusIds = new Set(items.map((it) => it.auth_index || it.auth_id || it.name));
-    const preserved = accounts.filter((a) => a.region === "codearts" && !statusIds.has(a.id));
+    // The status endpoint includes every provider (CodeArts included) from the
+    // same host auth list as /accounts, so its ID set is authoritative: rows it
+    // omits were deleted in host credential management and must NOT be carried
+    // over as ghosts (preserving them kept deleted accounts on screen and made
+    // the id-set comparison below never converge).
     // The status endpoint lacks credits/plan/checkin/daily/nickname. Build
     // placeholder rows but merge any richer data already cached for the same
     // account so we don't flash 0 credits / unknown plan / *** uid. Crucially, do
@@ -6126,9 +6133,8 @@ async function hydrateAccountListFast() {
         ui: Object.assign({}, prev.ui || {}, placeholder.ui || {})
       });
     });
-    const combined = mapped.concat(preserved);
-    accounts.splice(0, accounts.length, ...combined);
-    state.growthAccountId = (combined.find((item) => item.region === "cn") || combined[0] || {}).id || state.growthAccountId;
+    accounts.splice(0, accounts.length, ...mapped);
+    state.growthAccountId = (mapped.find((item) => item.region === "cn") || mapped[0] || {}).id || state.growthAccountId;
     // Re-hydrate the schedule before painting: the fast path rebuilds rows from
     // the status endpoint, which does not carry auto-claim state.
     await hydrateAutoClaim();
@@ -6142,7 +6148,38 @@ async function hydrateAccountListFast() {
 }
 
 let accountsHydrateSeq = 0;
+let accountsHydrateInFlight = null;
+let accountsHydrateQueued = null;
+// Single-flight wrapper: at most one authoritative /accounts request is in
+// flight. The 2.5s status poll starts a refresh whenever the host credential
+// ID set changes; previously each poll incremented the sequence and every
+// in-flight response whose seq was no longer current got silently dropped.
+// When /accounts took longer than the poll interval (slow host RPC queue),
+// every response was superseded before it could apply — the account list
+// stayed frozen (deleted accounts never disappeared, newly added ones never
+// appeared) while /accounts/credits kept moving the tab counts. Callers now
+// share the in-flight request, and force=true queues exactly one follow-up
+// run so the caller still receives freshly fetched data.
 async function hydrateFromManagement(force = false) {
+  if (accountsHydrateInFlight) {
+    if (!force) return accountsHydrateInFlight;
+    if (!accountsHydrateQueued) {
+      accountsHydrateQueued = accountsHydrateInFlight.catch(() => false).then(() => {
+        accountsHydrateQueued = null;
+        return hydrateFromManagement(true);
+      });
+    }
+    return accountsHydrateQueued;
+  }
+  const run = hydrateFromManagementRun(force);
+  const tracked = run.finally(() => {
+    if (accountsHydrateInFlight === tracked) accountsHydrateInFlight = null;
+  });
+  accountsHydrateInFlight = tracked;
+  return tracked;
+}
+
+async function hydrateFromManagementRun(force) {
   const seq = ++accountsHydrateSeq;
   try {
     if (!accounts.length) await hydrateAccountListFast();
@@ -6218,10 +6255,11 @@ async function syncAccountStatuses() {
     const data = await response.json();
     if (!isCurrentRegionRequest("status", seq)) return;
     const items = Array.isArray(data.items) ? data.items : [];
-    if (!items.length) return;
     // Compare stable ID SETS, not counts: an equal-length A→B replacement
     // (same count, different auth_index) must trigger a full refresh and drop
-    // the removed account. A partial poll that omits rows does not clear.
+    // the removed account. An empty list is a legal authoritative answer (all
+    // credentials removed) and must clear the table rather than leave ghosts.
+    // A partial poll that omits rows does not clear.
     const statusIds = new Set(items.map((item) => item.auth_index || item.auth_id || item.name));
     const accountIds = new Set(accounts.map((a) => a.id));
     const sameSet = statusIds.size === accountIds.size && [...statusIds].every((id) => accountIds.has(id));
@@ -6231,6 +6269,7 @@ async function syncAccountStatuses() {
       hydrateFromManagement(true);
       return;
     }
+    if (!items.length) return;
     const byId = new Map(items.map((item) => [item.auth_index || item.auth_id, item]));
     let changed = false;
     accounts.forEach((account) => {
