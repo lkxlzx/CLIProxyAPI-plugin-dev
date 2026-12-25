@@ -3,6 +3,7 @@ package internal
 import (
 	"encoding/json"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -76,7 +77,7 @@ func TestRefreshFailureBacksOffAndClearsOnSuccess(t *testing.T) {
 	if got := atomic.LoadInt32(&fake.calls); got != 1 {
 		t.Fatalf("calls = %d, want 1", got)
 	}
-	if active, _ := refreshFailureActive("idx-1", time.Now()); !active {
+	if active, _ := refreshFailureActive("idx-1", credentialFingerprint(acc), time.Now()); !active {
 		t.Fatalf("failure backoff not recorded")
 	}
 
@@ -102,7 +103,7 @@ func TestRefreshFailureBacksOffAndClearsOnSuccess(t *testing.T) {
 	if got := ForceRefreshCredentialLocked(fake, "idx-1", acc); got == nil {
 		t.Fatalf("forced refresh should succeed")
 	}
-	if active, _ := refreshFailureActive("idx-1", time.Now()); active {
+	if active, _ := refreshFailureActive("idx-1", credentialFingerprint(acc), time.Now()); active {
 		t.Fatalf("backoff not cleared after success")
 	}
 	if got := RefreshCredentialLocked(fake, "idx-1", acc); got == nil {
@@ -124,7 +125,8 @@ func TestRefreshFailureBackoffSchedule(t *testing.T) {
 		4 * time.Minute, 8 * time.Minute, 10 * time.Minute, 10 * time.Minute,
 	}
 	for i, w := range want {
-		if got := noteRefreshFailure("idx-sched", now); got != w {
+		got, _ := noteRefreshFailure("idx-sched", "fp-sched", now)
+		if got != w {
 			t.Errorf("failure #%d backoff = %v, want %v", i+1, got, w)
 		}
 	}
@@ -138,12 +140,160 @@ func TestClearRefreshFailure(t *testing.T) {
 	defer resetRefreshFailState()
 
 	now := time.Now()
-	noteRefreshFailure("idx-clear", now)
-	if active, _ := refreshFailureActive("idx-clear", now); !active {
+	noteRefreshFailure("idx-clear", "fp-clear", now)
+	if active, _ := refreshFailureActive("idx-clear", "fp-clear", now); !active {
 		t.Fatal("backoff not recorded")
 	}
 	ClearRefreshFailure("idx-clear")
-	if active, _ := refreshFailureActive("idx-clear", now); active {
+	if active, _ := refreshFailureActive("idx-clear", "fp-clear", now); active {
 		t.Fatal("ClearRefreshFailure did not drop the backoff")
+	}
+}
+
+// A permanent rejection (spent refresh_token / 4xx) must park the credential
+// far beyond the transient 10m cap, and a credential change (re-login, manual
+// renew, import) must drop the parked state so the new token is refreshed.
+func TestPermanentRefreshFailureParksUntilCredentialChanges(t *testing.T) {
+	resetRefreshFailState()
+	defer resetRefreshFailState()
+
+	acc := &core.Account{Provider: core.ProviderCodeArts, UID: "u-perm",
+		Raw: []byte(`{"uid":"u-perm","auth":{"refresh_token":"spent-1","cloud_dragon_token":"sts-1","expiration":"2026-01-01T00:00:00Z"}}`)}
+	recordRefreshFailure("idx-perm", acc, fmt.Errorf("refresh rejected HTTP 400: invalid_grant"))
+
+	now := time.Now()
+	if active, _ := refreshFailureActive("idx-perm", credentialFingerprint(acc), now); !active {
+		t.Fatal("permanent failure not parked")
+	}
+	// Still parked long after the transient 10m cap would have expired.
+	if active, _ := refreshFailureActive("idx-perm", credentialFingerprint(acc), now.Add(48*time.Hour)); !active {
+		t.Fatal("permanent failure expired like a transient backoff")
+	}
+	// Re-login: new refresh_token / STS → new fingerprint → parked state dropped.
+	relogin := &core.Account{Provider: core.ProviderCodeArts, UID: "u-perm",
+		Raw: []byte(`{"uid":"u-perm","auth":{"refresh_token":"fresh-2","cloud_dragon_token":"sts-2","expiration":"2026-01-01T00:00:00Z"}}`)}
+	if active, _ := refreshFailureActive("idx-perm", credentialFingerprint(relogin), now); active {
+		t.Fatal("stale permanent failure survived a credential change")
+	}
+}
+
+// Transient errors keep retrying (exponential backoff, not parked).
+func TestTransientRefreshFailureNotPermanent(t *testing.T) {
+	resetRefreshFailState()
+	defer resetRefreshFailState()
+
+	acc := &core.Account{Provider: core.ProviderCodeArts, UID: "u-trans",
+		Raw: []byte(`{"uid":"u-trans","auth":{"refresh_token":"r1"}}`)}
+	recordRefreshFailure("idx-trans", acc, fmt.Errorf("refresh request: dial tcp: i/o timeout"))
+
+	now := time.Now()
+	if active, _ := refreshFailureActive("idx-trans", credentialFingerprint(acc), now); !active {
+		t.Fatal("transient failure not backed off")
+	}
+	if active, _ := refreshFailureActive("idx-trans", credentialFingerprint(acc), now.Add(time.Hour)); active {
+		t.Fatal("transient failure was parked permanently")
+	}
+}
+
+// The fingerprint tracks token material only: a non-token edit to the same
+// document (token_quota, check-in history, note) must NOT clear the backoff,
+// otherwise every check-in write would re-arm the retry loop.
+func TestCredentialFingerprintIgnoresNonTokenEdits(t *testing.T) {
+	a := &core.Account{UID: "u-fp", Raw: []byte(`{"uid":"u-fp","auth":{"refresh_token":"r1","cloud_dragon_token":"s1","expiration":"2026-01-01T00:00:00Z"},"token_quota":{"used":1}}`)}
+	b := &core.Account{UID: "u-fp", Raw: []byte(`{"uid":"u-fp","auth":{"refresh_token":"r1","cloud_dragon_token":"s1","expiration":"2026-01-01T00:00:00Z"},"token_quota":{"used":2}}`)}
+	c := &core.Account{UID: "u-fp", Raw: []byte(`{"uid":"u-fp","auth":{"refresh_token":"r2","cloud_dragon_token":"s2","expiration":"2026-01-01T00:00:00Z"},"token_quota":{"used":1}}`)}
+	if credentialFingerprint(a) != credentialFingerprint(b) {
+		t.Fatal("non-token edit changed the fingerprint and would re-arm retries")
+	}
+	if credentialFingerprint(a) == credentialFingerprint(c) {
+		t.Fatal("new refresh_token did not change the fingerprint")
+	}
+}
+
+// Permanent marker classification.
+func TestIsPermanentRefreshError(t *testing.T) {
+	perm := []string{
+		`refresh rejected HTTP 400: {"error":"invalid_grant"}`,
+		"refresh rejected HTTP 401: expiredRefreshToken",
+		"no refresh_token / dpop key",
+		"refresh rejected HTTP 400: invalidDPoPHeader",
+		"refresh rejected (HTTP 400): token used",
+	}
+	for _, m := range perm {
+		if !isPermanentRefreshError(m) {
+			t.Errorf("want permanent: %s", m)
+		}
+	}
+	trans := []string{
+		"context deadline exceeded",
+		"refresh rejected HTTP 503: upstream unavailable",
+		"refresh rejected HTTP 429: too many requests",
+		"refresh request: dial tcp: i/o timeout",
+		"refresh decode: unexpected end of JSON input",
+		"refresh: no accessToken (code=500 msg=busy)",
+	}
+	for _, m := range trans {
+		if isPermanentRefreshError(m) {
+			t.Errorf("want transient: %s", m)
+		}
+	}
+}
+
+// A failed rotation logs exactly ONE WARN per failure chain — never ERROR —
+// and forced retries on the same dead credential stay silent.
+func TestRefreshFailureLogsWarnOncePerChain(t *testing.T) {
+	resetRefreshFailState()
+	defer resetRefreshFailState()
+
+	var mu sync.Mutex
+	var logs []map[string]any
+	shared.InjectHost(func(method string, req []byte) ([]byte, error) {
+		if method == "host.log" {
+			var p map[string]any
+			if json.Unmarshal(req, &p) == nil {
+				mu.Lock()
+				logs = append(logs, p)
+				mu.Unlock()
+			}
+		}
+		return shared.OK(map[string]any{})
+	})
+	defer shared.InjectHost(nil)
+
+	fake := &failRefreshCore{}
+	fake.fail.Store(true)
+	prev := core.Dispatch(core.ProviderCodeArts)
+	core.Register(core.ProviderCodeArts, fake)
+	defer core.Register(core.ProviderCodeArts, prev)
+
+	acc := &core.Account{Provider: core.ProviderCodeArts, UID: "u-log",
+		Raw: []byte(`{"uid":"u-log","auth":{"refresh_token":"spent-1"}}`), Opaque: map[string]any{}}
+
+	if got := RefreshCredentialLocked(fake, "idx-log", acc); got != nil {
+		t.Fatalf("failed refresh returned non-nil account: %+v", got)
+	}
+	// Forced retry on the same dead credential must stay silent.
+	if got := ForceRefreshCredentialLocked(fake, "idx-log", acc); got != nil {
+		t.Fatalf("forced failed refresh returned non-nil account: %+v", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logs) != 1 {
+		t.Fatalf("host.log calls = %d, want 1 (one WARN per failure chain): %+v", len(logs), logs)
+	}
+	entry := logs[0]
+	if lvl, _ := entry["level"].(string); lvl != "warn" {
+		t.Fatalf("log level = %q, want warn (ERROR turns red in the host log)", lvl)
+	}
+	if msg, _ := entry["message"].(string); msg != "refresh failed" {
+		t.Fatalf("log message = %q, want refresh failed", msg)
+	}
+	fields, _ := entry["fields"].(map[string]any)
+	if fields == nil {
+		t.Fatalf("missing fields: %+v", entry)
+	}
+	if fields["permanent"] != true || fields["retry_in"] != "never" {
+		t.Fatalf("fields = %+v, want permanent=true retry_in=never", fields)
 	}
 }

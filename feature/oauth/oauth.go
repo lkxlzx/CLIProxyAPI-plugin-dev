@@ -260,7 +260,11 @@ func HandleAuthRefresh(raw []byte) ([]byte, error) {
 	err = c.RefreshToken(acc)
 	refreshLock.Unlock()
 	if err != nil {
-		shared.Log("error", "auth.refresh failed", map[string]any{"auth": lockKey, "err": err.Error()})
+		// Share the per-auth failure classification with the automatic refresh
+		// path: one WARN per failure chain, permanent rejections parked until
+		// the credential changes. Never log ERROR here — the host prints every
+		// plugin ERROR as a red line and retries this endpoint.
+		internal.RecordRefreshFailure(lockKey, acc, err)
 		return shared.UpstreamErr(401, 0, err.Error()), nil
 	}
 	// Host-driven refresh bypassed the failure-backoff gate; clear it so the
@@ -364,6 +368,11 @@ func HandleOAuthPoll(body []byte) internal.ManagementResponse {
 	if result.Status == "success" && result.Account != nil {
 		if err := hostauth.SaveAuth(authNameFor(result.Account), result.Account.Raw); err == nil {
 			resp["saved"] = true
+			// A fresh login is a NEW credential: drop any failure backoff /
+			// permanent rejection parked for the old one so its first request
+			// is not answered from the stale failure state.
+			internal.ClearRefreshFailure(authNameFor(result.Account))
+			internal.ClearRefreshFailure(string(result.Account.Provider) + "|" + result.Account.UID)
 			// Drop any cached credits/info for this account so a re-login of an
 			// existing uid doesn't serve stale data from before this fresh login.
 			internal.Info.Invalidate(result.Account)

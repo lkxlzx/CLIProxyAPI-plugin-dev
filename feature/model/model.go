@@ -25,6 +25,13 @@ import (
 // handler stays bounded regardless of how many accounts are cold.
 const modelWarmBudget = 4 * time.Second
 
+// modelRefreshBudget bounds how long HandleModelsGet waits for an expiring
+// credential's rotation before answering with the catalogue it already has.
+// The rotation keeps running in the background, so a slow token endpoint can
+// no longer hold /plugins/models open past the browser's abort timeout while
+// a fast rotation still completes inline for the warm that follows.
+const modelRefreshBudget = 1500 * time.Millisecond
+
 // HandleModelsGet returns {realms:{cn:{models},intl:{...},codearts:{...}}}.
 // Account-first (mirrors V2): each account's catalogue is fetched WITH its token
 // and filtered by its plan (free accounts drop PRO-only models). The PUBLIC
@@ -110,11 +117,13 @@ func HandleModelsGet() internal.ManagementResponse {
 		// Refresh an expiring short-lived credential BEFORE warming/reading the
 		// catalogue. CodeArts signs model reads with its ~2h STS, so a stale
 		// token made every warm return 401 and the model centre stayed at 0.
-		// Synchronous on purpose (a no-op unless the credential is actually
-		// expiring): the warm kicked below must be signed with the rotated
-		// token, and a concurrent background rotation's Invalidate would discard
-		// that warm's result and leave the cache empty again.
-		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
+		// BOUNDED wait: a fast rotation completes inline (so the warm below is
+		// signed with the rotated token), while a slow/dead token endpoint
+		// returns control after modelRefreshBudget and the rotation finishes in
+		// the background — the handler never blocks long enough for the
+		// browser to abort ("management handler ... context canceled"). A
+		// credential parked by a failed rotation returns nil immediately.
+		if fresh := internal.RefreshCredentialWithin(core.Dispatch(acc.Provider), e.AuthIndex, acc, modelRefreshBudget); fresh != nil {
 			acc = fresh
 		}
 		// Cached catalogue first; a cold/empty entry kicks a background warm and

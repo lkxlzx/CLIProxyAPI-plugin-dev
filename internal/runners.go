@@ -3,6 +3,7 @@ package internal
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -129,6 +130,9 @@ func EnsureFreshCredential(c core.Core, acc *core.Account, authIndex string) *co
 var (
 	refreshAsyncMu       sync.Mutex
 	refreshAsyncInflight = map[string]bool{}
+
+	refreshWaitMu sync.Mutex
+	refreshWait   = map[string]*refreshWaitCall{}
 )
 
 // EnsureFreshCredentialAsync is the NON-BLOCKING counterpart of
@@ -147,6 +151,12 @@ func EnsureFreshCredentialAsync(c core.Core, acc *core.Account, authIndex string
 	key := ResolveAuthIndex(authIndex)
 	if key == "" {
 		key = string(acc.Provider) + "|" + acc.UID
+	}
+	// A failure (or permanent rejection) already recorded for this credential
+	// makes the background rotation a no-op; skip spawning the goroutine on
+	// every 2.5s poll.
+	if active, _ := refreshFailureActive(key, credentialFingerprint(acc), time.Now()); active {
+		return acc
 	}
 	refreshAsyncMu.Lock()
 	if refreshAsyncInflight[key] {
@@ -169,6 +179,81 @@ func EnsureFreshCredentialAsync(c core.Core, acc *core.Account, authIndex string
 		}
 	}()
 	return acc
+}
+
+// RefreshCredentialWithin starts (or joins) a background rotation for acc and
+// waits at most budget for it to finish. It returns the rotated account when
+// the rotation completed successfully within budget, otherwise nil — the
+// rotation keeps running in the background, so the caller answers with the
+// credential it already has and the next poll sees the rotated one.
+//
+// Why this exists: management handlers such as /plugins/models used to call
+// the synchronous RefreshCredentialLocked once per account. A slow token
+// endpoint (or a dead refresh_token that takes the full 30s timeout) held the
+// handler open for seconds; the browser aborted the request and the host
+// logged "management handler ... context canceled". Bounding the wait keeps
+// every management handler responsive while still letting a fast rotation
+// complete inline (so the warm that follows uses the fresh token).
+func RefreshCredentialWithin(c core.Core, authID string, acc *core.Account, budget time.Duration) *core.Account {
+	if c == nil || acc == nil {
+		return nil
+	}
+	rc, ok := c.(core.RefreshableCredential)
+	if !ok || !rc.ExpiresSoon(acc) {
+		return nil
+	}
+	key := strings.TrimSpace(authID)
+	if key == "" {
+		key = string(acc.Provider) + "|" + acc.UID
+	}
+	// A credential already parked by a failed rotation (or permanently
+	// rejected) needs no goroutine: answer immediately so the caller renders
+	// the cached catalogue instead of waiting out the budget.
+	if active, _ := refreshFailureActive(key, credentialFingerprint(acc), time.Now()); active {
+		return nil
+	}
+	refreshWaitMu.Lock()
+	call, inflight := refreshWait[key]
+	if !inflight {
+		call = &refreshWaitCall{done: make(chan struct{})}
+		refreshWait[key] = call
+	}
+	refreshWaitMu.Unlock()
+	if !inflight {
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					shared.Log("error", "credential refresh panic", map[string]any{"auth": key, "panic": fmt.Sprintf("%v", r)})
+				}
+				refreshWaitMu.Lock()
+				delete(refreshWait, key)
+				refreshWaitMu.Unlock()
+				close(call.done)
+			}()
+			call.fresh = RefreshCredentialLocked(c, authID, acc)
+			if call.fresh != nil {
+				Info.Invalidate(call.fresh)
+			}
+		}()
+	}
+	if budget <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-call.done:
+		return call.fresh
+	case <-timer.C:
+		return nil
+	}
+}
+
+// refreshWaitCall is one in-flight bounded refresh shared by all callers that
+// ask for the same auth while it is running.
+type refreshWaitCall struct {
+	done  chan struct{}
+	fresh *core.Account
 }
 
 // RefreshCredentialLocked refreshes acc under the shared per-auth lock. The
@@ -201,9 +286,11 @@ func refreshCredentialLocked(c core.Core, authID string, acc *core.Account, forc
 	// management poll passes e.AuthIndex) an active backoff is answered before
 	// any host RPC (ResolveAuthIndex / auth.get), so polls stay cheap and no
 	// "skipped" log line is emitted — only the original "refresh failed" (with
-	// its retry_in) is logged, once per backoff window.
+	// its retry_in) is logged, once per backoff window. A credential whose
+	// fingerprint changed (re-login / import / manual renew) drops the stale
+	// failure so the new credential is refreshed normally.
 	if !force && authID != "" {
-		if active, _ := refreshFailureActive(authID, time.Now()); active {
+		if active, _ := refreshFailureActive(authID, credentialFingerprint(acc), time.Now()); active {
 			return nil
 		}
 	}
@@ -223,7 +310,7 @@ func refreshCredentialLocked(c core.Core, authID string, acc *core.Account, forc
 	// Checked before the re-read below: a peer's successful rotation clears
 	// the state, so an active backoff means there is nothing fresh to reuse.
 	if !force {
-		if active, _ := refreshFailureActive(lockKey, time.Now()); active {
+		if active, _ := refreshFailureActive(lockKey, credentialFingerprint(acc), time.Now()); active {
 			return nil
 		}
 	}
@@ -240,8 +327,12 @@ func refreshCredentialLocked(c core.Core, authID string, acc *core.Account, forc
 		return acc // already fresh (refreshed by a peer)
 	}
 	if rerr := c.RefreshToken(acc); rerr != nil {
-		backoff := noteRefreshFailure(lockKey, time.Now())
-		shared.Log("error", "refresh failed", map[string]any{"auth": lockKey, "err": rerr.Error(), "retry_in": backoff.String()})
+		// Classify permanent rejections (spent/invalid refresh_token, missing
+		// DPOP material, 4xx from the token endpoint) vs transient failures.
+		// Permanent ones stop automatic retries entirely until the credential
+		// changes; both are logged once at WARN (never ERROR), so a dead
+		// account can no longer flood the host log with red lines.
+		recordRefreshFailure(lockKey, acc, rerr)
 		return nil // real failure — caller must not treat this as success
 	}
 	clearRefreshFailure(lockKey)
@@ -280,11 +371,19 @@ func refreshCredentialLocked(c core.Core, authID string, acc *core.Account, forc
 const (
 	refreshFailBase = 30 * time.Second
 	refreshFailMax  = 10 * time.Minute
+	// refreshPermanentBackoff parks a credential the token endpoint rejected
+	// for good (spent/invalid refresh_token, missing DPOP material, 4xx) until
+	// the credential itself changes — re-login / import / manual renew produce
+	// a new fingerprint and drop the entry. A concrete duration keeps retry_in
+	// printable without pretending the retry will happen.
+	refreshPermanentBackoff = 365 * 24 * time.Hour
 )
 
 type refreshFailEntry struct {
-	fails int
-	until time.Time
+	fails       int
+	until       time.Time
+	fingerprint string
+	permanent   bool
 }
 
 var (
@@ -292,11 +391,73 @@ var (
 	refreshFails  = map[string]refreshFailEntry{}
 )
 
+// credentialFingerprint derives a short stable id for the TOKEN MATERIAL of
+// acc (UID + provider-specific opaque tokens + the token-bearing fields of the
+// raw document). The failure backoff is keyed by auth_index; binding it to
+// the fingerprint lets a re-login, import or manual renew invalidate the
+// stale backoff automatically (the token material changed), while unrelated
+// edits to the same document (check-in history, quota, note) keep the
+// backoff in force — otherwise every check-in write would re-arm the retry
+// loop this backoff exists to stop.
+func credentialFingerprint(acc *core.Account) string {
+	if acc == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(strconv.Quote(acc.UID))
+	if len(acc.Opaque) > 0 {
+		if raw, err := json.Marshal(acc.Opaque); err == nil {
+			b.WriteByte('|')
+			b.Write(raw)
+		}
+	}
+	if len(acc.Raw) > 0 {
+		var doc map[string]json.RawMessage
+		if json.Unmarshal(acc.Raw, &doc) == nil {
+			tokens := map[string]json.RawMessage{}
+			for k := range credentialFieldKeys {
+				if v, ok := doc[k]; ok {
+					tokens[k] = v
+				}
+			}
+			if auth, ok := doc["auth"]; ok {
+				var am map[string]json.RawMessage
+				if json.Unmarshal(auth, &am) == nil {
+					for k := range credentialFieldKeys {
+						if v, ok := am[k]; ok {
+							tokens["auth."+k] = v
+						}
+					}
+				}
+			}
+			if len(tokens) > 0 {
+				// json.Marshal sorts map keys, so the encoding is deterministic.
+				if raw, err := json.Marshal(tokens); err == nil {
+					b.WriteByte('|')
+					b.Write(raw)
+				}
+			}
+		}
+	}
+	sum := shared.Sha256Hex([]byte(b.String()))
+	if len(sum) > 16 {
+		sum = sum[:16]
+	}
+	return sum
+}
+
 // refreshFailureActive reports whether lockKey is still inside its failure
-// backoff window and how long remains.
-func refreshFailureActive(lockKey string, now time.Time) (bool, time.Duration) {
+// backoff window and how long remains. An entry recorded for a DIFFERENT
+// credential fingerprint is dropped: the account was re-logged-in / renewed
+// since the failure, so the new credential must be refreshed immediately.
+func refreshFailureActive(lockKey, fingerprint string, now time.Time) (bool, time.Duration) {
 	refreshFailMu.Lock()
 	e, ok := refreshFails[lockKey]
+	if ok && fingerprint != "" && e.fingerprint != "" && e.fingerprint != fingerprint {
+		delete(refreshFails, lockKey)
+		refreshFailMu.Unlock()
+		return false, 0
+	}
 	refreshFailMu.Unlock()
 	if !ok || !now.Before(e.until) {
 		return false, 0
@@ -304,9 +465,10 @@ func refreshFailureActive(lockKey string, now time.Time) (bool, time.Duration) {
 	return true, e.until.Sub(now)
 }
 
-// noteRefreshFailure records a failed rotation and returns the backoff applied:
-// 30s, 60s, 2m, 4m, 8m, then 10m cap.
-func noteRefreshFailure(lockKey string, now time.Time) time.Duration {
+// noteRefreshFailure records a transient failed rotation and returns the
+// backoff applied (30s, 60s, 2m, 4m, 8m, then 10m cap) plus whether this is
+// the FIRST failure of the chain (the only one that gets logged).
+func noteRefreshFailure(lockKey, fingerprint string, now time.Time) (time.Duration, bool) {
 	refreshFailMu.Lock()
 	defer refreshFailMu.Unlock()
 	if len(refreshFails) > 512 {
@@ -318,13 +480,115 @@ func noteRefreshFailure(lockKey string, now time.Time) time.Duration {
 	}
 	e := refreshFails[lockKey]
 	e.fails++
+	e.fingerprint = fingerprint
+	e.permanent = false
 	d := refreshFailBase << min(e.fails-1, 5)
 	if d > refreshFailMax || d <= 0 {
 		d = refreshFailMax
 	}
 	e.until = now.Add(d)
 	refreshFails[lockKey] = e
-	return d
+	return d, e.fails == 1
+}
+
+// noteRefreshPermanentFailure parks lockKey for good. It reports whether the
+// transition into the permanent state should be logged (first failure, or a
+// transient chain that just turned permanent) — repeated forced attempts on
+// the same dead credential stay silent.
+func noteRefreshPermanentFailure(lockKey, fingerprint string, now time.Time) (time.Duration, bool) {
+	refreshFailMu.Lock()
+	defer refreshFailMu.Unlock()
+	e := refreshFails[lockKey]
+	wasPermanent := e.permanent && e.fingerprint == fingerprint
+	e.fails++
+	e.fingerprint = fingerprint
+	e.permanent = true
+	e.until = now.Add(refreshPermanentBackoff)
+	refreshFails[lockKey] = e
+	return refreshPermanentBackoff, !wasPermanent
+}
+
+// permanentRefreshMarkers classify a refresh error as unrecoverable without a
+// new credential: the single-use refresh_token was already spent or revoked
+// (invalid_grant / expiredRefreshToken / token used), the DPOP material is
+// missing, or the token endpoint answered 4xx. Transport errors, timeouts,
+// 429 and 5xx are NOT listed and keep the exponential retry ladder.
+var permanentRefreshMarkers = []string{
+	"invalid_grant",
+	"expiredrefreshtoken",
+	"refresh token expired",
+	"refresh_token expired",
+	"token used",
+	"already used",
+	"invaliddpopheader",
+	"invalid_dpop",
+	"invalid dpop",
+	"no refresh_token",
+	"no refresh token",
+	"invalid refresh",
+	"invalid_token",
+	"http 400",
+	"http 401",
+}
+
+func isPermanentRefreshError(msg string) bool {
+	m := strings.ToLower(msg)
+	for _, marker := range permanentRefreshMarkers {
+		if strings.Contains(m, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// recordRefreshFailure classifies a failed rotation, updates the per-auth
+// backoff and emits ONE WARN line per failure chain — never an ERROR.
+//
+// Why WARN and why once: every shared.Log("error", ...) becomes a red ERROR
+// line in the host log (host_callbacks.go), and a dead account used to print
+// "refresh failed" once per backoff window forever. The chain is logged when
+// it starts (and again only if a transient chain turns permanent); later
+// attempts inside the window are silent, and a permanent rejection stops
+// automatic retries until the credential changes.
+func recordRefreshFailure(lockKey string, acc *core.Account, err error) {
+	if err == nil {
+		return
+	}
+	fp := credentialFingerprint(acc)
+	now := time.Now()
+	msg := err.Error()
+	permanent := isPermanentRefreshError(msg)
+	var (
+		backoff time.Duration
+		emit    bool
+	)
+	if permanent {
+		backoff, emit = noteRefreshPermanentFailure(lockKey, fp, now)
+	} else {
+		backoff, emit = noteRefreshFailure(lockKey, fp, now)
+	}
+	if !emit {
+		return
+	}
+	fields := map[string]any{
+		"auth": lockKey,
+		"err":  shared.Truncate(shared.RedactSecrets(msg), 200),
+	}
+	if permanent {
+		fields["permanent"] = true
+		fields["retry_in"] = "never"
+	} else {
+		fields["retry_in"] = backoff.String()
+	}
+	shared.Log("warn", "refresh failed", fields)
+}
+
+// RecordRefreshFailure records a failed rotation performed outside
+// refreshCredentialLocked (host-driven auth.refresh) so it shares the same
+// classification, backoff and single-WARN logging instead of emitting its own
+// ERROR line on every host retry.
+func RecordRefreshFailure(lockKey string, acc *core.Account, err error) {
+	recordRefreshFailure(lockKey, acc, err)
 }
 
 // clearRefreshFailure drops the backoff state after a successful rotation.
