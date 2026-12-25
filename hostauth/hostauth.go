@@ -1,9 +1,14 @@
 package hostauth
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 
@@ -48,7 +53,32 @@ type HostAuthGetResp struct {
 }
 
 // ListAuthFiles returns ALL auth files (no provider filter; callers filter).
+//
+// The host's plugin-facing host.auth.list RPC can lag behind the auth
+// directory: a credential saved to disk by this plugin (OAuth login / import)
+// shows up immediately in host credential management and on disk, while
+// host.auth.list may still be served from a manager snapshot that has not
+// picked the new file up yet (or never does until the host reloads). The
+// plugin's account list then stays one account behind — e.g. host shows 5
+// CodeArts credentials while the WorkBuddy panel shows 4, with tab counts and
+// list both stale. Reconcile the RPC list against the auth directory: every
+// *.json credential file the host list omits is appended with the same
+// deterministic auth_index the host derives for it (sha256 of
+// "<type>:<abs path>", first 8 bytes), so the account appears at once and
+// keeps its identity when the host manager catches up.
 func ListAuthFiles() ([]HostAuthEntry, error) {
+	files, err := listAuthFilesRPC()
+	if err != nil {
+		if merged, ok := mergeAuthDirEntries(nil); ok && len(merged) > 0 {
+			return merged, nil
+		}
+		return nil, err
+	}
+	merged, _ := mergeAuthDirEntries(files)
+	return merged, nil
+}
+
+func listAuthFilesRPC() ([]HostAuthEntry, error) {
 	raw, err := shared.HostCall("host.auth.list", nil)
 	if err != nil {
 		return nil, err
@@ -62,20 +92,271 @@ func ListAuthFiles() ([]HostAuthEntry, error) {
 	return resp.Files, nil
 }
 
+// diskAuthRef locates an auth file that exists on disk but is missing from the
+// host RPC list. GetAuth serves it straight from the file (no host RPC, so a
+// host that rejects unknown auth_index never logs a failed callback).
+type diskAuthRef struct {
+	name string
+	path string
+}
+
+var (
+	diskOnlyMu    sync.Mutex
+	diskOnlyAuths = map[string]diskAuthRef{}
+)
+
+func rememberDiskOnlyAuth(entry HostAuthEntry) {
+	if entry.AuthIndex == "" {
+		return
+	}
+	diskOnlyMu.Lock()
+	diskOnlyAuths[strings.ToLower(entry.AuthIndex)] = diskAuthRef{name: entry.Name, path: entry.Path}
+	diskOnlyMu.Unlock()
+}
+
+func forgetDiskOnlyAuth(authIndex string) {
+	diskOnlyMu.Lock()
+	delete(diskOnlyAuths, strings.ToLower(strings.TrimSpace(authIndex)))
+	diskOnlyMu.Unlock()
+}
+
+func lookupDiskOnlyAuth(authIndex string) (diskAuthRef, bool) {
+	diskOnlyMu.Lock()
+	ref, ok := diskOnlyAuths[strings.ToLower(strings.TrimSpace(authIndex))]
+	diskOnlyMu.Unlock()
+	return ref, ok
+}
+
+// mergeAuthDirEntries appends credential files present in the auth directory
+// but missing from the host RPC list. Returns (entries, scanned). When the
+// directory cannot be resolved/read the original list is returned untouched.
+func mergeAuthDirEntries(files []HostAuthEntry) ([]HostAuthEntry, bool) {
+	dir := authDirFromEntries(files)
+	if dir == "" {
+		return files, false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return files, false
+	}
+	known := make(map[string]struct{}, len(files))
+	for _, e := range files {
+		if p := strings.TrimSpace(e.Path); p != "" {
+			known[strings.ToLower(filepath.Base(p))] = struct{}{}
+			continue
+		}
+		if n := strings.TrimSpace(e.Name); n != "" {
+			known[strings.ToLower(filepath.Base(n))] = struct{}{}
+		}
+	}
+	out := make([]HostAuthEntry, 0, len(files))
+	out = append(out, files...)
+	added := false
+	// Rebuild the disk-only index each pass so files the host has caught up
+	// with drop back to the normal host RPC path.
+	nextDiskOnly := make(map[string]diskAuthRef)
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if !strings.HasSuffix(strings.ToLower(name), ".json") {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, ok := known[key]; ok {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		entry, ok := authEntryFromDisk(full, name)
+		if !ok {
+			continue
+		}
+		out = append(out, entry)
+		known[key] = struct{}{}
+		if entry.AuthIndex != "" {
+			nextDiskOnly[strings.ToLower(entry.AuthIndex)] = diskAuthRef{name: entry.Name, path: full}
+		}
+		added = true
+	}
+	diskOnlyMu.Lock()
+	diskOnlyAuths = nextDiskOnly
+	diskOnlyMu.Unlock()
+	if added {
+		sort.SliceStable(out, func(i, j int) bool {
+			return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+		})
+	}
+	return out, true
+}
+
+// authEntryFromDisk builds a host-style auth entry from a credential file on
+// disk. Only files that look like a credential for a known provider are
+// accepted (stray JSON in the auth dir is ignored).
+func authEntryFromDisk(full, name string) (HostAuthEntry, bool) {
+	data, err := os.ReadFile(full)
+	if err != nil || len(data) == 0 {
+		return HostAuthEntry{}, false
+	}
+	var doc map[string]any
+	if json.Unmarshal(data, &doc) != nil {
+		return HostAuthEntry{}, false
+	}
+	strField := func(k string) string {
+		if v, ok := doc[k].(string); ok {
+			return strings.TrimSpace(v)
+		}
+		return ""
+	}
+	typ := strField("type")
+	prov := providerFromRawFields(typ, strField("provider"), strField("oauth_provider"))
+	if prov == "" {
+		// Filename hint: this plugin names OAuth files "<provider>-<uid>.json".
+		if strings.Contains(strings.ToLower(name), "codearts") {
+			prov = "codearts"
+		}
+	}
+	if prov == "" {
+		return HostAuthEntry{}, false
+	}
+	label := strField("label")
+	if label == "" {
+		label = strField("email")
+	}
+	disabled := shared.Truthy(doc["disabled"])
+	status := "active"
+	if disabled {
+		status = "disabled"
+	}
+	// Mirror the host's stable auth_index derivation: seed is
+	// "<auth type>:<abs cleaned path>", first 8 bytes of SHA-256 in hex.
+	// The host's auth.Metadata["type"] for plugin-parsed credentials is the
+	// provider string, hence prov is used as the type component.
+	index := stableAuthIndex(prov + ":" + absCleanPath(full))
+	return HostAuthEntry{
+		ID:        hostStyleAuthID(name),
+		AuthIndex: index,
+		Name:      name,
+		Type:      prov,
+		Provider:  prov,
+		Label:     label,
+		Status:    status,
+		Disabled:  disabled,
+		Path:      full,
+		Note:      strField("note"),
+	}, true
+}
+
+func providerFromRawFields(typeVal, providerVal, oauthVal string) string {
+	fields := []string{providerVal, oauthVal, typeVal}
+	for _, v := range fields {
+		if strings.Contains(strings.ToLower(strings.TrimSpace(v)), "codearts") {
+			return "codearts"
+		}
+	}
+	for _, v := range fields {
+		if strings.EqualFold(strings.TrimSpace(v), "workbuddy-cn") {
+			return "workbuddy-cn"
+		}
+	}
+	for _, v := range fields {
+		if strings.EqualFold(strings.TrimSpace(v), "workbuddy") {
+			return "workbuddy"
+		}
+	}
+	return ""
+}
+
+func hostStyleAuthID(name string) string {
+	id := filepath.ToSlash(filepath.Clean(filepath.Base(name)))
+	if runtime.GOOS == "windows" {
+		id = strings.ToLower(id)
+	}
+	return id
+}
+
+func absCleanPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil && abs != "" {
+		path = abs
+	}
+	return filepath.Clean(path)
+}
+
+func stableAuthIndex(seed string) string {
+	seed = strings.TrimSpace(seed)
+	if seed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(seed))
+	return hex.EncodeToString(sum[:8])
+}
+
 // GetAuth reads one auth file by index.
 func GetAuth(authIndex string) (raw []byte, resp HostAuthGetResp, err error) {
 	authIndex = strings.TrimSpace(authIndex)
 	if authIndex == "" {
 		return nil, resp, fmt.Errorf("auth_index required")
 	}
+	// Disk-only credentials (newly saved, host list lagging) are served
+	// straight from their file; no host RPC so nothing fails/logs upstream.
+	if ref, ok := lookupDiskOnlyAuth(authIndex); ok {
+		if data, rerr := os.ReadFile(ref.path); rerr == nil && len(data) > 0 {
+			return data, HostAuthGetResp{AuthIndex: authIndex, Name: ref.name, Path: ref.path, JSON: data}, nil
+		}
+		forgetDiskOnlyAuth(authIndex)
+	}
 	out, err := shared.HostCall("host.auth.get", shared.MustJSON(map[string]string{"auth_index": authIndex}))
+	if err == nil {
+		if derr := shared.DecodeResult(out, &resp); derr != nil {
+			err = fmt.Errorf("host.auth.get: %w", derr)
+		} else if len(resp.JSON) > 0 {
+			return resp.JSON, resp, nil
+		}
+	}
+	// Host RPC failed or returned no document: fall back to scanning the auth
+	// directory (the credential may exist only on disk).
+	if data, diskResp, ok := getAuthFromDisk(authIndex); ok {
+		return data, diskResp, nil
+	}
 	if err != nil {
 		return nil, resp, err
 	}
-	if err := shared.DecodeResult(out, &resp); err != nil {
-		return nil, resp, fmt.Errorf("host.auth.get: %w", err)
-	}
 	return resp.JSON, resp, nil
+}
+
+func getAuthFromDisk(authIndex string) ([]byte, HostAuthGetResp, bool) {
+	dir := authDirFromEntries(nil)
+	if dir == "" {
+		return nil, HostAuthGetResp{}, false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, HostAuthGetResp{}, false
+	}
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if !strings.HasSuffix(strings.ToLower(name), ".json") {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		entry, ok := authEntryFromDisk(full, name)
+		if !ok {
+			continue
+		}
+		if !strings.EqualFold(entry.AuthIndex, authIndex) && !strings.EqualFold(entry.Name, authIndex) && !strings.EqualFold(entry.ID, authIndex) {
+			continue
+		}
+		data, rerr := os.ReadFile(full)
+		if rerr != nil || len(data) == 0 {
+			continue
+		}
+		rememberDiskOnlyAuth(entry)
+		return data, HostAuthGetResp{AuthIndex: entry.AuthIndex, Name: entry.Name, Path: full, JSON: data}, true
+	}
+	return nil, HostAuthGetResp{}, false
 }
 
 // AuthDir returns the directory of the first auth file (for sidecar state),
@@ -85,21 +366,34 @@ var (
 	authDirCached string
 )
 
-func AuthDir() string {
-	authDirMu.Lock()
-	defer authDirMu.Unlock()
-	if authDirCached != "" {
-		return authDirCached
-	}
-	if files, err := ListAuthFiles(); err == nil {
-		for _, f := range files {
-			if strings.TrimSpace(f.Path) != "" {
-				authDirCached = filepath.Dir(f.Path)
-				return authDirCached
+func authDirFromEntries(entries []HostAuthEntry) string {
+	for _, e := range entries {
+		if p := strings.TrimSpace(e.Path); p != "" {
+			dir := filepath.Dir(p)
+			if dir != "" && dir != "." {
+				authDirMu.Lock()
+				if authDirCached == "" {
+					authDirCached = dir
+				}
+				authDirMu.Unlock()
+				return dir
 			}
 		}
 	}
-	return ""
+	authDirMu.Lock()
+	defer authDirMu.Unlock()
+	return authDirCached
+}
+
+func AuthDir() string {
+	if dir := authDirFromEntries(nil); dir != "" {
+		return dir
+	}
+	files, err := listAuthFilesRPC()
+	if err != nil {
+		return ""
+	}
+	return authDirFromEntries(files)
 }
 
 // SaveAuth writes one auth file.
