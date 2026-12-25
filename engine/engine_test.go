@@ -121,7 +121,7 @@ func TestOpenStreamFirstEventFast(t *testing.T) {
 		fl := w.(http.Flusher)
 		_, _ = w.Write([]byte("data: ev1\n\n"))
 		fl.Flush()
-		time.Sleep(300 * time.Millisecond) // slow tail
+		time.Sleep(1 * time.Second) // slow tail
 		_, _ = w.Write([]byte("data: ev2\n\n"))
 		fl.Flush()
 	}))
@@ -140,7 +140,10 @@ func TestOpenStreamFirstEventFast(t *testing.T) {
 	if string(ev) != "ev1" {
 		t.Fatalf("first event=%q", ev)
 	}
-	if took := time.Since(start); took > 200*time.Millisecond {
+	// The slow tail is 1s, so a streaming implementation returns the first
+	// event in a few ms while a buffering one takes >=1s. 500ms leaves ample
+	// room for -race/CI scheduling jitter (200ms was flaky at ~225ms).
+	if took := time.Since(start); took > 500*time.Millisecond {
 		t.Fatalf("first event not fast: %v", took)
 	}
 }
