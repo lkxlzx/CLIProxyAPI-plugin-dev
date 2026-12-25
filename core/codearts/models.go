@@ -12,6 +12,7 @@ package codearts
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -48,6 +49,17 @@ func (Core) FetchModels(acc *core.Account, do core.ModelDo) ([]core.ModelInfo, e
 	}
 	byID := map[string]*core.ModelInfo{}
 	order := []string{}
+	// Every source is best-effort (one failing source must not drop the others),
+	// but the FIRST failure is remembered: when all sources fail the caller must
+	// get the real reason (e.g. upstream HTTP 401 on an expired STS) instead of a
+	// silent empty catalogue with a nil error — that nil is what surfaced as
+	// "无法获取模型列表: nil" and cached an empty model centre for 5–10 minutes.
+	var firstErr error
+	note := func(e error) {
+		if e != nil && firstErr == nil {
+			firstErr = e
+		}
+	}
 	add := func(id, name, desc string, ctx, maxOut int, credits string, supportsImg, imgKnown, benefit bool) {
 		id = strings.TrimSpace(id)
 		if id == "" {
@@ -87,7 +99,9 @@ func (Core) FetchModels(acc *core.Account, do core.ModelDo) ([]core.ModelInfo, e
 	}
 
 	// 1) builtin
-	if body, e := do(getSpec(acc, t, snapHost+epModelBuiltin, "PromptCenter")); e == nil {
+	if body, e := do(getSpec(acc, t, snapHost+epModelBuiltin, "PromptCenter")); e != nil {
+		note(e)
+	} else {
 		var data map[string]any
 		if json.Unmarshal(body, &data) == nil {
 			for _, it := range asSlice(data["builtinModels"]) {
@@ -102,9 +116,13 @@ func (Core) FetchModels(acc *core.Account, do core.ModelDo) ([]core.ModelInfo, e
 	}
 
 	// 2) agent-center: list agents → pick primary → detail → models
-	if agentID := pickAgentID(acc, t, do); agentID != "" {
+	agentID, aerr := pickAgentID(acc, t, do)
+	note(aerr)
+	if agentID != "" {
 		detailURL := snapHost + epAgentDetail + "?" + url.Values{"agent_id": {agentID}}.Encode()
-		if body, e := do(getSpec(acc, t, detailURL, "AgentCenter")); e == nil {
+		if body, e := do(getSpec(acc, t, detailURL, "AgentCenter")); e != nil {
+			note(e)
+		} else {
 			var detail map[string]any
 			if json.Unmarshal(body, &detail) == nil {
 				gpts := asMap(detail["gpts"])
@@ -140,7 +158,9 @@ func (Core) FetchModels(acc *core.Account, do core.ModelDo) ([]core.ModelInfo, e
 
 	// 3) benefit: claim then read config models (limited-time free)
 	claimBenefit(acc, t, do)
-	if body, e := do(getSpec(acc, t, benefitHost+epBenefitConfig, "")); e == nil {
+	if body, e := do(getSpec(acc, t, benefitHost+epBenefitConfig, "")); e != nil {
+		note(e)
+	} else {
 		var data map[string]any
 		if json.Unmarshal(body, &data) == nil {
 			result := asMap(data["result"])
@@ -159,9 +179,13 @@ func (Core) FetchModels(acc *core.Account, do core.ModelDo) ([]core.ModelInfo, e
 	for _, id := range order {
 		out = append(out, *byID[strings.ToLower(id)])
 	}
-	// No fabricated seed fallback: if every upstream source failed, return what
-	// we actually got (possibly empty) rather than inventing model ids that the
-	// provider does not serve (which would create routes that 404 upstream).
+	// No fabricated seed fallback: if every upstream source failed, return the
+	// real error rather than inventing model ids (which would create routes
+	// that 404 upstream) OR returning (empty, nil) — the latter let the caller
+	// cache an empty catalogue and report "无法获取模型列表: nil".
+	if len(out) == 0 && firstErr != nil {
+		return nil, fmt.Errorf("codearts models: %w", firstErr)
+	}
 	return out, nil
 }
 
@@ -175,18 +199,20 @@ func knownCodeArtsVision(id string) bool {
 	return false
 }
 
-// pickAgentID lists agents and returns the primary CodeAgent's id.
-func pickAgentID(acc *core.Account, t credTokens, do core.ModelDo) string {
+// pickAgentID lists agents and returns the primary CodeAgent's id. A transport
+// or HTTP failure is returned (not swallowed) so FetchModels can report why the
+// agent-center source contributed nothing.
+func pickAgentID(acc *core.Account, t credTokens, do core.ModelDo) (string, error) {
 	listURL := snapHost + epAgentList + "?" + url.Values{
 		"offset": {"0"}, "limit": {"100"},
 	}.Encode()
 	body, e := do(getSpec(acc, t, listURL, "AgentCenter"))
 	if e != nil {
-		return ""
+		return "", e
 	}
 	var data map[string]any
 	if json.Unmarshal(body, &data) != nil {
-		return ""
+		return "", fmt.Errorf("codearts agents: invalid response")
 	}
 	agents := asSlice(data["agents"])
 	fallback := ""
@@ -197,10 +223,10 @@ func pickAgentID(acc *core.Account, t credTokens, do core.ModelDo) string {
 		}
 		alias := asMap(m["alias"])
 		if shared.Str(m["agent_name"]) == "CodeAgent" && shared.Str(alias["alias_zh_cn"]) == "智能体" && shared.Truthy(m["show_in_ide"]) {
-			return shared.Str(m["agent_id"])
+			return shared.Str(m["agent_id"]), nil
 		}
 	}
-	return fallback
+	return fallback, nil
 }
 
 // claimBenefit triggers the benefit claim (best-effort; already-claimed is fine).

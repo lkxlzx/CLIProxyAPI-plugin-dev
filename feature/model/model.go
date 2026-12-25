@@ -98,6 +98,12 @@ func HandleModelsGet() internal.ManagementResponse {
 		}
 		// NON-BLOCKING: cached models or a background warm; never a cold 30s
 		// upstream fetch inside the management handler.
+		//
+		// Kick an expiring short-lived credential's refresh first: CodeArts model
+		// reads are STS-signed, so a stale token made every warm return 401 and
+		// the model centre stayed at 0 models. The async path only schedules the
+		// rotation; the infoengine pre-fetch hook reuses the rotated credential.
+		internal.EnsureFreshCredentialAsync(core.Dispatch(acc.Provider), acc, e.AuthIndex)
 		models := internal.Info.GetCachedModels(acc)
 		if len(models) == 0 {
 			internal.RefreshModelsAsync(acc)
@@ -768,6 +774,10 @@ func HandleModelForAuth(raw []byte) ([]byte, error) {
 	if err != nil {
 		return shared.OK(modelResponse{Provider: string(prov)})
 	}
+	// Refresh an expiring short-lived credential before the catalogue read:
+	// CodeArts signs /v1/model/builtin with its STS token, so a stale token
+	// returned HTTP 401 and this endpoint answered with an empty model list.
+	acc = internal.EnsureFreshCredentialByAccount(acc)
 	models := fetchModelsViaEngine(core.Dispatch(prov), acc)
 	// No fabricated fallback: if the live fetch fails, return only what we got
 	// (possibly empty) rather than inventing placeholder ids. No ProOnly filtering:

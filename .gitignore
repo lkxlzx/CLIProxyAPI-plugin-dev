@@ -43,3 +43,6 @@ Thumbs.db
 # Local capture / analysis scratch — never commit (contains live tokens,
 # account ids and full request bodies).
 cap/
+
+# Workspace-local agent memory / session state — never commit
+.workbuddy/

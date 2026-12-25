@@ -108,6 +108,16 @@ func HandleAccountTest(body []byte) internal.ManagementResponse {
 		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
 	}
 	internal.RecordAccountCheck(e.AuthIndex)
+	c := core.Dispatch(sa.Provider)
+	// Refresh an expiring short-lived credential BEFORE fetching the catalogue:
+	// CodeArts model reads are signed with the STS token, so a stale token made
+	// GetModels return an empty list and the test reported "无法获取模型列表: nil"
+	// while check-in (which refreshes first) kept working.
+	if rc, ok := c.(core.RefreshableCredential); ok && rc.ExpiresSoon(sa) {
+		if fresh := internal.RefreshCredentialLocked(c, e.AuthIndex, sa); fresh != nil {
+			sa = fresh
+		}
+	}
 	ctx, cancel := internal.ReqCtx()
 	defer cancel()
 
@@ -117,13 +127,6 @@ func HandleAccountTest(body []byte) internal.ManagementResponse {
 			"message": "无法获取模型列表: " + shared.Truncate(errStr(merr), 200)})
 	}
 	model := pickCheapestModel(models)
-
-	c := core.Dispatch(sa.Provider)
-	if rc, ok := c.(core.RefreshableCredential); ok && rc.ExpiresSoon(sa) {
-		if fresh := internal.RefreshCredentialLocked(c, e.AuthIndex, sa); fresh != nil {
-			sa = fresh
-		}
-	}
 
 	question := internal.RandomTestMessage()
 	chatBody := []byte(`{"messages":[{"role":"user","content":"` + question + `"}],"max_tokens":256}`)

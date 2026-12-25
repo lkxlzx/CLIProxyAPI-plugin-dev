@@ -42,6 +42,43 @@ const (
 // infoengine). nil => treat everything as active (default real-time behavior).
 var ActiveFunc func(p core.Provider, uid string) bool
 
+// CredentialFreshFunc, when set, is called before an account-scoped fetch
+// (credits / info / models). It returns a refreshed account when the provider's
+// short-lived credential is expired or expiring, otherwise the input account.
+//
+// Injected by internal (EnsureFreshCredentialByAccount) so infoengine stays
+// free of host/refresh dependencies; nil means no refresh. Without it, CodeArts
+// model fetches signed with a stale 2h STS return HTTP 401: the multi-source
+// catalogue swallowed every error, returned (empty, nil), and the model centre
+// stayed at 0 models until the next successful check-in rotated the token.
+var (
+	credFreshMu         sync.RWMutex
+	CredentialFreshFunc func(acc *core.Account) *core.Account
+)
+
+// SetCredentialFreshFunc installs the pre-fetch credential refresh hook.
+func SetCredentialFreshFunc(fn func(acc *core.Account) *core.Account) {
+	credFreshMu.Lock()
+	CredentialFreshFunc = fn
+	credFreshMu.Unlock()
+}
+
+func freshCredential(acc *core.Account) *core.Account {
+	if acc == nil {
+		return nil
+	}
+	credFreshMu.RLock()
+	fn := CredentialFreshFunc
+	credFreshMu.RUnlock()
+	if fn == nil {
+		return acc
+	}
+	if fresh := fn(acc); fresh != nil {
+		return fresh
+	}
+	return acc
+}
+
 // CreditLastGoodStore is the pluggable persistence hook for the last valid
 // credit snapshot per account. Injected by internal at init so infoengine stays
 // dependency-free (internal imports infoengine, not vice versa). It lets a
@@ -759,6 +796,7 @@ func isCreditKey(k string) bool { return strings.HasPrefix(k, "credits|") }
 // --- fetchers: load spec (core) → engine → parse (core) ---
 
 func (ie *InfoEngine) fetchCredits(ctx context.Context, c core.Core, acc *core.Account) (any, error) {
+	acc = freshCredential(acc)
 	// Providers with a multi-source credit model (e.g. WorkBuddy CN: summary +
 	// paid/free packages, or an enterprise usage endpoint) assemble it
 	// themselves via the engine callback; others use the single spec/parse pair.
@@ -791,6 +829,7 @@ func (ie *InfoEngine) fetchCredits(ctx context.Context, c core.Core, acc *core.A
 }
 
 func (ie *InfoEngine) fetchAccountInfo(ctx context.Context, c core.Core, acc *core.Account) (any, error) {
+	acc = freshCredential(acc)
 	spec, err := c.SpecAccountInfo(acc)
 	if err != nil {
 		return nil, err
@@ -806,6 +845,7 @@ func (ie *InfoEngine) fetchAccountInfo(ctx context.Context, c core.Core, acc *co
 }
 
 func (ie *InfoEngine) fetchModels(ctx context.Context, c core.Core, acc *core.Account) (any, error) {
+	acc = freshCredential(acc)
 	// Providers with a multi-source catalogue (e.g. CodeArts) assemble it
 	// themselves via the engine callback; others use the single spec/parse pair.
 	if mmf, ok := c.(core.MultiModelFetcher); ok {
@@ -819,7 +859,17 @@ func (ie *InfoEngine) fetchModels(ctx context.Context, c core.Core, acc *core.Ac
 			}
 			return body, nil
 		}
-		return mmf.FetchModels(acc, do)
+		models, err := mmf.FetchModels(acc, do)
+		if err != nil {
+			return nil, err
+		}
+		if len(models) == 0 {
+			// An empty catalogue is not a usable result: caching it would blank
+			// the model centre for the whole TTL. Treat it as a failure so the
+			// last-good catalogue is kept and the next poll retries.
+			return nil, fmt.Errorf("infoengine: empty model catalogue")
+		}
+		return models, nil
 	}
 	spec, err := c.SpecModels(acc)
 	if err != nil {
@@ -832,7 +882,14 @@ func (ie *InfoEngine) fetchModels(ctx context.Context, c core.Core, acc *core.Ac
 	if status >= 400 {
 		return nil, &upstreamStatusError{"models", status}
 	}
-	return c.ParseModels(body)
+	models, err := c.ParseModels(body)
+	if err != nil {
+		return nil, err
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("infoengine: empty model catalogue")
+	}
+	return models, nil
 }
 
 // upstreamStatusError reports a non-2xx upstream response so the relay never
