@@ -1064,30 +1064,21 @@ const (
 	stsMinRotateGap = 20 * time.Minute
 	stsRetryBase    = 2 * time.Minute
 	stsRetryMax     = 30 * time.Minute
-	// stsHeartbeatInterval: force-refresh each account's short-lived STS once an
-	// hour even while it is still valid. The CodeArts STS lives ~2h; a 1h
-	// heartbeat keeps a full hour of validity in reserve, so the token never
-	// drifts into its expiry window and signed reads (model catalogue, test,
-	// activity) never see a stale credential.
-	stsHeartbeatInterval = time.Hour
 )
 
 var (
 	stsRefreshMu     sync.Mutex
 	stsRefreshNext   = map[string]time.Time{} // earliest next attempt
 	stsRefreshFailed = map[string]int{}       // consecutive failure count
-	stsHeartbeatAt   = map[string]time.Time{} // last successful STS rotation per auth
 )
 
-// runSTSRefreshTick keeps short-lived access tokens (CodeArts STS ~2h) valid in
-// the BACKGROUND so the request path never pays a synchronous refresh cost.
-// Two triggers:
-//   - expiring: the token entered its lead window (ExpiresSoon)
-//   - heartbeat: stsHeartbeatInterval (1h) elapsed since the last successful
-//     rotation, so a valid token is still rotated before it can go stale
-//
-// Refresh is persisted (refresh_token is single-use, must be written back) and
-// serialized by the shared per-auth lock.
+// runSTSRefreshTick pre-warms short-lived access tokens (CodeArts STS ~2h) in
+// the BACKGROUND so the request path never pays a synchronous refresh cost. Only
+// tokens already in their lead window are touched; refresh is persisted
+// (refresh_token is single-use, must be written back) and serialized by the
+// shared per-auth lock. Accounts serving traffic are additionally rotated by the
+// event-driven request-hit refresh (internal.refreshCredentialOnHit); this tick
+// is the fallback for accounts with no traffic.
 func runSTSRefreshTick(now time.Time) {
 	files, err := hostauth.ListAuthFiles()
 	if err != nil {
@@ -1104,7 +1095,6 @@ func runSTSRefreshTick(now time.Time) {
 		if _, ok := live[k]; !ok {
 			delete(stsRefreshNext, k)
 			delete(stsRefreshFailed, k)
-			delete(stsHeartbeatAt, k)
 		}
 	}
 	stsRefreshMu.Unlock()
@@ -1118,38 +1108,18 @@ func runSTSRefreshTick(now time.Time) {
 		}
 		prov := core.Dispatch(acc.Provider)
 		rc, ok := prov.(core.RefreshableCredential)
-		if !ok {
+		if !ok || !rc.ExpiresSoon(acc) {
 			continue
 		}
-		expiring := rc.ExpiresSoon(acc)
-		// Hourly heartbeat: rotate on a fixed 1h cadence even while the token is
-		// still valid. The first tick after startup only stamps the baseline; the
-		// first forced heartbeat lands one interval later (or immediately if the
-		// token is already expiring).
 		stsRefreshMu.Lock()
-		hb, seen := stsHeartbeatAt[e.AuthIndex]
-		if !seen {
-			stsHeartbeatAt[e.AuthIndex] = now
-			hb = now
-		}
-		heartbeatDue := now.Sub(hb) >= stsHeartbeatInterval
 		next := stsRefreshNext[e.AuthIndex]
-		stsRefreshMu.Unlock()
-		if !expiring && !heartbeatDue {
-			continue
-		}
 		if !next.IsZero() && now.Before(next) {
+			stsRefreshMu.Unlock()
 			continue
 		}
+		stsRefreshMu.Unlock()
 
-		// Heartbeat-only rotations must bypass the lead-window gate; expiring
-		// tokens use the normal (idempotent) refresh path.
-		var fresh *core.Account
-		if heartbeatDue && !expiring {
-			fresh = internal.ForceRefreshCredentialLocked(prov, e.AuthIndex, acc)
-		} else {
-			fresh = internal.RefreshCredentialLocked(prov, e.AuthIndex, acc)
-		}
+		fresh := internal.RefreshCredentialLocked(prov, e.AuthIndex, acc)
 
 		stsRefreshMu.Lock()
 		if fresh == nil {
@@ -1166,7 +1136,6 @@ func runSTSRefreshTick(now time.Time) {
 		} else {
 			delete(stsRefreshFailed, e.AuthIndex)
 			stsRefreshNext[e.AuthIndex] = now.Add(stsMinRotateGap)
-			stsHeartbeatAt[e.AuthIndex] = now
 			internal.Info.Invalidate(acc)
 		}
 		stsRefreshMu.Unlock()

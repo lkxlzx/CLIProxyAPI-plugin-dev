@@ -119,12 +119,84 @@ func RefreshAccountAllAsync(acc *core.Account, authIndex string, force bool) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), defaultReqTimeout)
 		defer cancel()
+		// Event-driven STS refresh: the account that just received a request
+		// rotates its short-lived credential before the cached reads below run,
+		// so active accounts never drift into an expired STS (no global
+		// heartbeat needed). Throttled per account; failures fall back to the
+		// ExpiresSoon gate on the read paths.
+		acc = refreshCredentialOnHit(acc, authIndex)
 		if doCredits {
 			_, _ = Info.GetCreditsFresh(ctx, acc)
 		}
 		_, _ = Info.GetAccountInfo(ctx, acc)
 		_, _ = Info.GetModels(ctx, acc)
 	}()
+}
+
+// --- event-driven credential refresh ----------------------------------------
+
+// hitRefreshMinGap bounds how often a request hit may force-rotate a
+// short-lived credential. The first request on an account rotates immediately,
+// later hits at most once per window; a ~2h CodeArts STS therefore stays valid
+// for every account that is actually serving traffic. Idle accounts are covered
+// by the ExpiresSoon gate on the read paths (model centre / test / check-in).
+const hitRefreshMinGap = 20 * time.Minute
+
+var (
+	hitRefreshMu sync.Mutex
+	hitRefreshAt = map[string]time.Time{}
+)
+
+// refreshCredentialOnHit rotates the short-lived credential of the account that
+// just received a request (event-driven). Returns the fresh account when a
+// rotation happened, otherwise the input account. The rotated token is
+// persisted under the shared per-auth lock (refresh_token is single-use).
+func refreshCredentialOnHit(acc *core.Account, authIndex string) *core.Account {
+	if acc == nil {
+		return acc
+	}
+	c := core.Dispatch(acc.Provider)
+	rc, ok := c.(core.RefreshableCredential)
+	if !ok {
+		return acc
+	}
+	authIndex = strings.TrimSpace(authIndex)
+	key := authIndex
+	if key == "" {
+		key = accountRefreshKey(acc)
+	}
+	if key == "" {
+		return acc
+	}
+	now := time.Now()
+	expiring := rc.ExpiresSoon(acc)
+	hitRefreshMu.Lock()
+	last, seen := hitRefreshAt[key]
+	if !expiring && seen && now.Sub(last) < hitRefreshMinGap {
+		hitRefreshMu.Unlock()
+		return acc
+	}
+	hitRefreshAt[key] = now
+	if len(hitRefreshAt) > 512 {
+		for k, t := range hitRefreshAt {
+			if now.Sub(t) > 2*hitRefreshMinGap {
+				delete(hitRefreshAt, k)
+			}
+		}
+	}
+	hitRefreshMu.Unlock()
+
+	var fresh *core.Account
+	if expiring {
+		fresh = RefreshCredentialLocked(c, authIndex, acc)
+	} else {
+		fresh = ForceRefreshCredentialLocked(c, authIndex, acc)
+	}
+	if fresh != nil {
+		Info.Invalidate(fresh)
+		return fresh
+	}
+	return acc
 }
 
 const forceCreditsMin = 2 * time.Second
