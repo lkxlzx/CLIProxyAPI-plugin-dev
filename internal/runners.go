@@ -179,6 +179,20 @@ func EnsureFreshCredentialAsync(c core.Core, acc *core.Account, authIndex string
 // fresh". On success the rotated credential is persisted here, so the host's
 // disk-write outcome can no longer leave a spent token on disk.
 func RefreshCredentialLocked(c core.Core, authID string, acc *core.Account) *core.Account {
+	return refreshCredentialLocked(c, authID, acc, false)
+}
+
+// ForceRefreshCredentialLocked rotates the credential even when it is still
+// inside its lead window. Used by the hourly STS heartbeat: refreshing once an
+// hour keeps the ~2h CodeArts STS permanently valid instead of waiting until it
+// drifts into the expiry window. Same lock / re-read / persist semantics as
+// RefreshCredentialLocked (the rotated single-use refresh_token is persisted
+// under the per-document lock).
+func ForceRefreshCredentialLocked(c core.Core, authID string, acc *core.Account) *core.Account {
+	return refreshCredentialLocked(c, authID, acc, true)
+}
+
+func refreshCredentialLocked(c core.Core, authID string, acc *core.Account, force bool) *core.Account {
 	if c == nil || acc == nil {
 		return nil
 	}
@@ -199,7 +213,7 @@ func RefreshCredentialLocked(c core.Core, authID string, acc *core.Account) *cor
 			}
 		}
 	}
-	if rc, ok := c.(core.RefreshableCredential); !ok || !rc.ExpiresSoon(acc) {
+	if rc, ok := c.(core.RefreshableCredential); !ok || (!force && !rc.ExpiresSoon(acc)) {
 		return acc // already fresh (refreshed by a peer)
 	}
 	if rerr := c.RefreshToken(acc); rerr != nil {
