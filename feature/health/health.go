@@ -84,7 +84,12 @@ func HandleAccountsStatus() internal.ManagementResponse {
 			// raw "HH:MM-HH:MM" bucket label.
 			it["last_request_at"] = lastAt
 		}
-		it["last_check_at"] = it["last_request_at"]
+		// last_check_at is ONLY an explicit credential check (model test) time;
+		// never derive it from a normal request so the health board cannot
+		// present a routed request as a fresh inspection.
+		if checkedAt, ok := internal.LastAccountCheck(e.AuthIndex); ok {
+			it["last_check_at"] = checkedAt.Format("2006-01-02T15:04:05Z07:00")
+		}
 		it["ui"] = internal.StatusUI(it)
 		items = append(items, it)
 	}
@@ -102,6 +107,7 @@ func HandleAccountTest(body []byte) internal.ManagementResponse {
 	if err != nil || sa == nil {
 		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
 	}
+	internal.RecordAccountCheck(e.AuthIndex)
 	ctx, cancel := internal.ReqCtx()
 	defer cancel()
 

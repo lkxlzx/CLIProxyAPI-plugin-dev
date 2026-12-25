@@ -65,6 +65,36 @@ func RecordRequestStatus(authIndex, authID, status string, httpStatus int, messa
 	reqStatusMu.Unlock()
 }
 
+var (
+	accountCheckMu sync.RWMutex
+	accountChecks  = map[string]time.Time{}
+)
+
+// RecordAccountCheck stores the last explicit credential-check time for an
+// account (model test / manual check). It is intentionally separate from
+// request status: a normal routed request is not an inspection.
+func RecordAccountCheck(authIndex string) {
+	authIndex = shared.Str(authIndex)
+	if authIndex == "" {
+		return
+	}
+	accountCheckMu.Lock()
+	accountChecks[authIndex] = time.Now()
+	accountCheckMu.Unlock()
+}
+
+// LastAccountCheck returns the last explicit check time, if any.
+func LastAccountCheck(authIndex string) (time.Time, bool) {
+	authIndex = shared.Str(authIndex)
+	if authIndex == "" {
+		return time.Time{}, false
+	}
+	accountCheckMu.RLock()
+	t, ok := accountChecks[authIndex]
+	accountCheckMu.RUnlock()
+	return t, ok
+}
+
 // LookupRequestStatus returns the latest outcome for an auth_index/auth_id.
 func LookupRequestStatus(authIndex, authID string) (PluginRequestStatus, bool) {
 	reqStatusMu.RLock()

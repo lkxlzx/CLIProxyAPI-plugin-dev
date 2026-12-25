@@ -1417,6 +1417,17 @@ function applyUiSummary(sum) {
   return true;
 }
 
+// Unified per-region request generations: every async read captures its
+// generation and only commits/unlocks if it is still current.
+const regionReqSeq = {};
+function beginRegionRequest(region) {
+  regionReqSeq[region] = (regionReqSeq[region] || 0) + 1;
+  return regionReqSeq[region];
+}
+function isCurrentRegionRequest(region, seq) {
+  return regionReqSeq[region] === seq;
+}
+
 const state = { realm: "all", status: "all", plan: "all", quota: "all", search: "", sort: "recent", sortDir: "desc", tab: "accounts", accountView: "table", page: 1, pageSize: 10, activityPageSize: 10, schedPage: 1, schedPageSize: 10, schedSortKey: "priority", schedSortDir: "desc", growthAccountId: "", growthHydrated: {}, growthAggregateLoading: false, accountModalId: "", accountModalShowZeroPackages: false, creditExpanded: {}, usageFlow: { accountId: "", range: "7d", loading: false, loaded: false, items: [], source: "", error: "" } };
 const activityPages = { credits: 1, daily: 1, growth: 1, auto: 1, health: 1 };
 const money = (v) => Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1972,7 +1983,7 @@ function renderHealth() {
       <td><span class="badge badge-region-${a.region}">${categoryName(a.region)}</span></td>
       <td><span class="badge ${a.disabled ? "badge-disabled" : (effectiveStatus(a) === "error" ? "badge-error" : "badge-active")}">${statusText(a)}</span></td>
       <td><span class="num">${money(a.credits.remain)}</span> <span class="muted">/ ${money(a.credits.size)}</span></td>
-      <td><span class="muted">${a.lastRequestAt || "—"}</span></td>
+      <td><span class="muted">${a.lastRequestAt || "—"}</span>${a.lastCheckAt ? `<div class="muted" style="font-size:11px">检查 ${amEscape(a.lastCheckAt)}</div>` : ""}</td>
       <td><span class="health-result ${resultClass}">${resultText}</span>${latestLabel ? `<div class="muted" style="font-size:11px">${latestLabel}</div>` : ""}${errLine}</td>
       <td><button class="btn small" data-action="detail" data-id="${a.id}">详情</button></td>
     </tr>`;
@@ -2335,10 +2346,10 @@ function renderGrowth() {
     // including disabled accounts. Load each account's growth summary with
     // bounded concurrency (read-only; no reward actions) so the aggregate
     // shows real loaded/target/failed counts instead of unloaded zeros.
-    const missing = allCnAccounts.filter((x) => !state.growthHydrated[x.id] && !x.growthError);
+    const missing = allCnAccounts.filter((x) => !state.growthHydrated[x.id] || x.growthError);
     if (missing.length && !state.growthAggregateLoading) {
       state.growthAggregateLoading = true;
-      missing.forEach((x) => { state.growthHydrated[x.id] = true; });
+      missing.forEach((x) => { state.growthHydrated[x.id] = true; x.growthError = false; });
       const queue = missing.slice();
       const worker = async () => {
         while (queue.length) {
@@ -2760,6 +2771,21 @@ function refreshOpenAccountModalIfSafe() {
   const body = document.getElementById("accountModalBody");
   const account = accounts.find((item) => item.id === state.accountModalId);
   if (!body || !account) return;
+  // Keep the modal header/footer consistent with the latest account state
+  // (disabled/status/title) even when the body is patched in place.
+  const titleEl = document.getElementById("accountModalTitle");
+  if (titleEl && titleEl.textContent !== account.nickname) titleEl.textContent = account.nickname;
+  const statusEl = document.getElementById("accountModalStatus");
+  if (statusEl) {
+    statusEl.className = `badge ${amStatusClass(account)}`;
+    if (statusEl.textContent !== statusText(account)) statusEl.textContent = statusText(account);
+  }
+  const disableBtn = document.getElementById("accountModalDisableBtn");
+  if (disableBtn) {
+    const label = account.disabled ? "启用账号" : "禁用账号";
+    if (disableBtn.textContent !== label) disableBtn.textContent = label;
+    disableBtn.dataset.amDisable = account.id;
+  }
   let any = false;
   body.querySelectorAll("[data-am-live]").forEach((el) => {
     const kind = el.getAttribute("data-am-live");
@@ -2803,7 +2829,7 @@ function setTab(tab) {
   document.querySelectorAll(".panel").forEach((panel) => panel.classList.toggle("active", panel.id === `panel-${actual}`));
   // 调度中心打开时拉取最新额度，保证优先级/权重跟随当前积分实时变化。
   if (actual === "sched") {
-    hydrateFromManagement(true).then(() => { try { renderScheduling(); renderAll(); } catch (_) {} }).catch(() => {});
+    hydrateFromManagement(true).then(() => { try { renderAccountDataViews(); renderScheduling(); } catch (_) {} }).catch(() => {});
   }
   // Opening the activity centre: render sub-lists (sets growth gid) and pull
   // the selected growth account's live state so travel/task status is fresh.
@@ -4088,14 +4114,16 @@ async function refreshStatusOnly() {
       const unavailable = !!item.unavailable;
       const latestStatus = item.latest_request_status || item.last_status || account.latestRequestStatus || "";
       const lastRequestAt = item.last_request_at ? normalizeTimeShort(item.last_request_at) : (account.lastRequestAt || "");
+      const lastCheckAt = item.last_check_at ? normalizeTimeShort(item.last_check_at) : (account.lastCheckAt || "");
       if (account.disabled !== disabled || account.status !== status || account.statusMessage !== statusMessage ||
-          account.unavailable !== unavailable || account.latestRequestStatus !== latestStatus || account.lastRequestAt !== lastRequestAt) {
+          account.unavailable !== unavailable || account.latestRequestStatus !== latestStatus || account.lastRequestAt !== lastRequestAt || account.lastCheckAt !== lastCheckAt) {
         account.disabled = disabled;
         account.status = status;
         account.statusMessage = statusMessage;
         account.unavailable = unavailable;
         account.latestRequestStatus = latestStatus;
         account.lastRequestAt = lastRequestAt;
+        account.lastCheckAt = lastCheckAt;
         changed = true;
       }
       if (item.ui && typeof item.ui === "object") {
@@ -4450,6 +4478,7 @@ async function runBatchActivity(region, btnId, label) {
     );
     const partial = data.partial === true || Number(data.failed || 0) > 0 || data.ok === false;
     const credits = Number(data.credit_added ?? data.credits ?? 0) || 0;
+    await refreshChangedCheckinAccounts(data.results || []);
     toast(partial ? `${label}部分完成` : `${label}完成`,
       `新增 ${data.checked || 0}，已签到 ${data.already || 0}，失败 ${data.failed || 0}${data.skipped ? `，跳过 ${data.skipped}` : ""}${credits ? `，本次 +${credits}` : ""}`,
       partial ? "err" : "ok");
@@ -4457,6 +4486,7 @@ async function runBatchActivity(region, btnId, label) {
     if (err && err.data) {
       const d = err.data;
       const credits = Number(d.credit_added ?? d.credits ?? 0) || 0;
+      await refreshChangedCheckinAccounts(d.results || []);
       toast(`${label}部分完成`, `新增 ${d.checked || 0}，已签到 ${d.already || 0}，失败 ${d.failed || 0}${d.skipped ? `，跳过 ${d.skipped}` : ""}${credits ? `，本次 +${credits}` : ""}`, "err");
     } else {
       throw err;
@@ -4465,6 +4495,15 @@ async function runBatchActivity(region, btnId, label) {
     if (btn) { btn.disabled = false; btn.textContent = origLabel; }
   }
   await refreshActivityData();
+}
+
+// F17: only refresh accounts whose check-in result actually changed state.
+async function refreshChangedCheckinAccounts(results) {
+  const changed = (results || [])
+    .filter((r) => r && r.auth_index && (r.status === "ok" || r.status === "already" || r.status === "partial"))
+    .map((r) => r.auth_index);
+  if (!changed.length) return;
+  await Promise.all(changed.slice(0, 8).map((id) => refreshAccountDetail(id).catch(() => {})));
 }
 
 function bindCheckinBatch(btnId, region, label, emptyText) {
@@ -5662,14 +5701,18 @@ async function refreshActivityData(preferredId, force = true) {
   return ok;
 }
 
+let modelCatalogSeq = 0;
 async function hydrateModelCatalog() {
+  const seq = ++modelCatalogSeq;
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/models", { credentials: "same-origin" });
+    if (seq !== modelCatalogSeq) return false;
     // A non-2xx answer means we cannot trust the payload as live data: fall
     // through to the catch so the panel still renders an empty state rather than
     // leaving a half-filled table.
     if (!response.ok) throw new Error("models: HTTP " + response.status);
     const data = await response.json();
+    if (seq !== modelCatalogSeq) return false;
     const realms = (data && data.realms) || {};
     // Blank-fill EVERY realm from the payload. A realm the backend reports empty
     // is reset to an empty list (never left showing older data), and the loaded
@@ -5783,6 +5826,7 @@ function mapAccountItem(item, prev) {
     unavailable: !!item.unavailable,
     latestRequestStatus: item.latest_request_status || (item.latest_request && item.latest_request.status) || "",
     lastRequestAt: normalizeTimeShort(item.last_request_at || (item.latest_request && item.latest_request.time) || ""),
+    lastCheckAt: item.last_check_at ? normalizeTimeShort(item.last_check_at) : "",
     success: Number(item.success) || 0,
     failed: Number(item.failed) || 0,
     disabled: !!item.disabled,
@@ -6098,7 +6142,9 @@ async function hydrateAccountListFast() {
     // Re-hydrate the schedule before painting: the fast path rebuilds rows from
     // the status endpoint, which does not carry auto-claim state.
     await hydrateAutoClaim();
-    renderAll();
+    renderAccountDataViews();
+    renderScheduling();
+    renderModels();
     return true;
   } catch (_) {
     return false;
@@ -6128,11 +6174,20 @@ async function hydrateFromManagement(force = false) {
       if (!nextIds.has(old.id)) cleanupRemovedAccount(old.id);
     });
     accounts.splice(0, accounts.length, ...mapped);
+    if (force) {
+      // Explicit refresh retries failed/previous growth aggregate loads.
+      state.growthHydrated = {};
+    }
     const keepGid = state.growthAccountId;
     const gidStillValid = keepGid === "all" || mapped.some((item) => item.id === keepGid);
     state.growthAccountId = gidStillValid ? keepGid : ((mapped.find((item) => item.region === "cn") || mapped[0] || {}).id || "");
     await hydrateAutoClaim();
-    renderAll();
+    // Targeted re-render instead of renderAll: account data views plus the
+    // scheduling/model surfaces that consume account summaries. This preserves
+    // scroll/focus and avoids rebuilding unrelated editors on every poll.
+    renderAccountDataViews();
+    renderScheduling();
+    renderModels();
     saveAccountCache();
     return true;
   } catch (_) {
@@ -6170,10 +6225,12 @@ let statusSyncInFlight = false;
 async function syncAccountStatuses() {
   if (statusSyncInFlight || document.hidden) return;
   statusSyncInFlight = true;
+  const seq = beginRegionRequest("status");
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/accounts/status", { credentials: "same-origin" });
     if (!response.ok) return;
     const data = await response.json();
+    if (!isCurrentRegionRequest("status", seq)) return;
     const items = Array.isArray(data.items) ? data.items : [];
     if (!items.length) return;
     // Compare stable ID SETS, not counts: an equal-length A→B replacement
@@ -6204,6 +6261,7 @@ async function syncAccountStatuses() {
       const lastRequestAt = item.last_request_at
         ? normalizeTimeShort(item.last_request_at)
         : (account.lastRequestAt || "");
+      const lastCheckAt = item.last_check_at ? normalizeTimeShort(item.last_check_at) : (account.lastCheckAt || "");
       // Schedule priority/weight: the smart scheduler writes these into the auth
       // doc; the status endpoint now carries them so the 调度中心 reflects the
       // new values within the 2.5s poll instead of waiting ~1 minute for a full
@@ -6215,13 +6273,14 @@ async function syncAccountStatuses() {
       const nextWeight = hasWeight ? (Number(item.weight) || 0) : account.weight;
       let schedChanged = false;
       if (account.disabled !== disabled || account.status !== status || account.statusMessage !== statusMessage || account.unavailable !== unavailable
-          || account.latestRequestStatus !== latestStatus || account.lastRequestAt !== lastRequestAt) {
+          || account.latestRequestStatus !== latestStatus || account.lastRequestAt !== lastRequestAt || account.lastCheckAt !== lastCheckAt) {
         account.disabled = disabled;
         account.status = status;
         account.statusMessage = statusMessage;
         account.unavailable = unavailable;
         account.latestRequestStatus = latestStatus;
         account.lastRequestAt = lastRequestAt;
+        account.lastCheckAt = lastCheckAt;
         changed = true;
       }
       // Status-derived ui fields from health.StatusUI (pure mapping).
@@ -6247,7 +6306,7 @@ async function syncAccountStatuses() {
   } catch (_) {
     // Preview mode or transient host error.
   } finally {
-    statusSyncInFlight = false;
+    if (isCurrentRegionRequest("status", seq)) statusSyncInFlight = false;
   }
 }
 
@@ -6255,10 +6314,12 @@ let tokenSyncInFlight = false;
 async function syncTokenQuota() {
   if (tokenSyncInFlight || document.hidden) return;
   tokenSyncInFlight = true;
+  const seq = beginRegionRequest("tokenQuota");
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/token-quota", { credentials: "same-origin" });
     if (!response.ok) return;
     const data = await response.json();
+    if (!isCurrentRegionRequest("tokenQuota", seq)) return;
     const items = Array.isArray(data.items) ? data.items : (Array.isArray(data.accounts) ? data.accounts : []);
     let changed = false;
     items.forEach((item) => {
@@ -6277,7 +6338,7 @@ async function syncTokenQuota() {
   } catch (_) {
     // transient host error
   } finally {
-    tokenSyncInFlight = false;
+    if (isCurrentRegionRequest("tokenQuota", seq)) tokenSyncInFlight = false;
   }
 }
 
@@ -6286,10 +6347,12 @@ const recentHitRefresh = new Set();
 async function syncAccountCredits() {
   if (creditSyncInFlight || document.hidden) return;
   creditSyncInFlight = true;
+  const seq = beginRegionRequest("credits");
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/accounts/credits", { credentials: "same-origin" });
     if (!response.ok) return;
     const data = await response.json();
+    if (!isCurrentRegionRequest("credits", seq)) return;
     const items = Array.isArray(data.items) ? data.items : [];
     // Track the host's calendar day so the "today consumed" bucket matches the
     // timezone credit_history timestamps are written in.
@@ -6472,15 +6535,19 @@ async function syncAccountCredits() {
   } catch (_) {
     // transient host error
   } finally {
-    creditSyncInFlight = false;
+    if (isCurrentRegionRequest("credits", seq)) creditSyncInFlight = false;
   }
 }
 
+let autoClaimHydrateSeq = 0;
 async function hydrateAutoClaim() {
+  const seq = ++autoClaimHydrateSeq;
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/growth/auto-claim", { credentials: "same-origin" });
+    if (seq !== autoClaimHydrateSeq) return false;
     if (!response.ok) return false;
     const data = await response.json();
+    if (seq !== autoClaimHydrateSeq) return false;
     const items = Array.isArray(data.items) ? data.items : [];
     if (!items.length) return false;   // empty/error must NOT wipe a visible schedule
     items.forEach((item) => {
@@ -6548,6 +6615,10 @@ async function hydrateGrowthFor(authIndex) {
     if (growthHydrateSeq[authIndex] !== seq) return;
     if (!data || data.error) {
       if (account0) { account0.growthError = true; account0.growthErrorAt = Date.now(); }
+      if (account0 && state.growthAccountId === authIndex) {
+        const letter = document.getElementById("growthTravelLetter");
+        if (letter) letter.innerHTML = "";
+      }
       if (account0) renderGrowth();
       return;
     }
