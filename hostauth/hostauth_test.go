@@ -203,3 +203,59 @@ func TestMergeAuthDirEntriesKeepsEmptyHostListSelfHealing(t *testing.T) {
 		t.Fatalf("cn credential misclassified: %+v", found)
 	}
 }
+
+func TestProviderOfEntryClassifiesWorkBuddyEntries(t *testing.T) {
+	cases := []struct {
+		entry HostAuthEntry
+		want  string
+	}{
+		{HostAuthEntry{Name: "workbuddy-cn-abc.json", Provider: "workbuddy-cn", Type: "workbuddy-cn"}, "workbuddy-cn"},
+		{HostAuthEntry{Name: "workbuddy-cn-abc.json", Provider: "workbuddy", Type: "workbuddy"}, "workbuddy-cn"},
+		{HostAuthEntry{Name: "workbuddy-abc.json", Provider: "workbuddy", Type: "workbuddy"}, "workbuddy"},
+		{HostAuthEntry{Name: "workbuddy-cn-abc.json"}, "workbuddy-cn"},
+		{HostAuthEntry{Name: "codearts-abc.json", Provider: "codearts"}, "codearts"},
+		{HostAuthEntry{Name: "misc.json"}, ""},
+	}
+	for _, tc := range cases {
+		if got := string(ProviderOfEntry(tc.entry)); got != tc.want {
+			t.Errorf("ProviderOfEntry(%+v) = %q, want %q", tc.entry, got, tc.want)
+		}
+	}
+}
+
+func TestEntryAuthIndexByNameResolvesDiskOnlyEntry(t *testing.T) {
+	dir := t.TempDir()
+	oldPath := filepath.Join(dir, "codearts-old.json")
+	newName := "workbuddy-cn-fresh.json"
+	newPath := filepath.Join(dir, newName)
+	if err := os.WriteFile(oldPath, []byte(`{"type":"codearts","provider":"codearts","auth":{"refresh_token":"r"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newPath, []byte(`{"type":"workbuddy","provider":"workbuddy-cn","auth":{"refreshToken":"t"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resetAuthCaches()
+	shared.InjectHost(func(method string, request []byte) ([]byte, error) {
+		if method == "host.auth.list" {
+			return hostAuthListResp([]HostAuthEntry{{
+				ID: "codearts-old.json", AuthIndex: "idx-old", Name: "codearts-old.json",
+				Type: "codearts", Provider: "codearts", Path: oldPath, Status: "active",
+			}})
+		}
+		return shared.Err("unsupported", method, 500), nil
+	})
+	t.Cleanup(func() {
+		shared.InjectHost(nil)
+		resetAuthCaches()
+	})
+	want := stableAuthIndex("workbuddy-cn:" + absCleanPath(newPath))
+	if got := EntryAuthIndexByName(newName); got != want {
+		t.Fatalf("EntryAuthIndexByName(%q) = %q, want %q", newName, got, want)
+	}
+	if got := EntryAuthIndexByName("codearts-old.json"); got != "idx-old" {
+		t.Fatalf("host-listed name index = %q, want idx-old", got)
+	}
+	if got := EntryAuthIndexByName("missing.json"); got != "" {
+		t.Fatalf("missing name index = %q, want empty", got)
+	}
+}

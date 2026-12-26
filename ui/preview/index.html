@@ -3726,7 +3726,7 @@ function oauthStepsReady(data, realm) {
 // /accounts or /models was slow the dialog stayed open with the stale
 // "正在用回调 code 换取凭证..." status long after the account was already saved.
 let oauthCloseTimer = null;
-function finishOAuthSuccess(realm, statusEl) {
+function finishOAuthSuccess(realm, statusEl, saved) {
   const isCA = realm === "codearts";
   const status = statusEl || document.getElementById("oauthLoginStatus");
   if (status) {
@@ -3736,7 +3736,7 @@ function finishOAuthSuccess(realm, statusEl) {
   }
   toast("OAuth 登录成功", isCA ? "CodeArts 账号已加入" : "账号已加入 WorkBuddy");
   // Fire-and-forget: the dialog must never block on slow list/model reads.
-  hydrateFromManagement(true).then(() => hydrateModelCatalog()).catch(() => {});
+  confirmOAuthAccountListed(saved);
   const closeToken = oauthPollToken;
   if (oauthCloseTimer) clearTimeout(oauthCloseTimer);
   oauthCloseTimer = setTimeout(() => {
@@ -3744,6 +3744,33 @@ function finishOAuthSuccess(realm, statusEl) {
     if (oauthPollToken !== closeToken) return; // user restarted the flow
     try { closeConfirm(); } catch (_) {}
   }, 800);
+}
+
+// confirmOAuthAccountListed makes sure the freshly authorized credential is
+// actually rendered in the account list. A single post-login list read races the
+// host's save/reload path (same race the import flow retries for), and when the
+// first read returns the old set the 2.5s status poll cannot recover on its own
+// if both endpoints are served from the same lagging snapshot — the new row then
+// only appeared after a manual refresh. Retry a few times, keyed on the auth id
+// returned by /oauth/poll when the host provided one.
+const oauthListedRetryMs = 500;
+const oauthListedMaxAttempts = 6;
+async function confirmOAuthAccountListed(saved) {
+  const wantId = saved && saved.auth_index ? String(saved.auth_index) : "";
+  const wantName = saved && saved.auth_name ? String(saved.auth_name).toLowerCase() : "";
+  const baseline = accounts.length;
+  for (let attempt = 0; attempt < oauthListedMaxAttempts; attempt += 1) {
+    try { await hydrateFromManagement(true); } catch (_) { /* keep retrying */ }
+    const listed = accounts.some((a) => (
+      (wantId && a.id === wantId) ||
+      (wantName && String(a.authId || "").toLowerCase() === wantName)
+    ));
+    if (listed || (!wantId && !wantName && accounts.length > baseline)) break;
+    if (attempt + 1 < oauthListedMaxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, oauthListedRetryMs));
+    }
+  }
+  try { hydrateModelCatalog().catch(() => {}); } catch (_) {}
 }
 
 // submitManualCallback parses a pasted callback URL and completes the CodeArts
@@ -3792,7 +3819,7 @@ async function submitManualCallback(realm) {
         toast("授权成功但未保存", "未收到 saved:true，账号列表未更新", "err");
         return;
       }
-      finishOAuthSuccess(realm, status);
+      finishOAuthSuccess(realm, status, data);
       return;
     }
     if (status) status.textContent = msg || "换取失败，请检查 code 是否已使用/过期";
@@ -3892,7 +3919,7 @@ async function pollOAuthState(state, token, realm) {
           document.getElementById("modalConfirm").textContent = "重新生成链接";
           return;
         }
-        finishOAuthSuccess(realm, status);
+        finishOAuthSuccess(realm, status, data);
         // 自动返回：无需用户再点确认，稍后自动关闭弹窗，账号列表在后台刷新
         return;
       }
@@ -6228,13 +6255,16 @@ async function hydrateFromManagementRun(force) {
     const keepGid = state.growthAccountId;
     const gidStillValid = keepGid === "all" || mapped.some((item) => item.id === keepGid);
     state.growthAccountId = gidStillValid ? keepGid : ((mapped.find((item) => item.region === "cn") || mapped[0] || {}).id || "");
-    await hydrateAutoClaim();
+    // Paint the freshly fetched rows BEFORE awaiting auto-claim state: that read
+    // only decorates the scheduling/activity sections, and a slow or stuck one
+    // kept a newly added account off-screen even though the list already held it.
     // Targeted re-render instead of renderAll: account data views plus the
     // scheduling/model surfaces that consume account summaries. This preserves
     // scroll/focus and avoids rebuilding unrelated editors on every poll.
     renderAccountDataViews();
     renderScheduling();
     renderModels();
+    await hydrateAutoClaim();
     saveAccountCache();
     return true;
   } catch (_) {

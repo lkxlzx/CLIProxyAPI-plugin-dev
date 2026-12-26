@@ -471,7 +471,49 @@ const runOAuthSuccessAudit = async () => {
   }
 };
 
-Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).then(() => runOAuthSuccessAudit()).finally(() => {
+// 13) OAuth 成功后的列表确认必须带重试：宿主首次 /accounts 可能仍返回旧集合
+//     （保存/重载竞态），只拉一次会让新凭证一直不显示，直到用户手动点刷新。
+const runOAuthListedAudit = async () => {
+  const origHydrate = vm.runInContext('hydrateFromManagement', sandbox);
+  const origHydrateModels = vm.runInContext('hydrateModelCatalog', sandbox);
+  try {
+    // 首次 hydrate 返回旧列表，第 3 次才带上新凭证；断言会持续重试直到出现。
+    vm.runInContext(`
+      __oauthAudit = { calls: 0 };
+      accounts.splice(0, accounts.length, { id: "old1", region: "cn", credits: { remain: 1, used: 0, size: 1, percent: 100, updated: "", packages: [] }, plan: { name: "免费版" }, checkin: { supported: true }, tokenQuota: {}, modelUsage: [], creditHistory: [], autoClaim: { enabled: false, time: "09:00", intervalSeconds: 1, actions: "" }, ui: {} });
+      hydrateFromManagement = async () => {
+        __oauthAudit.calls += 1;
+        if (__oauthAudit.calls >= 3 && !accounts.some((a) => a.id === "new1")) {
+          accounts.push({ id: "new1", authId: "workbuddy-cn-new.json", region: "cn", credits: { remain: 1, used: 0, size: 1, percent: 100, updated: "", packages: [] }, plan: { name: "免费版" }, checkin: { supported: true }, tokenQuota: {}, modelUsage: [], creditHistory: [], autoClaim: { enabled: false, time: "09:00", intervalSeconds: 1, actions: "" }, ui: {} });
+        }
+        return true;
+      };
+      hydrateModelCatalog = async () => true;
+    `, sandbox);
+    await vm.runInContext('confirmOAuthAccountListed({ auth_index: "new1", auth_name: "workbuddy-cn-new.json" })', sandbox);
+    const calls = vm.runInContext('__oauthAudit.calls', sandbox);
+    const listed = vm.runInContext('accounts.some((a) => a.id === "new1")', sandbox);
+    if (!listed) { fail('OAuth 列表确认: 重试后新凭证仍未出现'); return; }
+    if (calls < 3) { fail('OAuth 列表确认: 未重试（calls=' + calls + '）'); return; }
+    // 首次命中时不得额外重试空转。
+    vm.runInContext(`
+      __oauthAudit.calls = 0;
+      accounts.push({ id: "new2", authId: "workbuddy-cn-new2.json", region: "cn", credits: { remain: 1, used: 0, size: 1, percent: 100, updated: "", packages: [] }, plan: { name: "免费版" }, checkin: { supported: true }, tokenQuota: {}, modelUsage: [], creditHistory: [], autoClaim: { enabled: false, time: "09:00", intervalSeconds: 1, actions: "" }, ui: {} });
+      hydrateFromManagement = async () => { __oauthAudit.calls += 1; return true; };
+    `, sandbox);
+    await vm.runInContext('confirmOAuthAccountListed({ auth_index: "new2" })', sandbox);
+    const oneCall = vm.runInContext('__oauthAudit.calls', sandbox);
+    if (oneCall !== 1) { fail('OAuth 列表确认: 已出现仍重复拉取（calls=' + oneCall + '）'); return; }
+    pass('OAuth 成功后新凭证未即时出现会重试拉取');
+  } catch (e) {
+    fail('OAuth 列表确认回归检查: ' + e.message);
+  } finally {
+    vm.runInContext('hydrateFromManagement = __origHydrate', Object.assign(sandbox, { __origHydrate: origHydrate }));
+    vm.runInContext('hydrateModelCatalog = __origHydrateModels', Object.assign(sandbox, { __origHydrateModels: origHydrateModels }));
+  }
+};
+
+Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).then(() => runOAuthSuccessAudit()).then(() => runOAuthListedAudit()).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });

@@ -36,11 +36,14 @@ func ResolveAuthIndexByAccount(acc *core.Account) string {
 		return ""
 	}
 	for _, e := range files {
-		if p := hostauth.ProviderOfEntry(e); p != "" && p != acc.Provider {
-			continue
-		}
 		raw, _, gerr := hostauth.GetAuth(e.AuthIndex)
 		if gerr != nil || len(raw) == 0 {
+			continue
+		}
+		// Classify from the credential body (entry fields are only a fallback):
+		// a host "workbuddy" family label or generic file name must not hide a
+		// workbuddy-cn / codearts entry from this lookup.
+		if p := ProvForAccountEntry(e, raw); p != "" && p != acc.Provider {
 			continue
 		}
 		a2, perr := core.Dispatch(acc.Provider).ParseCredential(raw)

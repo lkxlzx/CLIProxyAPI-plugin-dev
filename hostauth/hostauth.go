@@ -52,6 +52,28 @@ type HostAuthGetResp struct {
 	JSON      json.RawMessage `json:"json"`
 }
 
+// EntryAuthIndexByName resolves the account-list auth_index of the entry
+// backing file name (resolved through the same ListAuthFiles RPC + auth-dir
+// reconcile the panel list uses). Returns "" when the credential is not listed
+// yet — callers treat that as "identity unknown", never as an error.
+func EntryAuthIndexByName(name string) string {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(name)))
+	if base == "" || base == "." {
+		return ""
+	}
+	files, err := ListAuthFiles()
+	if err != nil {
+		return ""
+	}
+	for _, e := range files {
+		if strings.ToLower(filepath.Base(strings.TrimSpace(e.Name))) == base ||
+			(e.Path != "" && strings.ToLower(filepath.Base(e.Path)) == base) {
+			return e.AuthIndex
+		}
+	}
+	return ""
+}
+
 // ListAuthFiles returns ALL auth files (no provider filter; callers filter).
 //
 // The host's plugin-facing host.auth.list RPC can lag behind the auth
@@ -413,8 +435,10 @@ func SaveAuth(name string, storageJSON []byte) error {
 	return shared.DecodeResult(out, &v)
 }
 
-// ProviderOfEntry classifies an auth entry to a core.Provider. This is the
-// single classification point (uses metadata, falls back to name/type/provider).
+// ProviderOfEntry classifies an auth entry to a core.Provider from the entry's
+// own fields (metadata, name, provider/type). This is the single classification
+// point; callers that hold the credential body should prefer the body (it is
+// authoritative) and only fall back here.
 func ProviderOfEntry(e HostAuthEntry) core.Provider {
 	name := strings.ToLower(strings.TrimSpace(e.Name))
 	prov := strings.ToLower(strings.TrimSpace(e.Provider))
@@ -424,7 +448,22 @@ func ProviderOfEntry(e HostAuthEntry) core.Provider {
 			return core.ProviderCodeArts
 		}
 	}
-	return "" // let caller read credential content to decide WB intl/cn
+	// WorkBuddy CN and INTL share the "workbuddy" product family name, so an
+	// explicit CN marker wins and a bare workbuddy (or the provider-prefixed
+	// OAuth file name "<provider>-<uid>.json") classifies as INTL. Callers
+	// that can read the credential body must still prefer it (a "workbuddy"
+	// provider can carry a workbuddy-cn body).
+	for _, s := range []string{prov, typ, name} {
+		if strings.Contains(s, "workbuddy-cn") || strings.Contains(s, "workbuddy_cn") {
+			return core.ProviderWBCN
+		}
+	}
+	for _, s := range []string{prov, typ, name} {
+		if strings.Contains(s, "workbuddy") {
+			return core.ProviderWBIntl
+		}
+	}
+	return ""
 }
 
 // authDocLocks guards the read-modify-write of a single auth credential document.

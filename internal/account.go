@@ -35,19 +35,21 @@ func AccountFromEntry(e hostauth.HostAuthEntry) (*core.Account, error) {
 }
 
 func ProvForAccountEntry(e hostauth.HostAuthEntry, raw []byte) core.Provider {
-	if p := hostauth.ProviderOfEntry(e); p != "" {
-		return p
+	// The credential body is authoritative: a host "workbuddy" family label or
+	// a generic file name must not override the body's exact region marker
+	// (workbuddy / workbuddy-cn / codearts). Entry fields are only a fallback
+	// for unreadable or unparseable bodies.
+	if k := ProviderKeyFromStorage(raw); k != "" {
+		switch k {
+		case "codearts":
+			return core.ProviderCodeArts
+		case "workbuddy-cn":
+			return core.ProviderWBCN
+		case "workbuddy":
+			return core.ProviderWBIntl
+		}
 	}
-	k := ProviderKeyFromStorage(raw)
-	switch k {
-	case "codearts":
-		return core.ProviderCodeArts
-	case "workbuddy-cn":
-		return core.ProviderWBCN
-	case "workbuddy":
-		return core.ProviderWBIntl
-	}
-	return ""
+	return hostauth.ProviderOfEntry(e)
 }
 
 func StringFromAuthRaw(raw []byte, key string) string {
