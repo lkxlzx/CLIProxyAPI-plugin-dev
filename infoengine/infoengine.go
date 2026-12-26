@@ -329,6 +329,13 @@ func (ie *InfoEngine) GetCreditsFresh(ctx context.Context, acc *core.Account) (*
 			}
 		}
 	}
+	return ie.RefreshCredits(ctx, acc)
+}
+
+// RefreshCredits bypasses the freshness window for a known billing event, but
+// keeps the current balance visible during the singleflight fetch.
+func (ie *InfoEngine) RefreshCredits(ctx context.Context, acc *core.Account) (*core.CreditSnapshot, error) {
+	k := key("credits", cacheKey(acc.Provider, acc.UID))
 	v, err := ie.doFetch(ctx, k, acc, func(c core.Core) (any, error) {
 		return ie.fetchCredits(ctx, c, acc)
 	})
@@ -388,13 +395,30 @@ func (ie *InfoEngine) GetCachedModels(acc *core.Account) []core.ModelInfo {
 	ie.mu.Lock()
 	e := ie.cache[k]
 	ie.mu.Unlock()
-	if e == nil || e.err != nil {
+	if e == nil {
 		return nil
 	}
+	// doFetch retains the last successful catalogue on transient failures.
+	// It remains authoritative for the executor's output limit until replaced.
 	if m, ok := e.val.([]core.ModelInfo); ok {
 		return m
 	}
 	return nil
+}
+
+// RefreshOnHit runs in the request-hit worker. Bypass the TTL without deleting
+// live entries or invalidating an already running refresh for this account.
+func (ie *InfoEngine) RefreshOnHit(ctx context.Context, acc *core.Account, credits bool) {
+	if credits {
+		_, _ = ie.RefreshCredits(ctx, acc)
+	}
+	ck := cacheKey(acc.Provider, acc.UID)
+	_, _ = ie.doFetch(ctx, key("info", ck), acc, func(c core.Core) (any, error) {
+		return ie.fetchAccountInfo(ctx, c, acc)
+	})
+	_, _ = ie.doFetch(ctx, key("models", ck), acc, func(c core.Core) (any, error) {
+		return ie.fetchModels(ctx, c, acc)
+	})
 }
 
 // Invalidate drops cached data for the account after a write action.
@@ -814,7 +838,9 @@ func (ie *InfoEngine) doFetch(ctx context.Context, k string, acc *core.Account, 
 	// data may predate the write that triggered the invalidation (stale-while-
 	// revalidate overwrite). The current caller still gets c.val this round.
 	if !ie.invalidatedAt[k].After(fetchStart) {
-		ie.sweepLocked(ie.now())
+		if ie.cache[k] == nil {
+			ie.sweepLocked(ie.now()) // replacements need no eviction
+		}
 		if c.err == nil {
 			ie.cache[k] = &entry{val: c.val, fetchedAt: ie.now()}
 		} else {
@@ -827,14 +853,12 @@ func (ie *InfoEngine) doFetch(ctx context.Context, k string, acc *core.Account, 
 			var keep any
 			failures := 1
 			if prev != nil {
-				if prev.err == nil && prev.val != nil {
-					keep = prev.val
-				} else {
-					keep = prev.val // may already be nil past the threshold
-				}
+				keep = prev.val
 				failures = prev.failures + 1
 			}
-			if failures >= maxConsecutiveFailures {
+			// Unlike balances, model limits remain useful through an extended
+			// outage. Only a replacement, eviction or hard invalidation clears them.
+			if failures >= maxConsecutiveFailures && !strings.HasPrefix(k, "models|") {
 				keep = nil
 			}
 			ie.cache[k] = &entry{val: keep, err: c.err, fetchedAt: ie.now(), failures: failures}

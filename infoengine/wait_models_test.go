@@ -1,6 +1,8 @@
 package infoengine
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -50,6 +52,26 @@ func TestWaitModelsReturnsWarmResult(t *testing.T) {
 	models := ie.WaitModels(acc, 2*time.Second)
 	if len(models) != 1 || models[0].ID != "m1" {
 		t.Fatalf("WaitModels = %+v, want the warmed catalogue [m1]", models)
+	}
+}
+
+func TestGetCachedModelsRetainsLastGoodOnFailure(t *testing.T) {
+	ie, acc := newSlowModelsEngine(t, 0, false)
+	if _, err := ie.GetModels(context.Background(), acc); err != nil {
+		t.Fatal(err)
+	}
+	k := key("models", cacheKey(acc.Provider, acc.UID))
+	for range maxConsecutiveFailures {
+		_, _ = ie.doFetch(context.Background(), k, acc, func(core.Core) (any, error) {
+			return nil, errors.New("temporary failure")
+		})
+	}
+	if models := ie.GetCachedModels(acc); len(models) != 1 || models[0].ID != "m1" {
+		t.Errorf("model limit unavailable after failed refresh: %+v", models)
+	}
+	ie.Invalidate(acc)
+	if models := ie.GetCachedModels(acc); models != nil {
+		t.Errorf("explicit invalidation should still evict models: %+v", models)
 	}
 }
 

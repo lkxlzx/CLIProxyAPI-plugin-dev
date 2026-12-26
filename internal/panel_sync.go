@@ -2,6 +2,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,15 +145,35 @@ func PanelAccounts(status bool) (PanelSnapshot, error) {
 	x.mu.RLock()
 	ready := x.ready
 	x.mu.RUnlock()
-	if !ready || status {
-		if err := x.refresh(!ready); err != nil && !ready {
-			if s := x.snapshot(); len(s.Rows) > 0 {
-				return s, nil
-			}
-			return PanelSnapshot{}, err
-		}
+	if ready && !status {
+		return x.snapshot(), nil
 	}
-	return x.snapshot(), nil
+	s, err := x.refreshedSnapshot(!ready)
+	if !status && len(s.Rows) > 0 {
+		// Ordinary reads can display pending receipts while the host is down.
+		return s, nil
+	}
+	return s, err
+}
+
+// PanelAccountsFresh reconciles the directory and reloads virtual identities.
+// Unlike an ordinary cached read, a failed refresh retains rows but returns an
+// error so callers never present them as a successful manual refresh.
+func PanelAccountsFresh() (PanelSnapshot, error) {
+	return currentPanel().refreshedSnapshot(true)
+}
+
+func (x *accountIndex) refreshedSnapshot(scanDir bool) (PanelSnapshot, error) {
+	err := x.scan(scanDir)
+	if err == errPanelScanSuperseded {
+		// A concurrent receipt won the commit. Retry once against that version.
+		err = x.scan(scanDir)
+	}
+	s := x.snapshot()
+	if err != nil {
+		s.Stale = true
+	}
+	return s, err
 }
 
 // A watcher callback is never allowed to invent a CPA index. The file first
@@ -222,9 +243,19 @@ func (x *accountIndex) fileChanged(path string, data []byte) {
 	}
 }
 
-// refresh serializes scans, not readers or save receipts. A scan racing an
-// event is discarded rather than labelling old data with the latest revision.
+var errPanelScanSuperseded = errors.New("panel refresh superseded by account change")
+
 func (x *accountIndex) refresh(scanDir bool) error {
+	err := x.scan(scanDir)
+	if err == errPanelScanSuperseded {
+		return nil // Background reconciliation is already queued.
+	}
+	return err
+}
+
+// Serialize scans, not readers or save receipts. A scan racing an event is
+// discarded rather than labelling old data with the latest revision.
+func (x *accountIndex) scan(scanDir bool) error {
 	x.refreshMu.Lock()
 	defer x.refreshMu.Unlock()
 	x.mu.RLock()
@@ -236,6 +267,9 @@ func (x *accountIndex) refresh(scanDir bool) error {
 	x.mu.RUnlock()
 	files, err := hostauth.ManagedAuthFiles()
 	if err != nil {
+		x.mu.Lock()
+		x.stale = true
+		x.mu.Unlock()
 		return err
 	}
 	dir := hostauth.CachedAuthDir()
@@ -292,7 +326,7 @@ func (x *accountIndex) refresh(scanDir bool) error {
 			if !info.Mode().IsRegular() {
 				continue
 			}
-			if known && prev.Entry.Path == e.Path && prev.modified.Equal(info.ModTime()) && prev.size == info.Size() && prev.Base.State != "pending_verify" && !multi {
+			if !scanDir && known && prev.Entry.Path == e.Path && prev.modified.Equal(info.ModTime()) && prev.size == info.Size() && prev.Base.State != "pending_verify" && !multi {
 				next[key] = prev.withHost(e)
 				continue
 			}
@@ -320,12 +354,12 @@ func (x *accountIndex) refresh(scanDir bool) error {
 			continue
 		}
 		// Runtime-only and virtual accounts have no unique readable file.
-		if known && !scanDir && prev.Base.State == "ready" {
+		if known && !scanDir && prev.Base.State == "ready" && prev.Base.Index == e.AuthIndex {
 			next[key] = prev.withHost(e)
 			continue
 		}
 		acc, _ := loadManagedAccount(e)
-		if acc == nil && known {
+		if acc == nil && known && prev.Base.Index == e.AuthIndex {
 			next[key] = prev.withHost(e)
 			continue
 		}
@@ -344,11 +378,12 @@ func (x *accountIndex) refresh(scanDir bool) error {
 			next[key] = r
 		}
 	}
+	carryPanelVersions(old, next)
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if x.generation != start {
 		x.reconcile()
-		return nil
+		return errPanelScanSuperseded
 	}
 	for k := range x.rows {
 		if _, ok := next[k]; !ok {
@@ -358,7 +393,8 @@ func (x *accountIndex) refresh(scanDir bool) error {
 	for _, r := range next {
 		x.put(r)
 	}
-	x.ready = true
+	x.ready, x.stale = true, false
+	x.lastSuccess = time.Now()
 	return nil
 }
 

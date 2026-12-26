@@ -33,8 +33,6 @@ func invalidateGrowthCache(authIndex string) {
 // autoClaimEnabledCount returns how many of the given (non-disabled, currently
 // listed) accounts have automatic claiming enabled in the persisted state.
 func autoClaimEnabledCount(authIndexes []string) int {
-	pluginStateMu.Lock()
-	defer pluginStateMu.Unlock()
 	st := loadPluginState()
 	n := 0
 	for _, idx := range authIndexes {

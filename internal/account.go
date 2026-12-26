@@ -83,14 +83,7 @@ func FindAccountEntry(idx string) (hostauth.HostAuthEntry, *core.Account, error)
 		return hostauth.HostAuthEntry{}, nil, err
 	}
 	e := hostauth.HostAuthEntry{AuthIndex: resp.AuthIndex, Name: resp.Name, Path: resp.Path, Provider: string(ProvForAccountEntry(hostauth.HostAuthEntry{Name: resp.Name}, raw))}
-	acc, perr := core.Dispatch(ProvForAccountEntry(e, raw)).ParseCredential(raw)
-	if acc != nil {
-		// Same proxy lift as AccountFromEntry: ParseCredential does not populate
-		// ProxyURL, so callers of FindAccountEntry (check-in, account detail,
-		// growth) signed through the DIRECT connection, ignoring the account's
-		// configured egress proxy.
-		acc.ProxyURL = shared.FirstNonEmpty(StringFromAuthRaw(raw, "proxy_url"), StringFromAuthRaw(raw, "proxy"))
-	}
+	acc, perr := accountFromDocument(e, raw)
 	return e, acc, perr
 }
 
@@ -162,20 +155,12 @@ func recentBucketEnd(label string, now time.Time) (time.Time, bool) {
 	return end, true
 }
 
-// ChatEndpointFor returns the upstream chat-completions URL for an account's
-// provider so the detail panel can display it (codearts/wb credentials do not
-// carry it in a uniform field). Hosts mirror the per-provider chat constants.
+// ChatEndpointFor delegates product selection to the registered core.
 func ChatEndpointFor(acc *core.Account) string {
-	if acc == nil {
-		return ""
-	}
-	switch acc.Provider {
-	case core.ProviderCodeArts:
-		return "https://snap-access.cn-north-4.myhuaweicloud.com/api/v2/chat/completions"
-	case core.ProviderWBCN:
-		return "https://www.workbuddy.cn/v2/chat/completions"
-	case core.ProviderWBIntl:
-		return "https://www.workbuddy.ai/v2/chat/completions"
+	if acc != nil {
+		if c, ok := core.Dispatch(acc.Provider).(interface{ ChatEndpoint(*core.Account) string }); ok {
+			return c.ChatEndpoint(acc)
+		}
 	}
 	return ""
 }

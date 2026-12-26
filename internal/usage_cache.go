@@ -1,12 +1,7 @@
 package internal
 
-// usage_cache.go: short-TTL result cache + single-flight for the merged credit
-// flow. The detail modal re-opens on every 2.5s poll, and each call used to
-// walk the official get-user-request-usage ledger (up to 20 pages) plus a
-// foreground credit refresh — hammering the upstream and stalling the modal.
-// This cache coalesces concurrent callers and serves a recent snapshot.
-
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -14,6 +9,8 @@ import (
 )
 
 const usageFlowTTL = 30 * time.Second
+
+type usageFlowWindow struct{ account, start, end string }
 
 type usageFlowEntry struct {
 	rows    []UsageRow
@@ -25,68 +22,76 @@ type usageFlowEntry struct {
 
 var (
 	usageFlowMu    sync.Mutex
-	usageFlowCache = map[string]usageFlowEntry{}
-	usageFlowSF    = map[string]*usageFlowCall{}
+	usageFlowCache = map[usageFlowWindow]usageFlowEntry{}
+	usageFlowSF    = map[usageFlowWindow]*usageFlowCall{}
 )
 
-type usageFlowCall struct {
-	done chan struct{}
-	rows []UsageRow
-	src  string
-	meta map[string]any
+// The registered pointer is the generation token. Invalidation detaches all
+// windows for an account without keeping a permanent counter per account.
+type usageFlowCall struct{ done chan struct{} }
+
+func usageFlowKey(acc *core.Account, start, end string) usageFlowWindow {
+	return usageFlowWindow{CreditKey(string(acc.Provider), acc.UID), start, end}
 }
 
-func usageFlowKey(acc *core.Account, start, end string) string {
-	return CreditKey(string(acc.Provider), acc.UID) + "|" + start + "|" + end
-}
-
-// CachedMergedCreditHistory returns MergedCreditHistory with a short TTL cache
-// and single-flight so concurrent modal opens share one upstream walk.
 func CachedMergedCreditHistory(acc *core.Account, start, end string) ([]UsageRow, string) {
 	rows, src, _ := CachedMergedCreditHistoryDetailed(acc, start, end)
 	return rows, src
 }
 
-// CachedMergedCreditHistoryDetailed returns rows, source label and per-source
-// metadata from the same cached snapshot. Metadata is copied so callers cannot
-// mutate a shared cache entry.
+// CachedMergedCreditHistoryDetailed returns independent copies of a single
+// immutable snapshot, including a non-nil empty list for a valid empty window.
 func CachedMergedCreditHistoryDetailed(acc *core.Account, start, end string) ([]UsageRow, string, map[string]any) {
 	if acc == nil {
 		return nil, "local", map[string]any{}
 	}
+	return cachedUsageFlow(acc, start, end, func() ([]UsageRow, string, map[string]any) {
+		return MergedCreditHistoryDetailed(acc, start, end)
+	})
+}
+
+func cachedUsageFlow(acc *core.Account, start, end string, load func() ([]UsageRow, string, map[string]any)) ([]UsageRow, string, map[string]any) {
 	key := usageFlowKey(acc, start, end)
-	now := time.Now()
-
-	usageFlowMu.Lock()
-	if e, ok := usageFlowCache[key]; ok && e.fetched && now.Sub(e.at) < usageFlowTTL {
-		rows, src, meta := e.rows, e.source, cloneUsageMeta(e.meta)
-		usageFlowMu.Unlock()
-		return rows, src, meta
+	if key.account == "" {
+		return load()
 	}
-	if call, ok := usageFlowSF[key]; ok {
+	for {
+		usageFlowMu.Lock()
+		if e, ok := usageFlowCache[key]; ok && e.fetched && time.Since(e.at) < usageFlowTTL {
+			usageFlowMu.Unlock()
+			return slices.Clone(e.rows), e.source, cloneUsageMeta(e.meta)
+		}
+		if call := usageFlowSF[key]; call != nil {
+			usageFlowMu.Unlock()
+			<-call.done
+			// Re-check the generation after waking; an invalidation may have
+			// happened even after a successful publication.
+			continue
+		}
+		call := &usageFlowCall{done: make(chan struct{})}
+		usageFlowSF[key] = call
 		usageFlowMu.Unlock()
-		<-call.done
-		return call.rows, call.src, cloneUsageMeta(call.meta)
+
+		var entry usageFlowEntry
+		defer func() {
+			usageFlowMu.Lock()
+			defer usageFlowMu.Unlock()
+			if usageFlowSF[key] != call {
+				return
+			}
+			if entry.fetched {
+				usageFlowCache[key] = entry
+			}
+			delete(usageFlowSF, key)
+			close(call.done)
+		}()
+		rows, src, meta := load()
+		entry = usageFlowEntry{rows: rows, source: src, meta: meta, at: time.Now(), fetched: true}
+		return slices.Clone(rows), src, cloneUsageMeta(meta)
 	}
-	call := &usageFlowCall{done: make(chan struct{})}
-	usageFlowSF[key] = call
-	usageFlowMu.Unlock()
-
-	rows, src, meta := MergedCreditHistoryDetailed(acc, start, end)
-
-	usageFlowMu.Lock()
-	call.rows, call.src, call.meta = rows, src, meta
-	usageFlowCache[key] = usageFlowEntry{rows: rows, source: src, meta: meta, at: time.Now(), fetched: true}
-	delete(usageFlowSF, key)
-	close(call.done)
-	usageFlowMu.Unlock()
-	return rows, src, cloneUsageMeta(meta)
 }
 
 func cloneUsageMeta(in map[string]any) map[string]any {
-	if in == nil {
-		return map[string]any{}
-	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {
 		out[k] = v
@@ -94,19 +99,24 @@ func cloneUsageMeta(in map[string]any) map[string]any {
 	return out
 }
 
-// InvalidateUsageFlowCache drops the cached merged flow for one account (or
-// all accounts when acc is nil) so the next read re-walks the official ledger.
+// InvalidateUsageFlowCache removes every window for one account (nil: all).
+// Wake waiters immediately; an old leader may finish for its original caller
+// but no longer owns a cache slot or the replacement flight's registration.
 func InvalidateUsageFlowCache(acc *core.Account) {
 	usageFlowMu.Lock()
 	defer usageFlowMu.Unlock()
-	if acc == nil {
-		usageFlowCache = map[string]usageFlowEntry{}
-		return
+	matches := func(k usageFlowWindow) bool {
+		return acc == nil || k.account == CreditKey(string(acc.Provider), acc.UID)
 	}
-	prefix := CreditKey(string(acc.Provider), acc.UID) + "|"
 	for k := range usageFlowCache {
-		if len(k) >= len(prefix) && k[:len(prefix)] == prefix {
+		if matches(k) {
 			delete(usageFlowCache, k)
+		}
+	}
+	for k, call := range usageFlowSF {
+		if matches(k) {
+			delete(usageFlowSF, k)
+			close(call.done)
 		}
 	}
 }

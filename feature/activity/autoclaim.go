@@ -5,9 +5,13 @@ package activity
 // Persisted in a sidecar *.dat under the host auth dir.
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +31,7 @@ const (
 )
 
 type autoClaimConfig struct {
+	ProgressOnly    bool     `json:"progress_only,omitempty"`
 	Enabled         bool     `json:"enabled"`
 	Time            string   `json:"time"`
 	Actions         []string `json:"actions,omitempty"`
@@ -106,15 +111,8 @@ type pluginStateFile struct {
 
 var (
 	pluginStateMu         sync.Mutex
-	autoClaimRunMu        sync.Mutex
 	autoClaimLocksMu      sync.Mutex
 	autoClaimAccountLocks = map[string]*sync.Mutex{}
-	schedOnce             sync.Once
-	// schedStop is closed by StopSchedulers to halt all background tickers when
-	// the host unloads/reloads the plugin (otherwise they keep hitting upstream
-	// and re-binding the 8788 callback port).
-	schedStop     = make(chan struct{})
-	schedStopOnce sync.Once
 )
 
 func pluginStatePath() string {
@@ -124,50 +122,68 @@ func pluginStatePath() string {
 var (
 	pluginStateOverride *pluginStateFile
 	pluginStateSaveErr  error
-	pluginStateMuHeld   bool
 )
 
+func pluginStateSnapshot() (*pluginStateFile, error) {
+	pluginStateMu.Lock()
+	defer pluginStateMu.Unlock()
+	return readPluginState()
+}
+
 func loadPluginState() *pluginStateFile {
-	if pluginStateOverride != nil {
-		return pluginStateOverride
-	}
-	st := &pluginStateFile{AutoClaim: map[string]autoClaimConfig{}}
-	shared.LoadJSONFile(pluginStatePath(), st)
-	if st.AutoClaim == nil {
-		st.AutoClaim = map[string]autoClaimConfig{}
+	st, err := pluginStateSnapshot()
+	if err != nil {
+		shared.Log("warn", "activity state unavailable", map[string]any{"error": err.Error()})
+		return &pluginStateFile{AutoClaim: map[string]autoClaimConfig{}}
 	}
 	return st
 }
 
-func savePluginState(st *pluginStateFile) error {
-	if pluginStateSaveErr != nil {
-		return pluginStateSaveErr
-	}
+// A failed read is not an empty store. Never overwrite unreadable progress
+// with a new intent marker: the missing data could include a paid chat.
+func readPluginState() (*pluginStateFile, error) {
 	if pluginStateOverride != nil {
-		return nil
+		st := *pluginStateOverride
+		st.AutoClaim = maps.Clone(st.AutoClaim)
+		if st.AutoTravel != nil {
+			travel := *st.AutoTravel
+			st.AutoTravel = &travel
+		}
+		return &st, nil
 	}
-	return shared.SaveJSONFile(pluginStatePath(), st)
+	st := &pluginStateFile{}
+	raw, err := os.ReadFile(pluginStatePath())
+	if err == nil {
+		if err = json.Unmarshal(raw, st); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if st.AutoClaim == nil {
+		st.AutoClaim = map[string]autoClaimConfig{}
+	}
+	return st, nil
 }
 
 func updatePluginState(mutate func(*pluginStateFile) error) error {
 	pluginStateMu.Lock()
 	defer pluginStateMu.Unlock()
-	st := loadPluginState()
-	if err := mutate(st); err != nil {
+	st, err := readPluginState()
+	if err != nil {
 		return err
 	}
-	if err := savePluginState(st); err != nil {
-		// Persist failure must be visible to the caller; the in-memory override
-		// still keeps the progress marker so the process cannot silently replay.
-		if pluginStateOverride != nil {
-			pluginStateOverride = st
-		}
+	if err = mutate(st); err != nil {
 		return err
+	}
+	if pluginStateSaveErr != nil {
+		return pluginStateSaveErr
 	}
 	if pluginStateOverride != nil {
 		pluginStateOverride = st
+		return nil
 	}
-	return nil
+	return shared.SaveJSONFile(pluginStatePath(), st)
 }
 
 // autoClaimAccountLock returns the per-account run mutex. Different accounts
@@ -394,7 +410,7 @@ func HandleAutoClaimGet() internal.ManagementResponse {
 		if acc, aerr := internal.AccountFromEntry(e); aerr == nil && acc != nil {
 			cfg = migrateAutoClaimConfig(cfg, acc.Provider)
 		}
-		v := autoClaimView(e.AuthIndex, cfg, ok)
+		v := autoClaimView(e.AuthIndex, cfg, ok && !cfg.ProgressOnly)
 		v["name"] = e.Name
 		v["label"] = e.Label
 		items = append(items, v)
@@ -424,6 +440,7 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 	var setErr error
 	if err := updatePluginState(func(st *pluginStateFile) error {
 		cfg = st.AutoClaim[authIndex]
+		cfg.ProgressOnly = false
 		wasEnabled := cfg.Enabled
 		oldTime := cfg.Time
 		if req.Enabled != nil {
@@ -478,400 +495,239 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 	}
 	out := map[string]any{"ok": true, "item": autoClaimView(authIndex, cfg, true)}
 	if req.RunNow {
-		e, _, err := internal.FindAccountEntry(authIndex)
-		acc, aerr := internal.AccountFromEntry(e)
-		if err != nil || aerr != nil || acc == nil {
+		_, acc, err := internal.FindAccountEntry(authIndex)
+		if err != nil || acc == nil {
 			out["run_error"] = "account not found"
-		} else if !autoClaimAccountLock(authIndex).TryLock() {
+		} else if lock := autoClaimAccountLock(authIndex); !lock.TryLock() {
 			out["run_error"] = "该账号已有自动领取任务正在执行，请稍后再试"
 		} else {
-			out["run_triggered"] = true
-			out["run_result"] = "已触发，后台执行中"
-			runID := fmt.Sprintf("auto-%d", time.Now().UnixNano())
-			out["run_id"] = runID
-			out["run_state"] = "running"
-			cfg.RunID = runID
-			cfg.RunState = "running"
-			_ = updatePluginState(func(st *pluginStateFile) error {
-				u := st.AutoClaim[authIndex]
-				u.RunID = runID
-				u.RunState = "running"
-				st.AutoClaim[authIndex] = u
-				return nil
-			})
-			go func(authIndex string, acc *core.Account, cfg autoClaimConfig) {
-				defer autoClaimAccountLock(authIndex).Unlock()
-				result, errRun := runAutoClaimForAccount(acc, authIndex, cfg)
-				stampAutoClaimResult(authIndex, result, errRun, time.Now())
-				internal.Info.Invalidate(acc)
-				invalidateGrowthCache(authIndex)
-			}(authIndex, acc, cfg)
+			started := time.Now()
+			run, err := beginAutoRun(authIndex, started, false)
+			if err != nil {
+				lock.Unlock()
+				out["run_error"] = err.Error()
+			} else if !workers.launch(func(ctx context.Context) {
+				defer lock.Unlock()
+				executeAutoRun(ctx, authIndex, acc, run, started)
+			}) {
+				finishAutoRun(authIndex, run.RunID, "", context.Canceled, started)
+				lock.Unlock()
+				out["run_error"] = "activity workers stopped"
+			} else {
+				out["run_triggered"] = true
+				out["run_result"] = "已触发，后台执行中"
+				out["run_id"], out["run_state"] = run.RunID, run.RunState
+				out["item"] = autoClaimView(authIndex, run, true)
+			}
 		}
 	}
 	return internal.JSONResp(http.StatusOK, out)
 }
 
-// persistActionProgress writes the per-action progress for the CST business
-// day. It returns an error so the caller can refuse to start a side-effecting
-// action when the progress cannot be durably recorded.
 func persistActionProgress(authIndex, businessDay string, progress map[string]string, attempts map[string]int) error {
-	return updatePluginState(func(st *pluginStateFile) error {
-		u := st.AutoClaim[authIndex]
-		u.ProgressDate = businessDay
-		u.ActionProgress = make(map[string]string, len(progress))
-		for k, v := range progress {
-			u.ActionProgress[k] = v
-		}
-		if len(attempts) > 0 {
-			u.ActionAttempts = make(map[string]int, len(attempts))
-			for k, v := range attempts {
-				u.ActionAttempts[k] = v
-			}
-		} else {
-			u.ActionAttempts = nil
-		}
-		st.AutoClaim[authIndex] = u
-		return nil
-	})
+	p := &actionProgress{authIndex: authIndex, day: businessDay, states: progress, attempts: attempts}
+	return p.save("", "")
 }
 
-// runAutoClaimForAccount executes the configured action chain for one account.
+func autoDue(cfg autoClaimConfig, now time.Time) bool {
+	now = schedNowCST(now)
+	today := now.Format(time.DateOnly)
+	if !cfg.Enabled || cfg.LastRunDate == today {
+		return false
+	}
+	p, err := time.Parse("15:04", cfg.Time)
+	if err != nil || now.Hour()*60+now.Minute() < p.Hour()*60+p.Minute() {
+		return false
+	}
+	if cfg.LastAttemptDate == "" || cfg.LastAttemptDate == today {
+		if retry, err := time.Parse(time.RFC3339, cfg.RetryAfter); err == nil && now.Before(retry) {
+			return false
+		}
+	}
+	return true
+}
+
+var errNotDue = errors.New("auto-claim no longer due")
+
+// Recheck under the account lock and in the same write as the new identity.
+func beginAutoRun(authIndex string, now time.Time, scheduled bool) (autoClaimConfig, error) {
+	var cfg autoClaimConfig
+	err := updatePluginState(func(st *pluginStateFile) error {
+		cfg = st.AutoClaim[authIndex]
+		if scheduled && !autoDue(cfg, now) {
+			return errNotDue
+		}
+		cfg.RunID = "auto-" + wb_cn.GrowthClientToken()
+		cfg.RunState = "running"
+		cfg.LastResult = ""
+		cfg.LastRunAt = now.Format(time.RFC3339)
+		st.AutoClaim[authIndex] = cfg
+		return nil
+	})
+	return cfg, err
+}
+
+func executeAutoRun(ctx context.Context, authIndex string, acc *core.Account, cfg autoClaimConfig, started time.Time) {
+	var result string
+	var err error
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("auto-claim panic: %v", r)
+		}
+		finishAutoRun(authIndex, cfg.RunID, result, err, started)
+		invalidateGrowthCache(authIndex)
+	}()
+	result, err = runAutoActions(ctx, acc, authIndex, cfg, schedNowCST(started).Format(time.DateOnly))
+}
+
 func runAutoClaimForAccount(acc *core.Account, authIndex string, cfg autoClaimConfig) (string, error) {
+	return runAutoActions(context.Background(), acc, authIndex, cfg, shared.TodayCST())
+}
+
+func runAutoActions(ctx context.Context, acc *core.Account, authIndex string, cfg autoClaimConfig, day string) (string, error) {
 	if acc == nil {
-		return "", fmt.Errorf("nil account")
+		return "", errors.New("nil account")
 	}
-	// Manual RunNow may target a disabled account whose token the background
-	// ticker never refreshes; pre-refresh before running the action chain.
-	if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, authIndex); fresh != nil {
-		acc = fresh
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	region := internal.ProviderRegion(acc.Provider)
-	actions := effectiveAutoActions(cfg, acc.Provider)
-	interval := time.Duration(cfg.IntervalSeconds) * time.Second
-	if interval <= 0 {
-		interval = time.Duration(defaultAutoClaimIntervalSeconds) * time.Second
-	}
+	p := newActionProgress(authIndex, cfg.RunID, day, cfg)
+	interval := time.Duration(max(1, cfg.IntervalSeconds)) * time.Second
 	var parts []string
 	var firstErr error
-	executed := 0
-	ranActions := 0
-	businessDay := shared.NowCST().Format("2006-01-02")
-	// Actions are persisted with progress per CST business day so a retry after
-	// one action fails does not replay actions that already succeeded.
-	progress := map[string]string{}
-	attempts := map[string]int{}
-	if cfg.ProgressDate == businessDay {
-		for k, v := range cfg.ActionProgress {
-			progress[k] = v
+	executed, confirmed := 0, 0
+	for _, action := range effectiveAutoActions(cfg, acc.Provider) {
+		if ctx.Err() != nil {
+			return strings.Join(parts, "；"), ctx.Err()
 		}
-		for k, v := range cfg.ActionAttempts {
-			attempts[k] = v
-		}
-	}
-	saveProgress := func(action, state string) error {
-		progress[action] = state
-		return persistActionProgress(authIndex, businessDay, progress, attempts)
-	}
-	// persistFailure tracks a post-action write failure: the outcome is unknown
-	// to durable storage, so the action must not be replayed automatically.
-	persistFailure := false
-	if err := updatePluginState(func(st *pluginStateFile) error {
-		u := st.AutoClaim[authIndex]
-		if u.RunID == "" {
-			u.RunID = cfg.RunID
-		}
-		if u.RunState == "" {
-			u.RunState = "running"
-		}
-		st.AutoClaim[authIndex] = u
-		return nil
-	}); err != nil {
-		return "", fmt.Errorf("persist run state: %w", err)
-	}
-	for _, action := range actions {
 		key := strings.ToLower(strings.TrimSpace(action))
-		// daily_bonus = CN daily chat-activity report. Intl now uses check-in,
-		// which is handled by the "checkin" action below.
-		if key == "daily_bonus" && region != "cn" {
-			progress[key] = "skipped"
-			parts = append(parts, "每日活跃不适用于当前区域")
-			continue
-		}
-		if key != "daily_bonus" && region != "cn" && region != "intl" && region != "codearts" {
-			continue
-		}
-		if progress[key] == "succeeded" {
-			parts = append(parts, "已跳过已完成:"+key)
-			continue
-		}
-		if progress[key] == "in_progress" || progress[key] == "unknown" {
-			parts = append(parts, "待核对未知:"+key)
-			continue
-		}
-		// Pre-write an in-progress marker before any side-effecting call. If the
-		// process dies or the call times out, the marker remains and the next
-		// run refuses to replay the action until it is reconciled.
-		if err := saveProgress(key, "in_progress"); err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("progress persist failed: %w", err)
-			}
-			parts = append(parts, "进度持久化失败，已停止:"+key)
-			break
-		}
-		// Per-action same-day retry cap: a repeatedly failing action must not
-		// be re-sent indefinitely in tight loops. Successful/unknown actions are
-		// handled by progress above; failed actions stop after maxActionAttempts.
-		if attempts[key] >= maxActionAttemptsPerDay {
-			parts = append(parts, "今日重试已达上限:"+key)
-			progress[key] = "failed"
-			continue
-		}
-		attempts[key]++
-		_ = persistActionProgress(authIndex, businessDay, progress, attempts)
-		if executed > 0 && interval > 0 {
-			time.Sleep(interval)
-		}
-		executed++
-		ranActions++
-		actionOK := true
-		actionUnknown := false
+		applicable := acc.Provider == core.ProviderWBCN
 		switch key {
 		case "checkin":
-			if acc.Provider != core.ProviderWBCN && acc.Provider != core.ProviderWBIntl && acc.Provider != core.ProviderCodeArts {
-				parts = append(parts, "签到不适用于当前账号")
-				progress[key] = "skipped"
-				continue
-			}
-			r := checkinOne(acc, authIndex)
-			ok, _ := r["ok"].(bool)
-			status := shared.Str(r["status"])
-			if !ok && status != "no_activity" {
-				msg := fmt.Sprintf("%v", r["message"])
-				if firstErr == nil {
-					firstErr = fmt.Errorf("%s", msg)
-				}
-				if isAmbiguousActionErr(fmt.Errorf("%s", msg)) {
-					parts = append(parts, "签到结果未知，待核对")
-					actionOK = false
-					actionUnknown = true
-				} else {
-					parts = append(parts, "签到失败")
-					actionOK = false
-				}
-			} else if status == "no_activity" {
-				parts = append(parts, "签到无活动")
-			} else if status == "already" {
-				parts = append(parts, "签到已签")
-			} else {
-				parts = append(parts, "签到成功")
-			}
-		case "growth_tasks":
-			if acc.Provider != core.ProviderWBCN {
-				parts = append(parts, "成长任务不适用于当前账号")
-				progress[key] = "skipped"
-				continue
-			}
-			credit, logs, err := runGrowthTaskAutomation(acc, true)
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				if isAmbiguousActionErr(err) {
-					parts = append(parts, "任务执行结果未知，待核对")
-					actionOK = false
-					actionUnknown = true
-				} else {
-					parts = append(parts, "任务执行失败")
-					actionOK = false
-				}
-			} else if len(logs) > 0 {
-				parts = append(parts, fmt.Sprintf("成长任务 +%d [%s]", credit, strings.Join(logs, "；")))
-			} else {
-				parts = append(parts, fmt.Sprintf("成长任务 +%d", credit))
-			}
-		case "travel":
-			if acc.Provider != core.ProviderWBCN {
-				parts = append(parts, "猫猫旅行不适用于当前账号")
-				progress[key] = "skipped"
-				continue
-			}
-			if msg, err := runAutoTravel(acc, authIndex); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				if isAmbiguousActionErr(err) {
-					parts = append(parts, "猫猫旅行结果未知，待核对")
-					actionOK = false
-					actionUnknown = true
-				} else {
-					parts = append(parts, "猫猫旅行失败")
-					actionOK = false
-				}
-			} else {
-				parts = append(parts, msg)
-			}
-		case "streak_lottery":
-			if acc.Provider != core.ProviderWBCN {
-				parts = append(parts, "连登抽奖不适用于当前账号")
-				progress[key] = "skipped"
-				continue
-			}
-			if msg, err := runAutoStreakLottery(acc); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				if isAmbiguousActionErr(err) {
-					parts = append(parts, "连登抽奖结果未知，待核对")
-					actionOK = false
-					actionUnknown = true
-				} else {
-					parts = append(parts, "连登抽奖失败")
-					actionOK = false
-				}
-			} else {
-				parts = append(parts, msg)
-			}
-		case "buddy_open":
-			if acc.Provider != core.ProviderWBCN {
-				parts = append(parts, "盲盒不适用于当前账号")
-				progress[key] = "skipped"
-				continue
-			}
-			if msg, err := autoOpenBuddy(acc); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				if isAmbiguousActionErr(err) {
-					parts = append(parts, "盲盒开启结果未知，待核对")
-					actionOK = false
-					actionUnknown = true
-				} else {
-					parts = append(parts, "盲盒开启失败")
-					actionOK = false
-				}
-			} else {
-				parts = append(parts, msg)
-			}
-		case "daily_bonus":
-			// CN: one real model request + report (the model request is what
-			// the server counts as daily activity / consecutive login). The
-			// conversation and the report are tracked as sub-steps so a failed
-			// report never replays a successful conversation.
-			if progress["daily_bonus:chat"] != "succeeded" {
-				chatUnknown, cerr := cnDailyActivityChatOutcome(acc, authIndex)
-				if cerr != nil {
-					if firstErr == nil {
-						firstErr = cerr
-					}
-					if chatUnknown {
-						// The request may have reached upstream; do NOT auto-retry
-						// the conversation. Leave an unknown marker for manual
-						// reconciliation.
-						progress[key] = "unknown"
-						progress["daily_bonus:chat"] = "unknown"
-						parts = append(parts, "每日活跃对话结果未知，待核对")
-						actionOK = false
-						actionUnknown = true
-					} else {
-						parts = append(parts, "每日活跃对话失败")
-						actionOK = false
-					}
-				} else if serr := saveProgress("daily_bonus:chat", "succeeded"); serr != nil {
-					if firstErr == nil {
-						firstErr = serr
-					}
-					parts = append(parts, "每日活跃对话完成但进度保存失败")
-					actionOK = false
-				}
-			}
-			if actionOK && !actionUnknown {
-				if rerr := reportActivity(acc); rerr != nil {
-					if firstErr == nil {
-						firstErr = rerr
-					}
-					parts = append(parts, "每日活跃上报失败")
-					actionOK = false
-				} else {
-					parts = append(parts, "每日活跃成功")
-				}
-			}
+			applicable = applicable || acc.Provider == core.ProviderCodeArts || acc.Provider == core.ProviderWBIntl
+		case "growth_tasks", "travel", "streak_lottery", "buddy_open", "daily_bonus":
 		default:
-			parts = append(parts, "未知动作:"+key)
-			progress[key] = "skipped"
+			applicable = false
+		}
+		if !applicable {
+			parts = append(parts, "不适用于当前账号:"+key)
+			// An unrecognized action must never erase a sub-step or uncertain marker.
+			if strings.Contains(key, ":") || uncertain(p.states[key]) || p.states[key] == "succeeded" {
+				continue
+			}
+			if err := p.save(key, "skipped"); err != nil {
+				return strings.Join(parts, "；"), err
+			}
 			continue
 		}
-		if actionUnknown {
-			if serr := saveProgress(key, "unknown"); serr != nil {
-				persistFailure = true
-				if firstErr == nil {
-					firstErr = serr
-				}
-				parts = append(parts, "结果未知且进度持久化失败:"+key)
+		if uncertain(p.states[key]) || (key == "daily_bonus" && (uncertain(p.states["daily_bonus:chat"]) || uncertain(p.states["daily_bonus:report"]))) {
+			parts = append(parts, "待核对未知:"+key)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s 结果未知，待核对", key)
 			}
-		} else if actionOK {
-			if serr := saveProgress(key, "succeeded"); serr != nil {
-				persistFailure = true
-				if firstErr == nil {
-					firstErr = serr
+			continue
+		}
+		if p.states[key] == "succeeded" {
+			parts = append(parts, "已跳过已完成:"+key)
+			confirmed++
+			continue
+		}
+		if p.attempts[key] >= maxActionAttemptsPerDay {
+			parts = append(parts, "今日重试已达上限:"+key)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("今日重试已达上限:%s", key)
+			}
+			continue
+		}
+		if executed > 0 && !waitActivity(ctx, interval) {
+			return strings.Join(parts, "；"), ctx.Err()
+		}
+		p.attempts[key]++
+		var msg string
+		var err error
+		if key == "daily_bonus" {
+			var status string
+			status, err = p.runDaily(ctx, acc)
+			msg = "每日活跃成功"
+			if status == "already" {
+				msg = "每日活跃已完成"
+			}
+			if err != nil {
+				msg = err.Error()
+				// A failed post-call write must not be overwritten by another action.
+				if status == "unknown" || uncertain(p.states["daily_bonus:chat"]) || uncertain(p.states["daily_bonus:report"]) {
+					return strings.Join(append(parts, msg), "；"), err
 				}
-				parts = append(parts, "执行成功但进度持久化失败:"+key)
 			}
 		} else {
-			// A failed action may or may not have reached upstream. Keep a
-			// failed marker so a retry is allowed, but preserve any sub-step
-			// successes already recorded (e.g. daily_bonus:chat).
-			if serr := saveProgress(key, "failed"); serr != nil {
-				persistFailure = true
-				if firstErr == nil {
-					firstErr = serr
+			if err = p.save(key, "in_progress"); err != nil {
+				return strings.Join(parts, "；"), fmt.Errorf("progress persist failed: %w", err)
+			}
+			// Manual RunNow may target disabled credentials skipped by the STS ticker.
+			if key != "checkin" {
+				acc = internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, authIndex)
+			}
+			msg, err = runAutoAction(ctx, acc, authIndex, key)
+			state := "succeeded"
+			if err != nil {
+				state = "failed"
+				if isAmbiguousActionErr(err) {
+					state = "unknown"
+					msg += "，结果未知，待核对"
 				}
-				parts = append(parts, "失败结果持久化失败:"+key)
+			}
+			if saveErr := p.save(key, state); saveErr != nil {
+				return strings.Join(append(parts, msg), "；"), fmt.Errorf("%s 结果保存失败: %w", key, saveErr)
 			}
 		}
-	}
-	if persistFailure {
-		// Refuse further automatic replay until the operator reconciles; the
-		// in-memory marker remains in the override map when a store error was
-		// injected.
-		if len(parts) == 0 {
-			parts = append(parts, "进度持久化异常")
-		}
-	} else if len(progress) > 0 {
-		// Persist skipped/not-applicable classifications recorded during the
-		// run so a later retry does not re-evaluate them as unexecuted.
-		_ = persistActionProgress(authIndex, businessDay, progress, attempts)
-	}
-	if firstErr != nil && len(progress) > 0 {
-		// Some actions may have completed before the failure. Surface that as
-		// partial rather than a flat failed state so the UI can report it.
-		anyOK := false
-		for _, st := range progress {
-			if st == "succeeded" {
-				anyOK = true
-				break
-			}
-		}
-		if anyOK {
-			_ = updatePluginState(func(st *pluginStateFile) error {
-				u := st.AutoClaim[authIndex]
-				u.RunState = "partial"
-				st.AutoClaim[authIndex] = u
-				return nil
-			})
+		parts = append(parts, msg)
+		executed++
+		if err == nil {
+			confirmed++
+		} else if firstErr == nil {
+			firstErr = err
 		}
 	}
 	internal.Info.Invalidate(acc)
-	if len(parts) == 0 || ranActions == 0 {
-		if len(parts) == 0 {
-			parts = append(parts, "无可执行动作")
-		}
-		// Nothing ran: report a non-nil error so the run is not stamped as a
-		// successful day and retried later if actions become applicable.
-		if firstErr == nil {
-			firstErr = fmt.Errorf("no applicable actions for %s", acc.Provider)
-		}
+	if confirmed == 0 && firstErr == nil {
+		firstErr = fmt.Errorf("no applicable actions for %s", acc.Provider)
 	}
 	return strings.Join(parts, "；"), firstErr
+}
+
+func runAutoAction(ctx context.Context, acc *core.Account, authIndex, key string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	switch key {
+	case "checkin":
+		r := checkinOne(ctx, acc, authIndex)
+		status := shared.Str(r["status"])
+		if status == "no_activity" {
+			return "签到无活动", nil
+		}
+		if r["ok"] != true || status == "partial" {
+			return "签到失败", errors.New(firstNonEmptyStr(shared.Str(r["error"]), shared.Str(r["message"]), "签到失败"))
+		}
+		if status == "already" || r["already"] == true {
+			return "签到已签", nil
+		}
+		return "签到成功", nil
+	case "growth_tasks":
+		credit, logs, err := runGrowthTaskAutomation(ctx, acc, true)
+		msg := fmt.Sprintf("成长任务 +%d", credit)
+		if len(logs) > 0 {
+			msg += " [" + strings.Join(logs, "；") + "]"
+		}
+		return msg, err
+	case "travel":
+		return runAutoTravel(ctx, acc, authIndex)
+	case "streak_lottery":
+		return runAutoStreakLottery(ctx, acc)
+	case "buddy_open":
+		return autoOpenBuddy(ctx, acc)
+	}
+	return "", fmt.Errorf("unknown action: %s", key)
 }
 
 // isAmbiguousActionErr reports whether an action error is a transport timeout
@@ -881,16 +737,19 @@ func isAmbiguousActionErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, errActivityTransport) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded") ||
 		strings.Contains(msg, "context canceled") || strings.Contains(msg, "canceled") ||
 		strings.Contains(msg, "eof") || strings.Contains(msg, "connection reset") ||
-		strings.Contains(msg, "http 5")
+		strings.Contains(msg, "http 5") || strings.Contains(msg, "http 408")
 }
 
 // autoOpenBuddy opens the buddy box up to affordable quota.
-func autoOpenBuddy(acc *core.Account) (string, error) {
-	affordable, _, maxOpen, err := fetchBuddyQuota(acc)
+func autoOpenBuddy(ctx context.Context, acc *core.Account) (string, error) {
+	affordable, _, maxOpen, err := fetchBuddyQuota(ctx, acc)
 	if err != nil {
 		return "", err
 	}
@@ -902,7 +761,7 @@ func autoOpenBuddy(acc *core.Account) (string, error) {
 		count = maxOpen
 	}
 	spec, _ := wb_cn.Core{}.GrowthBuddyOpenSpec(acc, count)
-	if _, oerr := internal.GrowthDo(spec); oerr != nil {
+	if _, oerr := growthDo(ctx, spec); oerr != nil {
 		return "", oerr
 	}
 	return fmt.Sprintf("开启盲盒 %d 个", count), nil
@@ -912,8 +771,15 @@ func autoOpenBuddy(acc *core.Account) (string, error) {
 // run is NOT stamped as done-today until maxAutoClaimRetries is exhausted;
 // instead a retry backoff is stored so the next tick can try again.
 func stampAutoClaimResult(authIndex, result string, errRun error, now time.Time) {
+	finishAutoRun(authIndex, "", result, errRun, now)
+}
+
+func finishAutoRun(authIndex, runID, result string, errRun error, now time.Time) {
 	if err := updatePluginState(func(st *pluginStateFile) error {
 		u := st.AutoClaim[authIndex]
+		if u.RunID != runID || (runID != "" && u.RunState != "running") {
+			return errStaleRun
+		}
 		day := now.In(shared.CSTLoc).Format("2006-01-02")
 		// A new business day starts with a clean retry counter; the previous
 		// day's progress stays in the file for reconciliation but is not
@@ -922,7 +788,7 @@ func stampAutoClaimResult(authIndex, result string, errRun error, now time.Time)
 			u.FailCount = 0
 			u.RetryAfter = ""
 		}
-		if u.LastRunDate != "" && u.LastRunDate != day {
+		if u.LastAttemptDate == "" && u.LastRunDate != "" && u.LastRunDate != day {
 			u.FailCount = 0
 			u.RetryAfter = ""
 		}
@@ -937,8 +803,14 @@ func stampAutoClaimResult(authIndex, result string, errRun error, now time.Time)
 		} else {
 			u.LastResult = "失败: " + shared.Truncate(errRun.Error(), 160)
 			u.FailCount++
-			if u.RunState != "partial" {
-				u.RunState = "failed"
+			u.RunState = "failed"
+			if u.ProgressDate == day {
+				for _, state := range u.ActionProgress {
+					if state == "succeeded" {
+						u.RunState = "partial"
+						break
+					}
+				}
 			}
 			if u.FailCount >= maxAutoClaimRetries {
 				u.LastRunDate = day
@@ -949,112 +821,11 @@ func stampAutoClaimResult(authIndex, result string, errRun error, now time.Time)
 		}
 		st.AutoClaim[authIndex] = u
 		return nil
-	}); err != nil {
+	}); err != nil && !errors.Is(err, errStaleRun) {
 		shared.Log("warn", "auto-claim result persist failed", map[string]any{
 			"auth_index": authIndex, "error": err.Error(),
 		})
 	}
-}
-
-// --- scheduler -------------------------------------------------------------
-
-func StartSchedulers() {
-	schedOnce.Do(func() {
-		// STS refresher on its OWN goroutine. Sharing the auto-claim loop meant a
-		// panic in claim/travel killed token renewal too, and the panel kept 401ing
-		// until the process was restarted. Independent goroutine + recover keeps the
-		// renewal lane alive.
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					shared.Log("error", "sts refresh ticker panic", map[string]any{"panic": fmt.Sprintf("%v", r)})
-				}
-			}()
-			select {
-			case <-schedStop:
-				return
-			case <-time.After(5 * time.Second): // let host auth-list load first
-			}
-			runSTSRefreshTick(time.Now())
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-schedStop:
-					return
-				case now := <-ticker.C:
-					runSTSRefreshTick(now)
-				}
-			}
-		}()
-		// Auto-claim lane. No longer carries the STS refresher.
-		go func() {
-			select {
-			case <-schedStop:
-				return
-			case <-time.After(5 * time.Second): // let host auth-list load first
-			}
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-schedStop:
-					return
-				case now := <-ticker.C:
-					runAutoClaimTick(now)
-				}
-			}
-		}()
-		// Fast activity tick (15s), backend-only: refresh every enabled WB-CN
-		// account's cat-travel state (and auto depart/claim) so "arrived →
-		// reward" is picked up promptly even with no browser open. Travel is a
-		// single cheap request per account; this does NOT depend on the UI.
-		go func() {
-			select {
-			case <-schedStop:
-				return
-			case <-time.After(4 * time.Second):
-			}
-			at := time.NewTicker(15 * time.Second)
-			defer at.Stop()
-			for {
-				select {
-				case <-schedStop:
-					return
-				case now := <-at.C:
-					runTravelAutoTick(now)
-				}
-			}
-		}()
-		// Backend "global refresh" cadence (2.5s — the same beat high-frequency
-		// accounts refresh on). Independent of the UI and of the scheduling toggle:
-		// it touches every account's credits, so an IDLE account is re-fetched at
-		// the first tick AFTER one of its packages expires (see infoengine idle
-		// logic), even when no browser is open.
-		go func() {
-			select {
-			case <-schedStop:
-				return
-			case <-time.After(3 * time.Second):
-			}
-			gt := time.NewTicker(2500 * time.Millisecond)
-			defer gt.Stop()
-			for {
-				select {
-				case <-schedStop:
-					return
-				case <-gt.C:
-					internal.RunGlobalCreditTick()
-				}
-			}
-		}()
-	})
-}
-
-// StopSchedulers halts every background ticker started by StartSchedulers. Safe
-// to call multiple times; called from cliproxyPluginShutdown.
-func StopSchedulers() {
-	schedStopOnce.Do(func() { close(schedStop) })
 }
 
 // STS background refresh pacing. A SUCCESS buys stsMinRotateGap; a FAILURE backs
@@ -1079,7 +850,7 @@ var (
 // shared per-auth lock. Accounts serving traffic are additionally rotated by the
 // event-driven request-hit refresh (internal.refreshCredentialOnHit); this tick
 // is the fallback for accounts with no traffic.
-func runSTSRefreshTick(now time.Time) {
+func runSTSRefreshTick(ctx context.Context, now time.Time) {
 	files, err := hostauth.ListAuthFiles()
 	if err != nil {
 		return
@@ -1099,6 +870,9 @@ func runSTSRefreshTick(now time.Time) {
 	}
 	stsRefreshMu.Unlock()
 	for _, e := range files {
+		if ctx.Err() != nil {
+			return
+		}
 		if e.Disabled {
 			continue
 		}
@@ -1142,7 +916,7 @@ func runSTSRefreshTick(now time.Time) {
 	}
 }
 
-func runAutoClaimTick(now time.Time) {
+func runAutoClaimTick(ctx context.Context, now time.Time) {
 	snapshot := loadPluginState()
 	if len(snapshot.AutoClaim) == 0 {
 		return
@@ -1151,56 +925,33 @@ func runAutoClaimTick(now time.Time) {
 	if err != nil {
 		return
 	}
-	byIndex := map[string]hostauth.HostAuthEntry{}
 	for _, f := range files {
-		byIndex[f.AuthIndex] = f
-	}
-	// Reason in CST (matching LastRunDate written via shared.TodayCST), so the
-	// HH:MM schedule and the "already ran today" key agree on a non-CST host.
-	nowCST := schedNowCST(now)
-	today := nowCST.Format("2006-01-02")
-	for authIndex, cfg := range snapshot.AutoClaim {
-		if !cfg.Enabled {
+		if ctx.Err() != nil {
+			return
+		}
+		idx := f.AuthIndex
+		if f.Disabled || !autoDue(snapshot.AutoClaim[idx], now) {
 			continue
 		}
-		f, ok := byIndex[authIndex]
-		if !ok || f.Disabled {
-			continue
-		}
-		p, err := time.Parse("15:04", cfg.Time)
-		if err != nil {
-			continue
-		}
-		if cfg.LastRunDate == today {
-			continue
-		}
-		if cfg.RetryAfter != "" {
-			if ra, perr := time.Parse(time.RFC3339, cfg.RetryAfter); perr == nil && now.Before(ra) {
-				continue
-			}
-		}
-		due := time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(), p.Hour(), p.Minute(), 0, 0, shared.CSTLoc)
-		if nowCST.Before(due) {
-			continue
-		}
-		e, _, aerr := internal.FindAccountEntry(authIndex)
-		acc, perr := internal.AccountFromEntry(e)
-		if aerr != nil || perr != nil || acc == nil {
-			continue
-		}
-		lock := autoClaimAccountLock(authIndex)
+		lock := autoClaimAccountLock(idx)
 		if !lock.TryLock() {
-			continue // manual run in progress for this account
+			continue
 		}
-		// Re-read the persisted config under the account lock: a manual run may
-		// have just updated progress/run state while this tick held a snapshot.
-		if latest, ok := loadPluginState().AutoClaim[authIndex]; ok {
-			cfg = latest
-		}
-		result, errRun := runAutoClaimForAccount(acc, authIndex, cfg)
-		stampAutoClaimResult(authIndex, result, errRun, now)
-		invalidateGrowthCache(authIndex)
-		lock.Unlock()
+		func() {
+			defer lock.Unlock()
+			acc, err := internal.AccountFromEntry(f)
+			if err != nil || acc == nil || ctx.Err() != nil {
+				return
+			}
+			cfg, err := beginAutoRun(idx, now, true)
+			if err != nil {
+				if !errors.Is(err, errNotDue) {
+					shared.Log("warn", "auto-claim start failed", map[string]any{"auth_index": idx, "error": err.Error()})
+				}
+				return
+			}
+			executeAutoRun(ctx, idx, acc, cfg, now)
+		}()
 	}
 }
 
@@ -1210,7 +961,7 @@ func runAutoClaimTick(now time.Time) {
 // The STATE REFRESH is unconditional: the panel's countdown reads from
 // travelStateCache, so it must stay warm even when auto-travel is off and even
 // when no browser is open. Only the ACTIONS are gated by the config.
-func runTravelAutoTick(now time.Time) {
+func runTravelAutoTick(ctx context.Context, now time.Time) {
 	st := loadPluginState()
 	actOnIt := st.AutoTravel != nil && st.AutoTravel.Enabled
 	// Poll every enabled WB-CN account's live travel status directly — do NOT
@@ -1228,6 +979,9 @@ func runTravelAutoTick(now time.Time) {
 	focus := internal.UIFocusAccount()
 	skipActions := focus == internal.UIFocusAll
 	for _, e := range files {
+		if ctx.Err() != nil {
+			return
+		}
 		if e.Disabled {
 			continue
 		}
@@ -1240,10 +994,10 @@ func runTravelAutoTick(now time.Time) {
 		if !actOnIt || skipActions || focused {
 			// State-only refresh: keeps the cached countdown authoritative
 			// without touching the cat.
-			refreshTravelState(acc, e.AuthIndex)
+			refreshTravelState(ctx, acc, e.AuthIndex)
 			continue
 		}
 		// Runs idle→depart / arrived→claim for this account and updates the cache.
-		_, _ = runAutoTravel(acc, e.AuthIndex)
+		_, _ = runAutoTravel(ctx, acc, e.AuthIndex)
 	}
 }

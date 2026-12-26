@@ -6,13 +6,13 @@ package oauth
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
-	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
@@ -257,49 +257,17 @@ func HandleAuthRefresh(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The disk is the source of truth: the host's StorageJSON may already be
-	// stale w.r.t. a rotation done elsewhere. Resolve the auth_index and re-read.
-	authIndex := internal.ResolveAuthIndex(req.AuthID)
-	lockKey := authIndex
-	if lockKey == "" {
-		lockKey = string(prov) + "|" + acc.UID
-	}
-	// Serialize with every other entry point on the SAME lock name; CA
-	// refresh_token is single-use, so a concurrent refresh would spend it twice.
-	refreshLock := internal.AuthRefreshLock(lockKey)
-	refreshLock.Lock()
-	if authIndex != "" {
-		if rawCur, _, gerr := hostauth.GetAuth(authIndex); gerr == nil && len(rawCur) > 0 {
-			if a2, perr := c.ParseCredential(rawCur); perr == nil && a2.UID == acc.UID {
-				acc = a2
-			}
-		}
-	}
-	err = c.RefreshToken(acc)
-	refreshLock.Unlock()
+	acc, err = internal.RenewCredential(c, req.AuthID, acc)
 	if err != nil {
-		// Share the per-auth failure classification with the automatic refresh
-		// path: one WARN per failure chain, permanent rejections parked until
-		// the credential changes. Never log ERROR here — the host prints every
-		// plugin ERROR as a red line and retries this endpoint.
-		internal.RecordRefreshFailure(lockKey, acc, err)
-		return shared.UpstreamErr(401, 0, err.Error()), nil
-	}
-	// Host-driven refresh bypassed the failure-backoff gate; clear it so the
-	// next automatic refresh (fast-path check) sees the rotated credential.
-	internal.ClearRefreshFailure(lockKey)
-	// Rotate the one-time refresh_token back to disk HERE, decoupled from the
-	// host's store outcome. Otherwise a host save 500 leaves a spent token on
-	// disk and the NEXT auto-refresh fails until a manual renew.
-	if authIndex != "" && len(acc.Raw) > 0 {
-		docLock := hostauth.AuthDocLock(authIndex)
-		docLock.Lock()
-		if curRaw, resp, gerr := hostauth.GetAuth(authIndex); gerr == nil {
-			if serr := hostauth.SaveAuth(resp.Name, internal.MergePreservingManagedFields(curRaw, acc.Raw)); serr != nil {
-				shared.Log("error", "auth.refresh persist failed", map[string]any{"auth": authIndex, "err": serr.Error()})
-			}
+		message := shared.RedactSecrets(err.Error())
+		switch {
+		case errors.Is(err, internal.ErrRefreshRejected):
+			return shared.UpstreamErr(http.StatusUnauthorized, 0, message), nil
+		case errors.Is(err, internal.ErrCredentialChanged):
+			return shared.Err("credential_changed", message, http.StatusConflict), nil
+		default:
+			return shared.Err("credential_persist_failed", message, http.StatusBadGateway), nil
 		}
-		docLock.Unlock()
 	}
 	var next time.Time
 	if planner, ok := c.(core.RefreshPlanner); ok {

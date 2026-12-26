@@ -58,17 +58,25 @@ func schedBandFor(pri int64) map[string]any {
 	return schedBands[len(schedBands)-1]
 }
 
+// A missing key is allowed for partial projections. An explicitly empty index
+// identifies a display-only row, even if the host reports a previous success.
+func pendingIndex(view map[string]any) bool {
+	idx, present := view["auth_index"]
+	return (present && shared.Str(idx) == "") || shared.Str(view["credential_state"]) == "pending_index"
+}
+
 // EffectiveStatus resolves the single display status the "可用状态" badge shows:
 // disabled | error | pending | active | unknown.
 func EffectiveStatus(view map[string]any) string {
-	if shared.Truthy(view["disabled"]) {
+	status := shared.Str(view["status"])
+	if shared.Truthy(view["disabled"]) || status == "disabled" {
 		return "disabled"
 	}
-	if shared.Truthy(view["unavailable"]) {
+	if shared.Truthy(view["unavailable"]) || status == "unavailable" || status == "error" {
 		return "error"
 	}
-	if s := shared.Str(view["status"]); s == "error" {
-		return "error"
+	if pendingIndex(view) || status == "pending" || status == "refreshing" {
+		return "pending"
 	}
 	// Recent request failures that are NOT permanent credential loss must stay
 	// distinguishable: 429 (quota) is a transient limit, 4xx (failed) may be a
@@ -78,13 +86,7 @@ func EffectiveStatus(view map[string]any) string {
 	if lr := shared.Str(view["latest_request_status"]); lr == "error" || lr == "mixed" || lr == "auth" {
 		return "error"
 	}
-	if s := shared.Str(view["status"]); s == "pending" || s == "refreshing" {
-		return "pending"
-	}
-	if lr := shared.Str(view["latest_request_status"]); lr == "success" {
-		return "active"
-	}
-	if s := shared.Str(view["status"]); s == "active" || s == "available" {
+	if shared.Str(view["latest_request_status"]) == "success" || status == "active" || status == "available" {
 		return "active"
 	}
 	return "unknown"
@@ -276,6 +278,20 @@ func creditsKnown(credits map[string]any) bool {
 	return hasRemain && hasSize
 }
 
+// schedulingGate accepts nested account credits or the flattened credits poll.
+// Like PrecheckCreditsFloor, equality trips the guard, but an unknown balance
+// or an unlimited plan isn't zero. Never discard an explicit guard result.
+func schedulingGate(view, credits map[string]any, eff string) (floorActive, triggered, eligible bool) {
+	floor := shared.ToFloat(view["credits_floor"])
+	floorActive = floor > 0
+	triggered = shared.Truthy(view["floor_triggered"]) || shared.Truthy(view["trigger"])
+	if floorActive && credits["remain"] != nil && credits["size"] != nil && !shared.Truthy(credits["unlimited"]) {
+		remain := shared.ToFloat(credits["remain"])
+		triggered = triggered || (remain >= 0 && shared.ToFloat(credits["size"]) >= 0 && remain <= floor)
+	}
+	return floorActive, triggered, eff == "active" && !triggered
+}
+
 // AccountUI builds the precomputed presentation fields for one account view.
 // The frontend reads these directly and performs no arithmetic.
 func AccountUI(view map[string]any) map[string]any {
@@ -284,6 +300,7 @@ func AccountUI(view map[string]any) map[string]any {
 	statusText := StatusText(eff, mixed)
 
 	credits, _ := view["credits"].(map[string]any)
+	floorActive, triggered, eligible := schedulingGate(view, credits, eff)
 	remain := shared.ToFloat(credits["remain"])
 	used := shared.ToFloat(credits["used"])
 	size := shared.ToFloat(credits["size"])
@@ -358,14 +375,9 @@ func AccountUI(view map[string]any) map[string]any {
 		"credits_remain":      remain,
 		"credits_used":        used,
 		"credits_size":        size,
-		"floor_active":        shared.ToFloat(view["credits_floor"]) > 0,
-		// Match PrecheckCreditsFloor: remain <= floor trips (including 0 and
-		// overdrawn), but unlimited/unknown balances never trip. The old
-		// remain > 0 guard hid the "already at 0" case the executor rejects.
-		"floor_triggered": shared.ToFloat(view["credits_floor"]) > 0 && !unlimited && creditsKnown(credits) && remain <= shared.ToFloat(view["credits_floor"]),
-		// Scheduling eligibility mirrors the executor: disabled/error status or
-		// a triggered credits floor removes the account from routing.
-		"scheduling_eligible": eff == "active" && !(shared.ToFloat(view["credits_floor"]) > 0 && !unlimited && creditsKnown(credits) && remain <= shared.ToFloat(view["credits_floor"])),
+		"floor_active":        floorActive,
+		"floor_triggered":     triggered,
+		"scheduling_eligible": eligible,
 		"expiry_label":        schedExpiryLabel(exp),
 		"days_label":          schedDaysText(exp["nearest_days"], exp["nearest_known"]),
 		"health_result":       healthResult(eff, quotaRisk, quotaLow),
@@ -381,7 +393,7 @@ func recentRequestError(view map[string]any) map[string]any {
 	if lr == "" || lr == "ok" || lr == "success" {
 		return nil
 	}
-	msg := shared.Str(view["status_message"])
+	msg := shared.FirstNonEmpty(shared.Str(view["last_message"]), shared.Str(view["status_message"]))
 	out := map[string]any{"status": lr, "message": msg}
 	switch lr {
 	case "auth":
@@ -573,7 +585,8 @@ func computeSchedWeightFromCredits(credits map[string]any) int64 {
 // derived by reducing over the account array.
 func SumUI(views []map[string]any) map[string]any {
 	var cnCount, intlCount, caCount, healthy, attention, lowQuota, disabled, unknown int
-	var cnRemain, intlRemain, caRemain, cnConsume, intlConsume, caConsume float64
+	var cnRemain, intlRemain, caRemain float64
+	consumption := map[string]*consumptionTotal{"cn": {}, "intl": {}, "codearts": {}}
 	var cnExpiring, intlExpiring, caExpiring float64
 	var checked, lit, autoOn, todo, taskTotal, taskDone int
 	for _, v := range views {
@@ -611,20 +624,19 @@ func SumUI(views []map[string]any) map[string]any {
 				// Unlimited-sentinel accounts (-1/-1) must not reduce the pool sum.
 				remain = 0
 			}
-			consume := shared.ToFloat(v["today_consumed"])
+			if total := consumption[region]; total != nil {
+				total.add(v)
+			}
 			todayExp := todayExpiringCredits(credits)
 			switch region {
 			case "cn":
 				cnRemain += remain
-				cnConsume += consume
 				cnExpiring += todayExp
 			case "intl":
 				intlRemain += remain
-				intlConsume += consume
 				intlExpiring += todayExp
 			case "codearts":
 				caRemain += remain
-				caConsume += consume
 				caExpiring += todayExp
 			}
 			ck, _ := v["checkin"].(map[string]any)
@@ -670,10 +682,21 @@ func SumUI(views []map[string]any) map[string]any {
 	var schedRequests int64
 	for _, v := range views {
 		ui, _ := v["ui"].(map[string]any)
-		if shared.Truthy(v["disabled"]) {
+		if shared.Truthy(v["disabled"]) || shared.Str(v["status"]) == "disabled" || pendingIndex(v) {
 			continue
 		}
-		if shared.Str(ui["effective_status"]) == "active" {
+		// Requests and bands describe the whole table, including parked rows.
+		// Only the participating count requires both status and floor clearance.
+		eff := EffectiveStatus(v)
+		if eff == "unknown" {
+			eff = shared.Str(ui["effective_status"])
+		}
+		eligible, ok := ui["scheduling_eligible"].(bool)
+		if !ok { // older summary inputs without an explicit routing decision
+			credits, _ := v["credits"].(map[string]any)
+			_, _, eligible = schedulingGate(v, credits, eff)
+		}
+		if eligible && eff == "active" && !shared.Truthy(ui["floor_triggered"]) {
 			schedActive++
 		}
 		schedRequests += int64(shared.ToFloat(ui["requests"]))
@@ -681,7 +704,7 @@ func SumUI(views []map[string]any) map[string]any {
 			bandCounts[shared.Str(b["key"])]++
 		}
 	}
-	return map[string]any{
+	sum := map[string]any{
 		"sched_active":      schedActive,
 		"sched_requests":    schedRequests,
 		"sched_band_counts": bandCounts,
@@ -697,9 +720,6 @@ func SumUI(views []map[string]any) map[string]any {
 		"cn_remain":         shared.Round2(cnRemain),
 		"intl_remain":       shared.Round2(intlRemain),
 		"codearts_remain":   shared.Round2(caRemain),
-		"cn_consume":        shared.Round2(cnConsume),
-		"intl_consume":      shared.Round2(intlConsume),
-		"codearts_consume":  shared.Round2(caConsume),
 		"cn_expiring":       shared.Round2(cnExpiring),
 		"intl_expiring":     shared.Round2(intlExpiring),
 		"codearts_expiring": shared.Round2(caExpiring),
@@ -710,6 +730,37 @@ func SumUI(views []map[string]any) map[string]any {
 		"auto_on":           autoOn,
 		"todo":              todo,
 	}
+	for region, total := range consumption {
+		status := "complete"
+		var amount any = shared.Round2(total.value)
+		if total.incomplete {
+			amount, status = nil, "unknown"
+			if total.hasData {
+				status = "partial"
+			}
+		} else if region == "codearts" {
+			status = "local"
+		}
+		sum[region+"_consume"], sum[region+"_consume_status"] = amount, status
+	}
+	return sum
+}
+
+// An incomplete account makes its regional total incomplete, not zero.
+type consumptionTotal struct {
+	value               float64
+	hasData, incomplete bool
+}
+
+func (t *consumptionTotal) add(v map[string]any) {
+	status := shared.Str(v["today_consumed_status"])
+	if v["today_consumed"] == nil || status == "partial" || status == "unknown" {
+		t.incomplete = true
+		t.hasData = t.hasData || status == "partial"
+		return
+	}
+	t.hasData = true
+	t.value += shared.ToFloat(v["today_consumed"])
 }
 
 // PackageView augments a package map with the backend-computed display fields
@@ -777,7 +828,11 @@ func AccountCreditsUI(it map[string]any) map[string]any {
 	known := it["remain"] != nil && it["size"] != nil
 	quotaRisk := known && !unlimited && (remain <= 0 || percent <= 0)
 	quotaLow := known && !unlimited && !quotaRisk && percent <= 20
+	floorActive, triggered, eligible := schedulingGate(it, it, EffectiveStatus(it))
 	return map[string]any{
+		"floor_active":        floorActive,
+		"floor_triggered":     triggered,
+		"scheduling_eligible": eligible,
 		"quota_risk":          quotaRisk,
 		"quota_low":           quotaLow,
 		"unlimited":           unlimited,
@@ -841,7 +896,13 @@ func StatusUI(it map[string]any) map[string]any {
 	}
 	eff := EffectiveStatus(norm)
 	mixed := shared.Str(norm["latest_request_status"]) == "mixed"
-	eligible := !shared.Truthy(norm["disabled"]) && shared.Str(norm["status"]) != "error"
+	// A status-only response has no authority to clear a previously tripped
+	// floor. Omit floor fields; the client combines this gate with its snapshot.
+	credits, _ := norm["credits"].(map[string]any)
+	if credits == nil {
+		credits = norm
+	}
+	_, _, eligible := schedulingGate(norm, credits, eff)
 	return map[string]any{
 		"effective_status":    eff,
 		"status_text":         StatusText(eff, mixed),

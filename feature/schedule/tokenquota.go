@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
@@ -34,15 +33,10 @@ import (
 
 const tokenQuotaKey = "token_quota"
 
-var quotaMu sync.Mutex
-
-// ledgerMu serialises usage ledger read-modify-write so concurrent usage.handle
-// for the same account cannot lose increments. (Distinct from quotaMu which
-// guards the persist/write step.)
-var ledgerMu sync.Mutex
-
 // tokenQuotaConfig is the persisted per-account quota record.
 type tokenQuotaConfig struct {
+	// Per-execution receipts are committed with the counters and survive manual resets.
+	UsageEvents  map[string]bool           `json:"usage_events,omitempty"`
 	Enabled      bool                      `json:"enabled"`
 	LimitTokens  int64                     `json:"limit_tokens"`
 	Period       string                    `json:"period"`
@@ -551,8 +545,6 @@ func HandleTokenQuotaSet(body []byte) internal.ManagementResponse {
 	if err := json.Unmarshal(body, &req); err != nil {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 	}
-	quotaMu.Lock()
-	defer quotaMu.Unlock()
 	idx := internal.ResolveAuthIndex(req.AuthIndex)
 	if idx == "" {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "auth_index required"})
@@ -600,8 +592,6 @@ func HandleTokenQuotaReset(body []byte) internal.ManagementResponse {
 		AuthIndex string `json:"auth_index"`
 	}
 	_ = json.Unmarshal(body, &req)
-	quotaMu.Lock()
-	defer quotaMu.Unlock()
 	idx := internal.ResolveAuthIndex(req.AuthIndex)
 	if idx == "" {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "auth_index required"})
@@ -673,38 +663,6 @@ func quotaLimitExceeded(authIndex string) bool {
 	return bucket.UsedTokens >= q.LimitTokens
 }
 
-// --- request interception (token quota admission gate) ---------------------
-//
-// Two entry points, mirroring V2 quota_runtime.go:
-//   - request.intercept_after: pre-admission gate. Estimates the request's token
-//     cost, adds any in-flight reservations, and terminates with 429 when it would
-//     exceed the account/model quota. Reserves the estimate so concurrent
-//     in-flight requests can't jointly overrun.
-//   - usage.handle: the host reports the ACTUAL token usage after the request;
-//     we release the reservation and fold the real numbers into the ledger.
-
-type tokenQuotaReservation struct {
-	RequestID string // the id usage.handle will report (also the map key)
-	Key       string // account bucket: "uid:<auth_index>"
-	Model     string
-	Tokens    int64
-	ExpiresAt time.Time
-}
-
-var (
-	quotaResMu        sync.Mutex
-	quotaReservations = map[string]tokenQuotaReservation{}
-)
-
-// stringFromMetadata reads a trimmed string field from a metadata map.
-func stringFromMetadata(md map[string]any, key string) string {
-	if md == nil {
-		return ""
-	}
-	s, _ := md[key].(string)
-	return strings.TrimSpace(s)
-}
-
 // estimateTokenQuotaRequest estimates prompt+max_output tokens for a request.
 func estimateTokenQuotaRequest(body []byte) int64 {
 	if len(body) == 0 {
@@ -761,120 +719,6 @@ func EstimateInputTokens(body []byte) int64 {
 		asciiBytes += 16
 	}
 	return int64(asciiBytes/4 + nonASCIIBytes/3 + 64)
-}
-
-// sweepExpiredReservationsLocked deletes every reservation past its expiry. The
-// caller must hold quotaResMu. Keeps the map bounded even for reservations that
-// are never released by usage.handle (failed/aborted requests, missing ids).
-func sweepExpiredReservationsLocked(now time.Time) {
-	for id, r := range quotaReservations {
-		if r.ExpiresAt.Before(now) {
-			delete(quotaReservations, id)
-		}
-	}
-}
-
-func quotaPendingTokens(key, model string, now time.Time) int64 {
-	var total int64
-	quotaResMu.Lock()
-	defer quotaResMu.Unlock()
-	sweepExpiredReservationsLocked(now)
-	for _, r := range quotaReservations {
-		if r.Key != key {
-			continue
-		}
-		if model == "" || r.Model == model {
-			total += r.Tokens
-		}
-	}
-	return total
-}
-
-func tokenQuotaErrorBody(message string) []byte {
-	raw, _ := json.Marshal(map[string]any{
-		"error": map[string]any{
-			"message": message, "type": "insufficient_quota",
-			"code": "workbuddy_token_quota_exceeded", "param": nil,
-		},
-	})
-	return raw
-}
-
-// findQuotaKey resolves the quota store key (and loaded config) for an auth from
-// auth_index or auth_id. V3 stores quota in the auth doc, so we load it via getAuth.
-func findQuotaByAuth(authIndex, authID string) (name string, q *tokenQuotaConfig, ok bool) {
-	idx := strings.TrimSpace(authIndex)
-	if idx == "" {
-		// Fall back to matching authID against the auth list.
-		if files, err := hostauth.ListAuthFiles(); err == nil {
-			for _, f := range files {
-				if authID != "" && f.ID == authID {
-					idx = f.AuthIndex
-					break
-				}
-			}
-		}
-	}
-	if idx == "" {
-		return "", nil, false
-	}
-	raw, resp, err := hostauth.GetAuth(idx)
-	if err != nil {
-		return "", nil, false
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return "", nil, false
-	}
-	return resp.Name, loadQuota(doc), true
-}
-
-// PrecheckTokenQuota runs before the upstream call from the executor: returns
-// exceeded=true (with a cool-down hint) when the account/model is already over.
-// The shared account remainder and the model-specific remainder are both
-// checked; the effective remainder is the smaller of the two.
-func PrecheckTokenQuota(authIndex, authID, model string, body []byte) (bool, int, string) {
-	// Normalise the ref to a real auth_index so quota lookup AND the pending-key
-	// match the reservations created by intercept_after (keyed on auth_index).
-	// The executor passes its auth record ID; the host metadata path passes an
-	// auth_index — accept either.
-	authIndex = internal.ResolveAuthIndex(internal.FirstNonEmptyLocal(authIndex, authID))
-	_, q, ok := findQuotaByAuth(authIndex, "")
-	if !ok || q == nil || !q.Enabled {
-		return false, 0, ""
-	}
-	now := time.Now()
-	// Select usage for the configured period window. The lifetime ledger is not
-	// rolled/zeroed here.
-	bucket := quotaBucket(q, now)
-	m := quotaModelName(model)
-	estimate := estimateTokenQuotaRequest(body)
-	pending := quotaPendingTokens("uid:"+authIndex, "", now)
-	accountExceeded := false
-	if q.LimitTokens > 0 && bucket.UsedTokens+pending+estimate > q.LimitTokens {
-		accountExceeded = true
-	}
-	modelExceeded := false
-	if limit, key := modelLimitFor(q, m); limit > 0 {
-		used := int64(0)
-		if c := quotaBucketModel(bucket, key); c != nil {
-			used = c.UsedTokens
-		}
-		modelPending := quotaPendingTokens("uid:"+authIndex, key, now)
-		if used+modelPending+estimate > limit {
-			modelExceeded = true
-		}
-	}
-	if accountExceeded && modelExceeded {
-		return true, 60, "WorkBuddy account and model token quota exceeded for " + m
-	}
-	if accountExceeded {
-		return true, 60, "WorkBuddy account token quota exceeded for " + m
-	}
-	if modelExceeded {
-		return true, 60, "WorkBuddy model token quota exceeded for " + m
-	}
-	return false, 0, ""
 }
 
 // quotaUsedPercent is the clamped used/limit percentage (0 when unlimited/0).

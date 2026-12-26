@@ -26,7 +26,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
@@ -57,18 +57,6 @@ const (
 // errNoLedger marks providers without an official request-usage ledger.
 var errNoLedger = errors.New("provider has no official usage ledger")
 
-type ledgerEntry struct {
-	credit float64
-	at     time.Time
-	failed bool
-}
-
-var (
-	ledgerMu       sync.Mutex
-	ledgerCache    = map[string]ledgerEntry{}
-	ledgerInflight = map[string]bool{}
-)
-
 func ledgerKey(acc *core.Account) string {
 	if acc == nil || acc.UID == "" {
 		return ""
@@ -82,87 +70,7 @@ func hasOfficialLedger(acc *core.Account) bool {
 	return acc != nil && (acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderWBIntl)
 }
 
-// TodayConsumedFromAPILedger returns today's total credit spend straight from
-// the official ledger. Returns (0, false) when the account/provider has no
-// ledger (CodeArts) or the request failed — callers fall back to the local
-// ledger in that case.
-func TodayConsumedFromAPILedger(acc *core.Account) (float64, bool) {
-	if !hasOfficialLedger(acc) {
-		return 0, false
-	}
-	key := ledgerKey(acc)
-	if key == "" {
-		return 0, false
-	}
-
-	ledgerMu.Lock()
-	if e, ok := ledgerCache[key]; ok && time.Since(e.at) < ledgerTTL {
-		ledgerMu.Unlock()
-		if e.failed {
-			return 0, false
-		}
-		return e.credit, true
-	}
-	ledgerMu.Unlock()
-
-	total, ok := fetchTodayFromLedger(acc)
-	ledgerMu.Lock()
-	ledgerCache[key] = ledgerEntry{credit: total, at: time.Now(), failed: !ok}
-	ledgerMu.Unlock()
-	if !ok {
-		return 0, false
-	}
-	return total, true
-}
-
-// TodayConsumedFromAPILedgerCached is the NON-BLOCKING variant used by poll
-// handlers. It returns the cached total immediately (stale allowed) and
-// refreshes stale/missing entries in the background (deduplicated per account).
-// A cold cache returns (0, false); the next poll has the authoritative value.
-func TodayConsumedFromAPILedgerCached(acc *core.Account) (float64, bool) {
-	if !hasOfficialLedger(acc) {
-		return 0, false
-	}
-	key := ledgerKey(acc)
-	if key == "" {
-		return 0, false
-	}
-	ledgerMu.Lock()
-	e, ok := ledgerCache[key]
-	need := false
-	if !ok || time.Since(e.at) >= ledgerTTL {
-		if !ledgerInflight[key] {
-			ledgerInflight[key] = true
-			need = true
-		}
-	}
-	ledgerMu.Unlock()
-	if need {
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					ledgerMu.Lock()
-					delete(ledgerInflight, key)
-					ledgerMu.Unlock()
-					shared.Log("error", "ledger refresh panic", map[string]any{"auth": key, "panic": fmt.Sprintf("%v", r)})
-				}
-			}()
-			total, ok := fetchTodayFromLedger(acc)
-			ledgerMu.Lock()
-			ledgerCache[key] = ledgerEntry{credit: total, at: time.Now(), failed: !ok}
-			delete(ledgerInflight, key)
-			ledgerMu.Unlock()
-		}()
-	}
-	if !ok || e.failed {
-		return 0, false
-	}
-	return e.credit, true
-}
-
-// UsageRow is one row of the merged credit-flow view: official consumption
-// rows (source=official, amount = -credit) plus locally recorded grant rows
-// (source=local, amount > 0).
+// UsageRow is a consumption, grant or local fallback row in the merged view.
 type UsageRow struct {
 	Time         string  `json:"time"`
 	Type         string  `json:"type"`
@@ -207,76 +115,81 @@ type usagePageResult struct {
 // officialUsagePageData walks every official ledger page in [start, end].
 // Page size 200 is the server cap for CN; intl accepts the same value.
 func officialUsagePageData(acc *core.Account, start, end string) (usagePageResult, error) {
-	out := usagePageResult{rows: make([]UsageRow, 0, 128)}
 	if !hasOfficialLedger(acc) {
-		return out, errNoLedger
+		return usagePageResult{}, errNoLedger
 	}
-	seen := 0
-	lastTotal := 0
-	totalKnown := false
-	prevSig := ""
-	deadline := time.Now().Add(usageWalkBudget)
+	return walkUsagePages(time.Now, func(page int, timeout time.Duration) ([]UsageRow, int, bool, error) {
+		return fetchUsagePage(acc, start, end, page, timeout)
+	})
+}
+
+// Only a consistent declared total can prove completion. Keep usable rows and
+// the last reliable count even if a later request fails or makes no progress.
+func walkUsagePages(now func() time.Time, fetch func(int, time.Duration) ([]UsageRow, int, bool, error)) (usagePageResult, error) {
+	out := usagePageResult{rows: make([]UsageRow, 0, 128)}
+	seen := make(map[string]bool)
+	deadline := now().Add(usageWalkBudget)
 	for page := 1; page <= ledgerMaxPages; page++ {
-		if page > 1 && time.Now().After(deadline) {
-			out.total = lastTotal
-			out.totalKnown = totalKnown
-			out.truncated = true
-			out.reason = "time budget exceeded"
+		remaining := deadline.Sub(now())
+		if remaining <= 0 {
+			out.truncated, out.reason = true, "time budget exceeded"
 			return out, nil
 		}
-		pageRows, total, err := fetchUsagePage(acc, start, end, page)
+		rows, total, known, err := fetch(page, min(remaining, usagePageTimeout))
 		if err != nil {
+			out.truncated = out.pages > 0
+			out.reason = err.Error()
 			return out, err
 		}
 		out.pages = page
-		if page == 1 {
-			lastTotal = total
-			totalKnown = total > 0
+		// Some responses use zero as an unknown-total sentinel despite
+		// returning records. Keep walking instead of discarding later pages.
+		if total == 0 && (len(rows) > 0 || len(out.rows) > 0) {
+			known = false
 		}
-		if len(pageRows) == 0 {
-			out.total = lastTotal
-			out.totalKnown = totalKnown
-			out.complete = totalKnown && seen >= lastTotal
-			if !out.complete {
-				out.reason = "empty page before known total"
+		changed := known && out.totalKnown && total != out.total
+		if known {
+			out.total, out.totalKnown = total, true
+		}
+		if len(rows) > 0 {
+			sig := pageSignature(rows)
+			if seen[sig] {
+				out.truncated, out.reason = true, "duplicate page (no progress)"
+				return out, nil
 			}
-			return out, nil
+			seen[sig] = true
+			out.rows = append(out.rows, rows...)
 		}
-		// Duplicate-page / no-progress guard: an upstream that ignores pageNum
-		// keeps returning page 1 forever. Comparing the page signature stops
-		// the walk instead of appending the same rows repeatedly or spinning
-		// to the cap and calling the result truncated.
-		sig := pageSignature(pageRows)
-		if page > 1 && sig == prevSig {
-			out.total = lastTotal
-			out.totalKnown = totalKnown
-			out.truncated = true
-			out.reason = "duplicate page (no progress)"
-			return out, nil
-		}
-		prevSig = sig
-		out.rows = append(out.rows, pageRows...)
-		seen += len(pageRows)
-		if total > 0 {
-			lastTotal = total
-			totalKnown = true
-		}
-		if totalKnown && seen >= lastTotal {
-			out.total = lastTotal
-			out.totalKnown = true
+		switch {
+		case changed || (out.totalKnown && len(out.rows) > out.total):
+			out.total, out.totalKnown = 0, false
+			out.truncated, out.reason = true, "inconsistent usage total"
+		case out.totalKnown && len(out.rows) == out.total:
 			out.complete = true
-			return out, nil
+		case len(rows) == 0 && out.totalKnown:
+			out.truncated, out.reason = true, "empty page before known total"
+		case len(rows) == 0:
+			out.reason = "unknown usage total"
+		default:
+			continue
 		}
+		return out, nil
 	}
-	out.total = lastTotal
-	out.totalKnown = totalKnown
 	out.truncated = true
-	if totalKnown {
+	out.reason = "page cap reached with unknown total"
+	if out.totalKnown {
 		out.reason = "page cap reached before known total"
-	} else {
-		out.reason = "page cap reached with unknown total"
 	}
 	return out, nil
+}
+
+func (p usagePageResult) metadata(asOf, start, end string) UsageFetchMeta {
+	m := UsageFetchMeta{Supported: true, OK: p.pages > 0, Rows: len(p.rows), Fetched: len(p.rows), Total: p.total, TotalKnown: p.totalKnown,
+		Complete: p.complete, Truncated: p.truncated, Error: p.reason, AsOf: asOf}
+	if p.complete {
+		m.Coverage = start + ".." + end
+	}
+	return m
 }
 
 // pageSignature builds a stable fingerprint of one page's rows. Request IDs
@@ -294,6 +207,7 @@ func pageSignature(rows []UsageRow) string {
 		b.WriteString(r.Model)
 		b.WriteByte('|')
 		b.WriteString(r.Note)
+		fmt.Fprintf(&b, "|%g|%s|%s", r.Amount, r.Client, r.AgentPurpose)
 		b.WriteByte(';')
 	}
 	if b.Len() == 0 {
@@ -307,32 +221,26 @@ func sha256HexShort(v string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// officialUsageRows walks every official ledger page in [start, end].
-func officialUsageRows(acc *core.Account, start, end string) ([]UsageRow, error) {
-	r, err := officialUsagePageData(acc, start, end)
-	return r.rows, err
-}
-
 // fetchUsagePage fetches one page of the account's official ledger as
 // UsageRows, returning the page's total row count for pagination.
-func fetchUsagePage(acc *core.Account, start, end string, page int) ([]UsageRow, int, error) {
+func fetchUsagePage(acc *core.Account, start, end string, page int, timeout time.Duration) ([]UsageRow, int, bool, error) {
 	if acc.Provider == core.ProviderWBIntl {
 		spec, err := (wb_intl.Core{}).UsageDetailSpec(acc, wb_intl.UsageQuery{
 			Start: start, End: end, PageNum: page, PageSize: usageDetailPageSize,
 		})
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
-		if spec.Timeout <= 0 || spec.Timeout > usagePageTimeout {
-			spec.Timeout = usagePageTimeout
+		if spec.Timeout <= 0 || spec.Timeout > timeout {
+			spec.Timeout = timeout
 		}
 		raw, err := GrowthDoRaw(spec)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		p, err := wb_intl.ParseUsagePage(raw)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		rows := make([]UsageRow, 0, len(p.Records))
 		for _, r := range p.Records {
@@ -343,24 +251,24 @@ func fetchUsagePage(acc *core.Account, start, end string, page int) ([]UsageRow,
 				RequestID: r.RequestID, AgentPurpose: r.AgentPurpose, Source: "official",
 			})
 		}
-		return rows, p.Total, nil
+		return rows, p.Total, p.TotalKnown, nil
 	}
 	spec, err := (wb_cn.Core{}).UsageDetailSpec(acc, wb_cn.UsageQuery{
 		Start: start, End: end, PageNum: page, PageSize: usageDetailPageSize,
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
-	if spec.Timeout <= 0 || spec.Timeout > usagePageTimeout {
-		spec.Timeout = usagePageTimeout
+	if spec.Timeout <= 0 || spec.Timeout > timeout {
+		spec.Timeout = timeout
 	}
 	raw, err := GrowthDoRaw(spec)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	p, err := wb_cn.ParseUsagePage(raw)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	rows := make([]UsageRow, 0, len(p.Records))
 	for _, r := range p.Records {
@@ -371,7 +279,7 @@ func fetchUsagePage(acc *core.Account, start, end string, page int) ([]UsageRow,
 			RequestID: r.RequestID, AgentPurpose: r.AgentPurpose, Source: "official",
 		})
 	}
-	return rows, p.Total, nil
+	return rows, p.Total, p.TotalKnown, nil
 }
 
 func usageType(credit float64) string {
@@ -388,26 +296,6 @@ func firstNonEmptyUsage(vs ...string) string {
 		}
 	}
 	return ""
-}
-
-// fetchTodayFromLedger walks every ledger page inside [today 00:00, now] and
-// sums the credit column.
-func fetchTodayFromLedger(acc *core.Account) (float64, bool) {
-	now := shared.NowCST()
-	start := shared.FormatCST(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()), "2006-01-02 15:04:05")
-	end := shared.FormatCST(now, "2006-01-02 15:04:05")
-
-	rows, err := officialUsageRows(acc, start, end)
-	if err != nil {
-		return 0, false
-	}
-	total := 0.0
-	for _, r := range rows {
-		if r.Amount < 0 {
-			total += -r.Amount
-		}
-	}
-	return RoundCredit(total), true
 }
 
 // UsageRange is one of the preset windows offered by the UI.
@@ -462,54 +350,35 @@ func MergedCreditHistory(acc *core.Account, start, end string) ([]UsageRow, stri
 // source contributed; metadata lets callers distinguish partial, empty and
 // failed official results without silently mixing local history into them.
 func MergedCreditHistoryDetailed(acc *core.Account, start, end string) ([]UsageRow, string, map[string]any) {
-	now := shared.NowCSTString()
+	now := shared.NowCST()
+	stamp := now.Format(time.DateTime)
 	meta := map[string]any{
-		"usage":       UsageFetchMeta{Supported: hasOfficialLedger(acc), AsOf: now, Coverage: start + ".." + end},
-		"grants":      UsageFetchMeta{Supported: acc != nil && (acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderWBIntl), AsOf: now, Coverage: start + ".." + end},
-		"snapshot_id": usageSnapshotID(acc, start, end, now),
-		"snapshot_at": now,
-		"expires_at":  shared.NowCST().Add(usageFlowTTL).Format("2006-01-02 15:04:05"),
+		"snapshot_id": usageSnapshotID(acc, start, end, fmt.Sprintf("%s/%d", stamp, usageSnapshotSeq.Add(1))),
+		"snapshot_at": stamp,
+		"expires_at":  now.Add(usageFlowTTL).Format(time.DateTime),
 	}
-	usageMeta := meta["usage"].(UsageFetchMeta)
-	grantsMeta := meta["grants"].(UsageFetchMeta)
 	rows := make([]UsageRow, 0, 128)
-	officialOK := false
+	usageMeta := UsageFetchMeta{Error: errNoLedger.Error()}
 	if hasOfficialLedger(acc) {
-		if pageData, err := officialUsagePageData(acc, start, end); err == nil {
-			rows = append(rows, pageData.rows...)
-			officialOK = true
-			usageMeta.OK = true
-			usageMeta.Rows = len(pageData.rows)
-			usageMeta.Fetched = len(pageData.rows)
-			usageMeta.Total = pageData.total
-			usageMeta.TotalKnown = pageData.totalKnown
-			usageMeta.Truncated = pageData.truncated
-			usageMeta.Complete = pageData.complete
-			if pageData.reason != "" {
-				usageMeta.Error = pageData.reason
-			}
-		} else {
+		data, err := officialUsagePageData(acc, start, end)
+		usageMeta = data.metadata(stamp, start, end)
+		if err != nil {
 			usageMeta.Error = err.Error()
 		}
-	} else {
-		usageMeta.Error = errNoLedger.Error()
+		rows = append(rows, data.rows...)
 	}
-	grantRows, grantsOK, grantMeta := officialGrantRowsDetailed(acc, start, end)
-	grantsMeta = grantMeta
-	if grantsOK {
-		rows = append(rows, grantRows...)
-		grantsMeta.OK = true
-		grantsMeta.Rows = len(grantRows)
-		grantsMeta.Fetched = len(grantRows)
-		grantsMeta.Complete = true
-	}
-	meta["usage"] = usageMeta
-	meta["grants"] = grantsMeta
-	if officialOK || grantsOK {
+	grants, grantsOK, grantMeta := officialGrantRowsDetailed(acc, start, end)
+	meta["usage"], meta["grants"] = usageMeta, grantMeta
+	if usageMeta.OK || grantsOK {
+		rows = append(rows, grants...)
 		sort.SliceStable(rows, func(i, j int) bool { return rows[i].Time > rows[j].Time })
 		return rows, "official", meta
 	}
-	// Fallback: providers without the official ledger/package endpoints.
+	if acc == nil {
+		return rows, "local", meta
+	}
+	// WB may fall back to filtered local records on a double failure, but the
+	// local result cannot establish official coverage for that provider.
 	localRows := make([]UsageRow, 0, 32)
 	for _, e := range CreditHistoryFor(acc) {
 		typ := shared.Str(e["type"])
@@ -526,10 +395,14 @@ func MergedCreditHistoryDetailed(acc *core.Account, start, end string) ([]UsageR
 			Balance: shared.ToFloat(e["balance"]), HasBalance: true, Source: "local",
 		})
 	}
-	meta["local"] = UsageFetchMeta{Supported: true, OK: true, Rows: len(localRows), Fetched: len(localRows), Complete: true, AsOf: now, Coverage: start + ".." + end}
+	meta["local"] = UsageFetchMeta{Supported: true, OK: true, Rows: len(localRows), Fetched: len(localRows), Complete: true, AsOf: stamp, Coverage: start + ".." + end}
 	sort.SliceStable(localRows, func(i, j int) bool { return localRows[i].Time > localRows[j].Time })
 	return localRows, "local", meta
 }
+
+// The display timestamp only has second precision; two reads separated by
+// invalidation in the same second must still produce distinct export tokens.
+var usageSnapshotSeq atomic.Uint64
 
 // usageSnapshotID identifies one query result for a fixed account and window.
 // The UI passes it back on export so a CSV cannot silently mix a newer snapshot
@@ -553,31 +426,34 @@ func officialGrantRows(acc *core.Account, start, end string) ([]UsageRow, bool) 
 }
 
 func officialGrantRowsDetailed(acc *core.Account, start, end string) ([]UsageRow, bool, UsageFetchMeta) {
-	meta := UsageFetchMeta{Supported: acc != nil && (acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderWBIntl), AsOf: shared.NowCSTString(), Coverage: start + ".." + end}
-	if acc == nil {
-		meta.Error = "nil account"
-		return nil, false, meta
+	if !hasOfficialLedger(acc) {
+		return nil, false, UsageFetchMeta{Error: "provider has no official welfare-package ledger"}
 	}
-	if !meta.Supported {
-		meta.Error = "provider has no official welfare-package ledger"
-		return nil, false, meta
+	// An available empty snapshot takes precedence over older saved packages.
+	cr, _ := Info.GetCachedCredits(acc)
+	if cr == nil {
+		cr = CreditLastGoodLoad(string(acc.Provider), acc.UID)
 	}
-	// The credit-package snapshot is the source of grant rows (grantSource +
-	// CycleStart + Size). Read the cached snapshot only: the credit poll keeps
-	// it fresh, and a foreground refresh here blocked the modal and stacked up
-	// when the panel re-opened every poll. Fall back to the persisted last-good
-	// snapshot when the cache is cold.
-	var cr *core.CreditSnapshot
-	if cached, err := Info.GetCachedCredits(acc); err == nil && cached != nil && len(cached.Packages) > 0 {
-		cr = cached
-	} else if lg := CreditLastGoodLoad(string(acc.Provider), acc.UID); lg != nil && len(lg.Packages) > 0 {
-		cr = lg
-	} else {
+	rows, meta := grantSnapshotRows(cr, start, end)
+	return rows, meta.OK, meta
+}
+
+// Package inventory is a point-in-time observation, not a history of expired
+// or exhausted grants. Even a fresh empty inventory proves no interval.
+func grantSnapshotRows(cr *core.CreditSnapshot, start, end string) ([]UsageRow, UsageFetchMeta) {
+	meta := UsageFetchMeta{Supported: true}
+	if cr == nil {
 		meta.Error = "package snapshot unavailable"
-		return nil, false, meta
+		return nil, meta
 	}
-	if strings.TrimSpace(cr.Updated) != "" {
-		meta.AsOf = cr.Updated
+	meta.OK = true
+	meta.AsOf = strings.TrimSpace(cr.Updated)
+	meta.Error = "package snapshot does not establish grant history coverage"
+	if _, err := time.ParseInLocation(time.DateTime, meta.AsOf, shared.CSTLoc); err != nil {
+		meta.AsOf = ""
+		meta.Error = "package snapshot timestamp unknown"
+	} else if meta.AsOf < start {
+		meta.Error = "package snapshot predates requested range"
 	}
 	rows := make([]UsageRow, 0, 16)
 	for _, p := range cr.Packages {
@@ -594,8 +470,8 @@ func officialGrantRowsDetailed(acc *core.Account, start, end string) ([]UsageRow
 		// start timestamp has no provable grant date and is skipped rather than
 		// guessed into today's welfare total.
 		ts := strings.TrimSpace(p.CycleStart)
-		if ts == "" {
-			meta.Error = "package missing CycleStart"
+		if _, err := time.ParseInLocation(time.DateTime, ts, shared.CSTLoc); err != nil {
+			meta.Error = "package missing or invalid CycleStart"
 			continue
 		}
 		if !timeInWindow(ts, start, end) {
@@ -605,7 +481,8 @@ func officialGrantRowsDetailed(acc *core.Account, start, end string) ([]UsageRow
 			Time: ts, Type: typ, Note: note, Amount: p.Size, Source: "official",
 		})
 	}
-	return rows, true, meta
+	meta.Rows, meta.Fetched = len(rows), len(rows)
+	return rows, meta
 }
 
 // grantTypeForSource maps a package grantSource to the UI flow type + label.

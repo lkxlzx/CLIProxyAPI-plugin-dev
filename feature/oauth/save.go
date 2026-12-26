@@ -6,9 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
-	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -109,95 +106,11 @@ func saveFailed(unconfirmed bool) (internal.ManagementResponse, bool) {
 	}), unconfirmed
 }
 
-// Read only the target document. A known but unreadable account must not be
-// overwritten with a clean login that drops the operator's settings.
-func existingCredential(target hostauth.SaveReceipt, entry hostauth.HostAuthEntry, known bool) ([]byte, error) {
-	if target.Path != "" {
-		raw, err := hostauth.ReadSavedAuth(target)
-		if !known && errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return raw, err
-	}
-	if !known {
-		return nil, nil
-	}
-	got, err := hostauth.GetAuthByIndexOnly(entry.AuthIndex)
-	if err != nil || got.Name != target.Name || len(got.JSON) == 0 {
-		return nil, errors.New("existing auth unavailable")
-	}
-	return got.JSON, nil
-}
-
-// A lost acknowledgement is recoverable only with evidence of this exact
-// write. Ignore key order and formatting, not token or numeric differences.
-func sameDocument(a, b []byte) bool {
-	decode := func(raw []byte) map[string]any {
-		var doc map[string]any
-		d := json.NewDecoder(bytes.NewReader(raw))
-		d.UseNumber()
-		if !json.Valid(raw) || d.Decode(&doc) != nil {
-			return nil
-		}
-		return doc
-	}
-	left := decode(a)
-	return left != nil && reflect.DeepEqual(left, decode(b))
-}
-
 func saveManagementLogin(acc *core.Account) (internal.ManagementResponse, bool) {
-	name := authNameFor(acc)
-	entry, known := internal.KnownAccountEntry(name)
-	key := string(acc.Provider) + "|" + acc.UID
-	refresh := internal.AuthRefreshLock(internal.FirstNonEmptyLocal(entry.AuthIndex, key))
-	refresh.Lock()
-	defer refresh.Unlock()
-	doc := hostauth.AuthDocLock(internal.FirstNonEmptyLocal(entry.AuthIndex, name))
-	doc.Lock()
-	defer doc.Unlock()
-
-	target := hostauth.SaveReceipt{Name: name}
-	if dir := hostauth.CachedAuthDir(); dir != "" {
-		target.Path = filepath.Join(dir, name)
-	}
-	cur, err := existingCredential(target, entry, known)
+	resp, err := internal.SaveManagedCredential(authNameFor(acc), acc, nil)
 	if err != nil {
-		return saveFailed(false)
+		return saveFailed(errors.Is(err, hostauth.ErrSaveUnconfirmed))
 	}
-	c := core.Dispatch(acc.Provider)
-	identity := hostauth.HostAuthEntry{Name: name}
-	if c == nil || internal.ProvForAccountEntry(identity, acc.Raw) != acc.Provider {
-		return saveFailed(false)
-	}
-	document := acc.Raw
-	if cur != nil {
-		// Distinct UIDs can have the same sanitized/truncated filename.
-		old, err := c.ParseCredential(cur)
-		if err != nil || old == nil || old.UID != acc.UID || internal.ProvForAccountEntry(identity, cur) != acc.Provider {
-			return saveFailed(false)
-		}
-		document = internal.MergePreservingManagedFields(cur, document)
-	}
-	fresh, err := c.ParseCredential(document)
-	if err != nil || fresh == nil || fresh.UID != acc.UID {
-		return saveFailed(false)
-	}
-	acc = fresh
-	receipt, err := hostauth.SaveAuthWithReceipt(name, document)
-	if err != nil {
-		if !errors.Is(err, hostauth.ErrSaveUnconfirmed) {
-			return saveFailed(false)
-		}
-		written, readErr := existingCredential(target, entry, known)
-		if readErr != nil || sameDocument(cur, acc.Raw) || !sameDocument(written, acc.Raw) {
-			return saveFailed(true)
-		}
-		receipt = target
-	}
-	internal.Info.Invalidate(acc)
-	resp := internal.PublishSavedAccount(receipt, acc)
-	idx, _ := resp["auth_index"].(string)
-	internal.ClearKnownRefreshFailures(name, entry.AuthIndex, idx, key)
 	resp["status"], resp["Status"] = "success", "success"
 	resp["message"], resp["Message"] = "login complete", "login complete"
 	resp["saved"], resp["uid"], resp["provider"] = true, acc.UID, string(acc.Provider)

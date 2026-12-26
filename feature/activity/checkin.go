@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core/wb_cn"
@@ -37,7 +38,7 @@ func HandleCheckin(body []byte) internal.ManagementResponse {
 		if err != nil || acc == nil {
 			return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
 		}
-		res := checkinOne(acc, e.AuthIndex)
+		res := checkinOne(context.Background(), acc, e.AuthIndex)
 		res["auth_index"] = e.AuthIndex
 		normalizeCheckinStatus(res)
 		return internal.JSONResp(http.StatusOK, res)
@@ -69,7 +70,7 @@ func HandleCheckin(body []byte) internal.ManagementResponse {
 		if wantRegion != "" && internal.ProviderRegion(acc.Provider) != wantRegion {
 			continue
 		}
-		r := checkinOne(acc, e.AuthIndex)
+		r := checkinOne(context.Background(), acc, e.AuthIndex)
 		r["auth_index"] = e.AuthIndex
 		r["uid"] = acc.UID
 		normalizeCheckinStatus(r)
@@ -166,12 +167,12 @@ func rowTodayCredit(r map[string]any) float64 {
 }
 
 // checkinOne dispatches a single account's daily check-in by provider.
-func checkinOne(acc *core.Account, authIndex string) map[string]any {
+func checkinOne(ctx context.Context, acc *core.Account, authIndex string) map[string]any {
 	switch acc.Provider {
 	case core.ProviderCodeArts:
-		return codeartsCheckin(acc, authIndex)
+		return codeartsCheckin(ctx, acc, authIndex)
 	case core.ProviderWBCN, core.ProviderWBIntl:
-		return wbCheckin(acc, authIndex)
+		return wbCheckin(ctx, acc, authIndex)
 	default:
 		return map[string]any{"ok": false, "message": "签到仅支持 WorkBuddy/CodeArts 账号"}
 	}
@@ -180,7 +181,7 @@ func checkinOne(acc *core.Account, authIndex string) map[string]any {
 // wbCheckin runs WorkBuddy daily check-in (CN + intl, billing daily-checkin) +
 // welfare accrual. The intl realm serves the same paths/schema on
 // www.workbuddy.ai (verified by the 2026-12-23 capture).
-func wbCheckin(acc *core.Account, authIndex string) map[string]any {
+func wbCheckin(ctx context.Context, acc *core.Account, authIndex string) map[string]any {
 	// Refresh an about-to-expire access token before the status/claim calls;
 	// activity paths do not go through the executor's proactive-refresh lane.
 	if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, authIndex); fresh != nil {
@@ -199,7 +200,7 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 		return (wb_cn.Core{}).CheckinActionSpec(a)
 	}
 	if sspec, err := statusSpec(acc); err == nil {
-		if data, derr := internal.GrowthDo(sspec); derr == nil {
+		if data, derr := growthDo(ctx, sspec); derr == nil {
 			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil && st.TodayCheckedIn {
 				// The server says today is already checked in (claimed by a
 				// prior run, another client, or before the typed-ledger fix).
@@ -229,12 +230,12 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 	if err != nil {
 		return map[string]any{"ok": false, "message": err.Error()}
 	}
-	if _, err := internal.GrowthDo(aspec); err != nil {
+	if _, err := growthDo(ctx, aspec); err != nil {
 		if strings.Contains(err.Error(), "已签到") {
 			// Claim rejected as already checked in today: probe once so the
 			// typed 签到奖励 entry can still be recorded for today.
 			if sspec, serr := statusSpec(acc); serr == nil {
-				if data, derr := internal.GrowthDo(sspec); derr == nil {
+				if data, derr := growthDo(ctx, sspec); derr == nil {
 					if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
 						credit := st.TodayCredit
 						if credit <= 0 {
@@ -252,7 +253,7 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 			internal.Info.Invalidate(acc)
 			res := map[string]any{"ok": true, "already": true, "checked_in": true, "credit_added": 0, "message": "今日已签到"}
 			if sspec, serr := statusSpec(acc); serr == nil {
-				if data, derr := internal.GrowthDo(sspec); derr == nil {
+				if data, derr := growthDo(ctx, sspec); derr == nil {
 					if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
 						res["today_credit"] = st.TodayCredit
 						res["daily_credit"] = st.DailyCredit
@@ -268,7 +269,7 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 	streak := 0
 	checkedIn := true
 	if sspec, err := statusSpec(acc); err == nil {
-		if data, derr := internal.GrowthDo(sspec); derr == nil {
+		if data, derr := growthDo(ctx, sspec); derr == nil {
 			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
 				credit = int64(st.TodayCredit)
 				if credit <= 0 {
@@ -298,7 +299,7 @@ func wbCheckin(acc *core.Account, authIndex string) map[string]any {
 		res["ok"] = false
 	}
 	if sspec, err := statusSpec(acc); err == nil {
-		if data, derr := internal.GrowthDo(sspec); derr == nil {
+		if data, derr := growthDo(ctx, sspec); derr == nil {
 			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
 				res["daily_credit"] = st.DailyCredit
 				res["cumulative_days"] = st.CumulativeDays
@@ -364,7 +365,7 @@ func codeartsBenefitCredit(item map[string]any) float64 {
 // CLAIMED items with confirm only, and only calls claim for ELIGIBLE+claimable.
 // Each stage's business code is checked (non-zero code = rejection); confirm
 // errors are treated as "not finished" rather than silently counted as success.
-func codeartsCheckin(acc *core.Account, authIndex string) map[string]any {
+func codeartsCheckin(ctx context.Context, acc *core.Account, authIndex string) map[string]any {
 	// Pre-flight STS refresh: activity calls sign with the account's STS
 	// credential. If the background ticker has not rotated an expiring token
 	// yet, signing with the stale STS returns APIG.0301 Unauthorized and every
@@ -373,7 +374,7 @@ func codeartsCheckin(acc *core.Account, authIndex string) map[string]any {
 	if fresh := internal.EnsureFreshCredential(core.Dispatch(core.ProviderCodeArts), acc, authIndex); fresh != nil {
 		acc = fresh
 	}
-	ctx, cancel := internal.ReqCtx()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	listBody, err := internal.CodeartsSignedGet(ctx, acc, "/v1/ops/delivery?channel=IDE")
 	if err != nil {

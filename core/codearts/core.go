@@ -66,6 +66,8 @@ func init() { core.Register(core.ProviderCodeArts, Core{}) }
 
 func (Core) Provider() core.Provider { return core.ProviderCodeArts }
 
+func (Core) ChatEndpoint(*core.Account) string { return snapHost + epChat }
+
 // ParseCredential parses a CodeArts credential document into an Account.
 func (Core) ParseCredential(raw []byte) (*core.Account, error) {
 	if len(strings.TrimSpace(string(raw))) == 0 {

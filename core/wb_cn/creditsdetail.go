@@ -86,10 +86,11 @@ func (r UsageRecord) IsFree() bool { return r.Credit == 0 }
 
 // UsagePage is one page of the ledger.
 type UsagePage struct {
-	Total    int           `json:"total"`
-	PageNum  int           `json:"pageNum"`
-	PageSize int           `json:"pageSize"`
-	Records  []UsageRecord `json:"records"`
+	TotalKnown bool          `json:"total_known"`
+	Total      int           `json:"total"`
+	PageNum    int           `json:"pageNum"`
+	PageSize   int           `json:"pageSize"`
+	Records    []UsageRecord `json:"records"`
 	// SumCredit is the credit total of THIS page only (the server does not
 	// aggregate per page).
 	SumCredit float64 `json:"sumCredit"`
@@ -125,7 +126,7 @@ func ParseUsagePage(raw []byte) (*UsagePage, error) {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 		Data struct {
-			Total int           `json:"total"`
+			Total *int          `json:"total"`
 			Data  []UsageRecord `json:"data"`
 		} `json:"data"`
 	}
@@ -135,7 +136,16 @@ func ParseUsagePage(raw []byte) (*UsagePage, error) {
 	if root.Code != 0 {
 		return nil, fmt.Errorf("usage detail code=%d msg=%s", root.Code, root.Msg)
 	}
-	p := &UsagePage{Total: root.Data.Total, Records: root.Data.Data}
+	if root.Data.Data == nil {
+		return nil, fmt.Errorf("usage detail missing record list")
+	}
+	p := &UsagePage{Records: root.Data.Data}
+	if total := root.Data.Total; total != nil {
+		if *total < 0 {
+			return nil, fmt.Errorf("usage detail negative total: %d", *total)
+		}
+		p.Total, p.TotalKnown = *total, true
+	}
 	for _, r := range p.Records {
 		p.SumCredit += r.Credit
 	}

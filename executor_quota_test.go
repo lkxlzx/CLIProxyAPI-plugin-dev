@@ -1,6 +1,109 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/schedule"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
+)
+
+func TestStreamQuotaLeaseHandoff(t *testing.T) {
+	for _, mode := range []string{"complete", "disconnect", "preflight-error"} {
+		t.Run(mode, func(t *testing.T) {
+			const index = "stream-quota"
+			doc := []byte(`{"provider":"workbuddy","account":{"uid":"fixture"},"token_quota":{"enabled":true,"period":"total","limit_tokens":8192}}`)
+			entered, resume, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			defer unblock()
+			var first sync.Once
+			prev := shared.StoreDirOverride()
+			shared.SetStoreDirOverride(t.TempDir())
+			t.Cleanup(func() { shared.InjectHost(nil); shared.SetStoreDirOverride(prev) })
+			shared.InjectHost(func(method string, _ []byte) ([]byte, error) {
+				switch method {
+				case "host.auth.get":
+					return shared.OK(hostauth.HostAuthGetResp{AuthIndex: index, Name: "stream.json", JSON: doc})
+				case "host.auth.list":
+					return shared.OK(map[string]any{"files": []hostauth.HostAuthEntry{}})
+				case "host.stream.emit":
+					first.Do(func() { close(entered); <-resume })
+					if mode == "disconnect" {
+						return nil, errors.New("client disconnected")
+					}
+				case "host.stream.close":
+					close(closed)
+				default:
+					return nil, errors.New("unexpected host method")
+				}
+				return shared.OK(true)
+			})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if mode == "preflight-error" {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+			}))
+			defer srv.Close()
+			spec := &engine.RequestSpec{Method: http.MethodGet, URL: srv.URL, Stream: true, Decoder: shared.SSEDecoder}
+			admit := func() (*schedule.QuotaLease, int, string) { return schedule.AdmitTokenQuota(index, "m", nil) }
+			lease, _, msg := admit()
+			if lease == nil || msg != "" {
+				t.Fatalf("initial admission: %s", msg)
+			}
+			defer lease.Release()
+			taken := false
+			_, err := runStreamWithLease("stream", spec, index, "m", func() *schedule.QuotaLease {
+				taken = true
+				return lease
+			})
+			if err != nil || taken != (mode != "preflight-error") {
+				t.Fatalf("handoff: taken=%v err=%v", taken, err)
+			}
+			if !taken {
+				return // caller retains responsibility on preflight failure
+			}
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("stream did not reach host")
+			}
+			other, retry, msg := admit()
+			if other != nil || retry == 0 || msg == "" {
+				other.Release()
+				t.Error("stream released the only reservation before pump completion")
+			}
+			unblock()
+			select {
+			case <-closed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("host stream not closed")
+			}
+			// The pump releases its lease just after host.stream.close returns.
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				next, _, msg := admit()
+				if next != nil {
+					next.Release()
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("stream leaked reservation: %s", msg)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+}
 
 func TestMapQuotaStatusConcurrent(t *testing.T) {
 	// TM.00001041 concurrent-session → 429 with a SHORT cooldown (transient).

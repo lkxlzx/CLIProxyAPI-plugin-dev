@@ -1,11 +1,7 @@
 package account
 
-// usage.go: the account credit-flow endpoint behind the detail modal's
-// 「积分流水」 card. The flow is the official consumption ledger
-// (get-user-request-usage: per-request model/client/credit) plus the locally
-// recorded grant rows (daily check-in / intl daily activity / growth tasks /
-// cat travel), merged newest-first. `format=csv` exports the same rows so the
-// modal's 导出 button reuses the official ledger data.
+// Usage merges official consumption and snapshot-derived grants. CodeArts
+// uses local history. Exports must respect the same coverage and snapshot.
 
 import (
 	"bytes"
@@ -39,12 +35,20 @@ func HandleAccountUsage(query map[string][]string) internal.ManagementResponse {
 	}
 	win := internal.ResolveUsageRange(get("range"), get("start"), get("end"), time.Now())
 	rows, source, meta := internal.CachedMergedCreditHistoryDetailed(acc, win.Start, win.End)
+	return usageResponse(e.Name, acc.Nickname, e.AuthIndex, win, rows, source, meta, get)
+}
+
+func usageResponse(name, nickname, authIndex string, win internal.UsageRange, rows []internal.UsageRow, source string, meta map[string]any, get func(string) string) internal.ManagementResponse {
 	usageMeta, _ := meta["usage"].(internal.UsageFetchMeta)
 	grantsMeta, _ := meta["grants"].(internal.UsageFetchMeta)
-	complete := usageMeta.Complete && grantsMeta.Complete
+	complete := usageMeta.OK && usageMeta.Complete && grantsMeta.OK && grantsMeta.Complete
 	if source == "local" {
 		localMeta, _ := meta["local"].(internal.UsageFetchMeta)
-		complete = localMeta.Complete
+		complete = !usageMeta.Supported && !grantsMeta.Supported && localMeta.OK && localMeta.Complete
+	}
+	var usageTotal any
+	if usageMeta.TotalKnown {
+		usageTotal = usageMeta.Total
 	}
 	snapshotID, _ := meta["snapshot_id"].(string)
 	if strings.EqualFold(get("format"), "csv") {
@@ -52,7 +56,7 @@ func HandleAccountUsage(query map[string][]string) internal.ManagementResponse {
 		// supplies a snapshot_id that no longer matches (cache expired, window
 		// changed, midnight rollover), refuse rather than silently exporting a
 		// different result.
-		if want := get("snapshot_id"); want != "" && snapshotID != "" && want != snapshotID {
+		if want := get("snapshot_id"); want != "" && want != snapshotID {
 			return internal.JSONResp(http.StatusConflict, map[string]any{
 				"ok": false, "error": "snapshot expired; re-query before exporting",
 				"snapshot_id": snapshotID, "expected_snapshot_id": want,
@@ -63,18 +67,19 @@ func HandleAccountUsage(query map[string][]string) internal.ManagementResponse {
 			if usageMeta.Truncated {
 				reason = "usage ledger truncated: " + internal.FirstNonEmptyLocal(usageMeta.Error, "page cap reached")
 			} else if usageMeta.Error != "" {
-				reason = "usage unavailable: " + usageMeta.Error
+				reason = "usage incomplete: " + usageMeta.Error
 			} else if grantsMeta.Error != "" {
-				reason = "grants unavailable: " + grantsMeta.Error
+				reason = "grants incomplete: " + grantsMeta.Error
 			}
 			return internal.JSONResp(http.StatusConflict, map[string]any{
 				"ok": false, "error": "export blocked: " + reason,
 				"complete": false, "truncated": usageMeta.Truncated,
-				"usage_fetched": usageMeta.Fetched, "usage_total": usageMeta.Total,
+				"usage_fetched": usageMeta.Fetched, "usage_total": usageTotal,
 				"usage_total_known": usageMeta.TotalKnown, "snapshot_id": snapshotID,
 			})
 		}
-		resp := csvUsageResponse(e.Name, acc.Nickname, win, rows)
+		resp := csvUsageResponse(name, nickname, win, rows)
+		resp.Headers.Set("X-Usage-Complete", fmt.Sprint(complete))
 		if snapshotID != "" {
 			resp.Headers.Set("X-Usage-Snapshot", snapshotID)
 		}
@@ -85,12 +90,12 @@ func HandleAccountUsage(query map[string][]string) internal.ManagementResponse {
 		asOf, _ = meta["snapshot_at"].(string)
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{
-		"ok": true, "auth_index": e.AuthIndex, "nickname": acc.Nickname,
+		"ok": true, "auth_index": authIndex, "nickname": nickname,
 		"range": win.Key, "start": win.Start, "end": win.End,
 		"source": source, "total": len(rows), "items": rows,
 		"sources": meta, "complete": complete,
 		"truncated":     usageMeta.Truncated,
-		"usage_fetched": usageMeta.Fetched, "usage_total": usageMeta.Total,
+		"usage_fetched": usageMeta.Fetched, "usage_total": usageTotal,
 		"usage_total_known": usageMeta.TotalKnown,
 		"as_of":             asOf,
 		"snapshot_id":       snapshotID,

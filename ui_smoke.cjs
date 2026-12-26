@@ -11,6 +11,207 @@ const file = process.argv[2] || 'ui/preview/index.html';
 const html = fs.readFileSync(file, 'utf8');
 const script = html.slice(html.indexOf('<script>') + 8, html.lastIndexOf('</script>'));
 
+async function runFlowAndActivityAudit() {
+  const usage = 'accounts/usage', auto = 'growth/auto-claim', batch = 'growth/batch/status';
+  async function fixture(reply) {
+    const page = panel((route, url, init) => {
+      if (route === 'accounts') return { accounts: [{ ...row(1), credit_history: [{ note: 'unfiltered' }] }] };
+      return reply(route, init, url);
+    });
+    page.run('const notices = []; toast = (...args) => notices.push(args); refreshActivityData = async () => {}');
+    await page.run('hydrateFromManagement()');
+    await turn();
+    page.run('notices.length = 0'); // ignore unrelated startup probes
+    return page;
+  }
+  const setupFlow = `state.accountModalId = 'idx-1'; state.usageFlow = {accountId:'idx-1',range:'7d'};
+    document.getElementById('accountModalMask').classList.add('open');
+    document.querySelector = () => ({dataset:{amPanel:'credits'}}); amRerenderAccountModal = () => {}`;
+  const table = 'amCreditHistoryTable(accounts[0])';
+  for (const oldFirst of [true, false]) await check('流水失效合并重查，旧响应' + (oldFirst ? '先回' : '后回'), async () => {
+    const old = deferred(), fresh = deferred();
+    let reads = 0;
+    const { run, count } = await fixture(route => route === usage ? (++reads === 1 ? old : fresh).promise : undefined);
+    run(setupFlow);
+    const pending = run('hydrateAccountUsage("idx-1", "7d")');
+    run('invalidateAccountUsage("idx-1"); invalidateAccountUsage("idx-1")');
+    await turn();
+    run('hydrateAccountUsage("idx-1", "7d")');
+    assert.equal(count(usage), 2);
+    const obsolete = { snapshot_id: 'old', items: [{ note: 'prior' }] };
+    if (oldFirst) {
+      old.resolve(obsolete); await pending;
+      assert.ok(run('state.usageFlow.loading && !state.usageFlow.loaded'));
+    }
+    fresh.resolve({ snapshot_id: 'new', items: [], complete: true }); await turn();
+    old.resolve(obsolete); await pending;
+    assert.ok(run('state.usageFlow.loaded && !state.usageFlow.stale && state.usageFlow.snapshotId === "new"'));
+    assert.doesNotMatch(run(table), /unfiltered|prior/);
+    assert.match(run(table), /共 0 条/);
+    assert.equal(count(usage), 2);
+  });
+  await check('切换时间窗后丢弃晚到结果，关闭弹窗不触发重新查询', async () => {
+    const slow = deferred();
+    const { run, count } = await fixture((route, init, url) => {
+      if (route === usage) return url.includes('range=7d') ? slow.promise : {range:'30d', items:[], complete:false, snapshot_id:'month'};
+    });
+    run(setupFlow);
+    const first = run('hydrateAccountUsage("idx-1", "7d")');
+    await run('hydrateAccountUsage("idx-1", "30d")');
+    slow.resolve({items:[{note:'old-week'}], snapshot_id:'week'}); await first;
+    assert.equal(run('state.usageFlow.snapshotId'), 'month');
+    assert.match(run(table), /不完整/);
+    assert.doesNotMatch(run(table), /old-week|暂无积分流水数据/);
+    run('invalidateAccountUsage("idx-1"); closeAccountModal()'); await turn();
+    assert.equal(count(usage), 2);
+  });
+  await check('后台失效、切换窗口、跨日和失败不展示未过滤历史', async () => {
+    const slow = deferred();
+    let n = 0;
+    const { run, count } = await fixture(route => {
+      if (route !== usage) return;
+      if (++n === 1) return slow.promise;
+      if (n === 2) return { snapshot_id: 'today', items: [{ note: 'day-one' }] };
+      return { ok: false, error: 'offline' };
+    });
+    run(setupFlow);
+    run('Date.now = () => Date.parse("2026-12-25T15:59:59Z"); hydrateAccountUsage("idx-1", "7d")');
+    run('document.hidden = true; invalidateAccountUsage("idx-1")');
+    slow.resolve({ snapshot_id: 'old', items: [{ note: 'prior' }] }); await turn();
+    assert.equal(count(usage), 1);
+    assert.doesNotMatch(run(table), /unfiltered|prior/);
+    await run('document.hidden = false; hydrateAccountUsage("idx-1", "today")');
+    assert.match(run(table), /day-one/);
+    await run('Date.now = () => Date.parse("2026-12-25T16:00:01Z"); hydrateAccountUsage("idx-1", "today")');
+    assert.equal(count(usage), 3);
+    assert.doesNotMatch(run(table), /day-one|unfiltered/);
+    assert.match(run(table), /offline.*data-am-usage-retry/);
+    assert.ok(!run('state.usageFlow.snapshotId'));
+  });
+  await check('流水展示部分福利包、未知消费总数和截断原因；不将过期快照作为部分导出', async () => {
+    const { run } = await fixture(route => route === usage ? {
+      items: [{ note: 'trusted-row' }], snapshot_id: 'partial', truncated: true, complete: false,
+      usage_fetched: 4000, usage_total: null, usage_total_known: false,
+      sources: { usage: { ok: true, fetched: 4000, complete: false, error: 'budget' },
+        grants: { ok: true, fetched: 1, complete: false, error: 'missing <date>' } }
+    } : undefined);
+    run(setupFlow);
+    await run('hydrateAccountUsage("idx-1", "7d")');
+    const text = run(table);
+    for (const pattern of [/trusted-row/, /4000/, /总数未知/, /budget/, /福利包.*不完整/, /missing &lt;date&gt;/]) assert.match(text, pattern);
+    run(`let prompts = 0; window.confirm = () => { prompts++; return false };
+      managementFetch = async (url,init) => url.includes('format=csv') ?
+        {status:409, json:async () => ({snapshot_id:'replacement',expected_snapshot_id:'partial'})} : __http(url,init)`);
+    await run('exportAccountUsage("idx-1")');
+    assert.equal(run('prompts'), 0);
+    await turn();
+    run(`const exports = []; window.confirm = () => true;
+    URL = {createObjectURL:() => 'blob:fixture', revokeObjectURL() {}};
+    managementFetch = async url => {
+      exports.push(url); return url.includes('allow_partial=1') ? {ok:true, blob:async () => ({})} :
+        {status:409, json:async () => ({snapshot_id:'partial',complete:false})};
+    }`);
+    await run('exportAccountUsage("idx-1")');
+    assert.equal(run('exports.length'), 2);
+    assert.equal(run('notices.at(-1)[0]'), '已导出');
+    assert.equal(run('exports[1] === exports[0] + "&allow_partial=1" && exports[0].includes("snapshot_id=partial")'), true);
+  });
+  await check('后台批次处理中不报成功，单账号 partial 无 error 仍按部分完成', async () => {
+    const finish = deferred();
+    let reads = 0;
+    const { run } = await fixture(route => {
+      if (route === batch) return ++reads === 1 ? {run_state:'running'} : finish.promise;
+      if (route === 'growth/tasks/run/status') return {run_id:'single',run_state:'partial',running:false,earned:8};
+    });
+    const pending = run('pollGrowthBatchStatus("b", "任务")');
+    await turn();
+    assert.equal(run('notices.length'), 0);
+    finish.resolve({run_state:'failed',running:false,error:'job failure',total:2});
+    await pending;
+    assert.match(run('notices[0].join(" ")'), /job failure/);
+    await run('state.growthAccountId="idx-1"; pollGrowthRunStatus("idx-1", "single")');
+    assert.match(run('notices[1].join(" ")'), /部分完成.*8/);
+  });
+  await check('同索引替换账号后，挂起的自动领取不回写也不提示', async () => {
+    const gate = deferred();
+    let polling = false;
+    const { run } = await fixture((route, init) => {
+      if (route !== auto) return;
+      if (init.method === 'POST') { polling = true; return {run_triggered:true,run_id:'r'}; }
+      if (polling) { polling = false; return gate.promise; }
+    });
+    await run('saveAutoClaim(accounts[0], {run_now:true})'); await turn();
+    run(`commitAccountSnapshot({accounts:[${JSON.stringify({...row(1),identity_version:'replacement'})}]},accountSync.epoch)`);
+    assert.equal(run('accounts[0].identityVersion'), 'replacement');
+    gate.resolve({items:[{auth_index:'idx-1',run_id:'r',run_state:'failed',last_result:'obsolete'}]}); await turn();
+    assert.equal(run('notices.length'), 0);
+    assert.notEqual(run('accounts[0].autoClaim.last'), 'obsolete');
+  });
+  await check('批量状态区分查询成功、失败、跳过、部分、完成和未知', async () => {
+    let result;
+    const { run } = await fixture(route => route === batch ? result : undefined);
+    for (const [status, ok_count, failed, skipped, expected] of [
+      ['failed',0,2,0,/失败/], ['succeeded',0,2,0,/失败/], ['failed',0,0,0,/失败/], ['skipped',0,0,2,/跳过/],
+      ['partial',1,1,0,/部分完成/], ['succeeded',1,0,1,/完成.*跳过/], ['unknown',0,0,0,/未知/]
+    ]) {
+      result = { ok: true, found: true, running: false, run_state: status, ok_count, failed, skipped, total: ok_count + failed + skipped };
+      await run('notices.length = 0; pollGrowthBatchStatus("b", "任务", "")');
+      const msg = run('notices[0].join(" ")');
+      assert.match(msg, expected);
+      if (!ok_count && status !== 'partial') assert.doesNotMatch(msg, /批量完成/);
+    }
+  });
+  for (const [terminal, expected] of [['failed',/失败/], ['succeeded',/完成/], ['partial',/部分/], ['unknown',/未确认|未知/]]) {
+    await check('首次自动领取按运行编号等待终态 ' + terminal, async () => {
+      const gate = deferred();
+      const first = { auth_index: 'idx-1', configured: true, last_result: '', last_run_at: '' };
+      let started = false, reads = 0;
+      const { run } = await fixture((route, init) => {
+        if (route !== auto) return;
+        if (init.method === 'POST') { started = true; return { run_triggered: true, run_id: 'new', item: { ...first, run_id: 'new', run_state: 'running' } }; }
+        if (!started) return {items:[first]};
+        if (++reads === 1) return {items:[{...first, run_id:'new', run_state:'running'}]};
+        if (reads === 2) return {items:[{...first, run_id:'old', run_state:'succeeded', last_result:'prior'}]};
+        if (reads === 3) return {items:[{...first, run_state:'succeeded', last_result:'unbound'}]};
+        return gate.promise;
+      });
+      await run('saveAutoClaim(accounts[0], {run_now:true})'); await turn();
+      assert.equal(reads, 4);
+      assert.equal(run('notices.length'), 0);
+      gate.resolve({items:[{...first, run_id:'new', run_state:terminal, last_result:'final'}]}); await turn();
+      assert.match(run('notices[0].join(" ")'), expected);
+      assert.equal(run('notices.length'), 1);
+    });
+  }
+  await check('自动领取完成后迟到的计划读取不覆盖结果', async () => {
+    let started = false, reads = 0;
+    const terminal = deferred(), stale = deferred();
+    const { run } = await fixture((route, init) => {
+      if (route !== auto) return;
+      if (init.method === 'POST') { started = true; return {run_triggered:true,run_id:'r'}; }
+      if (started) return ++reads === 1 ? terminal.promise : stale.promise;
+    });
+    await run('saveAutoClaim(accounts[0], {run_now:true})'); await turn();
+    const schedule = run('hydrateAutoClaim()');
+    const item = {auth_index:'idx-1', run_id:'r', configured:true};
+    terminal.resolve({items:[{...item, run_state:'succeeded', last_result:'done'}]}); await turn();
+    stale.resolve({items:[{...item, run_state:'running', last_result:''}]}); await schedule;
+    assert.equal(run('accounts[0].autoClaim.last'), 'done');
+  });
+  await check('旧协议空结果不等于占位，超时不宣称完成', async () => {
+    let started = false, reads = 0;
+    const { run } = await fixture((route, init) => {
+      if (route !== auto) return;
+      if (init.method === 'POST') { started = true; return { run_triggered:true }; }
+      if (started) reads++;
+      return {items:[{auth_index:'idx-1', configured:true, last_result:'', last_run_at:''}]};
+    });
+    await run('saveAutoClaim(accounts[0], {run_now:true})'); await turn();
+    assert.equal(reads, 60);
+    assert.match(run('notices[0].join(" ")'), /未确认|未知|超时/);
+  });
+}
+
 function mkEl() {
   const el = {
     textContent: '', innerHTML: '', value: '', disabled: false,
@@ -295,13 +496,13 @@ const runExpiryAudit = async () => {
   const origFetch = sandbox.managementFetch;
   try {
     vm.runInContext('accounts.find(a => a.id === "idx1").tokenExpiresAt = 1800000000', sandbox);
-    const detMissing = { ok: true, account: { auth_index: 'idx1', name: '冒烟', region: 'intl', provider: 'workbuddy', status: 'active', credits: { remain: 1, used: 1, size: 2 } } };
+    const detMissing = { ok: true, account: { auth_index: 'idx1', name: '冒烟', region: 'cn', provider: 'workbuddy-cn', status: 'active', credits: { remain: 1, used: 1, size: 2 } } };
     vm.runInContext('managementFetch = async () => ({ ok: true, json: async () => __detM })', Object.assign(sandbox, { __detM: detMissing }));
     const ok1 = await vm.runInContext('refreshAccountDetail("idx1")', sandbox);
     let val = vm.runInContext('accounts.find(a => a.id === "idx1").tokenExpiresAt', sandbox);
     if (!ok1 || val !== 1800000000) { fail('详情缺有效期时未保留旧值: ' + val); return; }
 
-    const detFresh = { ok: true, account: { auth_index: 'idx1', name: '冒烟', region: 'intl', provider: 'workbuddy', status: 'active', token_expires_at: 1900000000, credits: { remain: 1, used: 1, size: 2 } } };
+    const detFresh = { ok: true, account: { auth_index: 'idx1', name: '冒烟', region: 'cn', provider: 'workbuddy-cn', status: 'active', token_expires_at: 1900000000, credits: { remain: 1, used: 1, size: 2 } } };
     vm.runInContext('managementFetch = async () => ({ ok: true, json: async () => __detF })', Object.assign(sandbox, { __detF: detFresh }));
     await vm.runInContext('refreshAccountDetail("idx1")', sandbox);
     val = vm.runInContext('accounts.find(a => a.id === "idx1").tokenExpiresAt', sandbox);
@@ -549,7 +750,74 @@ async function check(name, test) {
   try { await test(); pass(name); }
   catch (e) { fail(name + ': ' + e.stack); }
 }
+async function runIdentityAudit() {
+  const rich = { ...row(1), identity_version:'first', credits:{ remain:97, packages:[{size:100}] },
+    note:'former', proxy_url:'http://old.invalid', plan:{name:'Pro'}, uid_masked:'a…z' };
+  for (const path of ['delta','receipt','full','fast','restart','cache']) {
+    await check('同索引同脱敏 UID 换号不继承资料：' + path, async () => {
+      const gate = deferred();
+      const { run } = panel(async route => {
+        if (route === 'accounts/detail') { await gate.promise; return { account:rich }; }
+      });
+      run(`commitAccountSnapshot(${JSON.stringify({...version(1), accounts:[rich]})}, 0)`);
+      assert.equal(run('accounts[0].credits.remain'), 97);
+      if (path === 'cache') {
+        run(`localStorage = {setItem(k,v){this.raw=v},getItem(){return this.raw}};
+          saveAccountCache();accounts.splice(0);accountSync.instance='';accountSync.cursor=null`);
+        assert.equal(run('restoreAccountCache()'),true);
+      }
+      run(`state.accountModalId='idx-1';state.usageFlow={accountId:'idx-1',items:['former']};
+           accounts[0].growth={old:true};state.creditExpanded['idx-1']=true`);
+      const slow = run('refreshAccountDetail("idx-1")');
+      const next = {...row(1), uid_masked:'a…z', identity_version:path === 'restart' ? 'first' : 'second'};
+      if (path === 'delta') run(`applyAccountChanges(${JSON.stringify({...version(2), changes:[upsert(2,next)]})},1)`);
+      else if (path === 'receipt') run(`applyAccountReceipts([${JSON.stringify(saved(next,2))}])`);
+      else {
+        const snap = {...version(2, path === 'restart' ? 'runtime-b' : 'runtime-a'), [path === 'fast' ? 'items':'accounts']:[next]};
+        assert.equal(run(`commitAccountSnapshot(${JSON.stringify(snap)},accountSync.epoch,${path === 'fast'})`),true);
+      }
+      gate.resolve(); await slow; await turn();
+      assert.equal(run('accounts.length'),1);
+      assert.equal(run('accounts[0].creditsPending && accounts[0].planPending'),true);
+      assert.equal(run('!!(accounts[0].note || accounts[0].proxy || accounts[0].growth || state.accountModalId || state.usageFlow.accountId || state.creditExpanded["idx-1"])'),false);
+    });
+  }
+  await check('同身份缺失积分包保留、明确空数组清除', async () => {
+    const { run } = panel(() => ({}));
+    run(`commitAccountSnapshot(${JSON.stringify({...version(1),accounts:[rich]})},0)`);
+    const update = credits => run(`applyAccountDetail(${JSON.stringify({...row(1),identity_version:'first',credits})})`);
+    update({remain:0});
+    assert.equal(run('accounts[0].credits.packages.length'),1);
+    update({remain:0,packages:[]});
+    assert.equal(run('accounts[0].credits.packages.length'),0);
+  });
+  await check('状态同版本更新、缺失保留、显式零值和空串清除', async () => {
+    let patch = {success:7,failed:2,note:'new',domain:'demo',proxy_url:'http://new.invalid',last_message:'busy',last_status:'error'};
+    const { run } = panel(route => route === 'accounts/status' ? {...version(1),items:[{...row(1),identity_version:'first',...patch}]} : {});
+    run(`commitAccountSnapshot(${JSON.stringify({...version(1),accounts:[{...rich, unavailable:true, status_message:'host'}]})},0)`);
+    assert.equal(await run('refreshStatusOnly()'),true);
+    assert.equal(run('const a = accounts[0];[a.success,a.failed,a.proxy,a.note,a.domain,a.lastMessage,a.latestRequestStatus,a.unavailable,a.statusMessage].join()'),'7,2,http://new.invalid,new,demo,busy,error,true,host');
+    patch = {success:0,failed:0,note:'',proxy_url:'',unavailable:false,status_message:''};
+    assert.equal(await run('refreshStatusOnly()'),true);
+    assert.equal(run('[a.success,a.failed,a.proxy,a.note,a.unavailable,a.statusMessage].join()'),'0,0,,,false,');
+  });
+  await check('更高版本的状态必须在增量成功提交后确认', async () => {
+    const gate = deferred();
+    const { run } = panel(async route => {
+      if (route === 'accounts/status') return {...version(2),items:[row(1),{...row(2), success:8}]};
+      if (route === 'accounts/changes') { await gate.promise; return {...version(2),changes:[upsert(2,row(2))]}; }
+    });
+    run(`commitAccountSnapshot(${JSON.stringify({...version(1),accounts:[row(1)]})},0)`);
+    let done = false;
+    const wait = run('refreshStatusOnly()').then(ok => { done=true; return ok; });
+    await turn(); assert.equal(done,false); gate.resolve();
+    assert.equal(await wait,true);
+    assert.equal(run('accounts[1].success'),8);
+  });
+}
+
 async function runReceiptAudit() {
+  await runIdentityAudit();
   await check('跨版本回执、筛选定位、只读详情、正式索引接管和有序删除', async () => {
     let changes = [], revision = 105;
     const { run, el, count, calls } = panel(route => {
@@ -612,6 +880,62 @@ async function runReceiptAudit() {
     await run('syncAccountChanges()');
     assert.equal(run('accounts.map(a=>a.id).sort().join()'), 'idx-1,idx-2,idx-3');
     assert.equal(count('accounts'), 1);
+  });
+}
+
+async function runSchedulingAudit() {
+  const candidate = (n, priority, weight, requests) => ({ ...row(n), priority, weight,
+    ui: { effective_status: 'active', scheduling_eligible: true, priority, weight, requests } });
+  await check('调度推荐只看可用账号的优先级和权重，不随排序、翻页或过期汇总改变', async () => {
+    const entries = [candidate(1, 30, 63, 99), candidate(2, 80, 1, 20), candidate(3, 80, 9, 1),
+      { ...candidate(4, 100, 9, 1), disabled: true }, { ...candidate(5, 100, 9, 1), ...pendingRow(5) },
+      { ...candidate(6, 100, 9, 1), unavailable: true }, candidate(7, 100, 9, 1),
+      candidate(8, 100, 9, 1), candidate(9, 100, 9, 1)];
+    entries[6].ui.floor_triggered = true;
+    entries[7].ui.scheduling_eligible = false;
+    entries[8].ui.effective_status = 'pending';
+    const { run, el } = panel(route => route === 'accounts' ? { ...version(1), accounts: entries,
+      ui_summary: { sched_active: 99, sched_requests: 999 } } : {});
+    await run('hydrateFromManagement()');
+    run('state.schedSortKey="requests"; state.schedSortDir="desc"; state.schedPageSize=1; renderScheduling()');
+    assert.match(el('schedTableBody').innerHTML, /账号-1/);
+    const cards = () => [...el('schedSummary').innerHTML.matchAll(/class="summary-value"[^>]*>([^<]*)</g)].map(m => m[1]);
+    assert.deepEqual(cards().slice(0, 3), ['账号-3', '3', '124']);
+    run('state.schedSortKey="priority"; state.schedSortDir="asc"; state.schedPage=2; renderScheduling()');
+    assert.equal(cards()[0], '账号-3');
+    run('state.schedPageSize=20; renderScheduling()');
+    assert.match(el('schedTableBody').innerHTML, /已触底/);
+    assert.doesNotMatch(el('schedTableBody').innerHTML, /账号-[45]/);
+  });
+  await check('调度资格跟随积分触底、状态轮询及解除保护实时更新', async () => {
+    const account = candidate(1, 80, 1, 2);
+    let floor = 10, balance = { remain: 10, size: 100 };
+    const { run, el } = panel(route => {
+      if (route === 'accounts') return { ...version(1), accounts: [account] };
+      if (route === 'accounts/status') return { ...version(1), items: [account] };
+      const triggered = floor > 0 && balance.remain <= floor;
+      if (route === 'accounts/credits') return { ...version(1), items: [{ auth_index: account.auth_index,
+        credits_floor: floor, ...balance, ui: { floor_active: !!floor, floor_triggered: triggered, scheduling_eligible: !triggered } }] };
+    });
+    await run('state.tab="sched"; hydrateFromManagement()');
+    await run('syncAccountCredits()');
+    assert.equal(run('accounts[0].creditsFloor'), 10);
+    assert.match(el('schedSummary').innerHTML, /暂无可用账号/);
+    assert.equal(await run('refreshStatusOnly()'), true);
+    assert.equal(run('accounts[0].ui.scheduling_eligible'), false);
+    assert.equal(run('accounts[0].ui.floor_triggered'), true);
+    balance = {};
+    await run('syncAccountCredits()');
+    assert.equal(run('accounts[0].ui.scheduling_eligible'), false, '缓存缺失不等于解除保护');
+    balance = { remain: 11, size: 100 };
+    await run('syncAccountCredits()');
+    assert.equal(run('accounts[0].ui.scheduling_eligible'), true);
+    assert.match(el('schedSummary').innerHTML, /账号-1/);
+    floor = 0;
+    await run('syncAccountCredits()');
+    assert.equal(run('accounts[0].creditsFloor'), 0);
+    assert.equal(run('accounts[0].ui.scheduling_eligible'), true);
+    assert.match(el('schedSummary').innerHTML, /账号-1/);
   });
 }
 
@@ -786,7 +1110,7 @@ async function runStaleAudit() {
 
 // A silently unresolved Promise must fail CI rather than let Node exit 0.
 setTimeout(() => { fail('前端回归超时'); process.exit(1); }, 15000);
-Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).then(() => runOAuthSuccessAudit()).then(() => runOAuthListedAudit()).then(runReceiptAudit).then(runStaleAudit).catch(e => fail(e.stack)).finally(() => {
+Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).then(() => runOAuthSuccessAudit()).then(() => runOAuthListedAudit()).then(runReceiptAudit).then(runSchedulingAudit).then(runStaleAudit).then(runFlowAndActivityAudit).catch(e => fail(e.stack)).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });

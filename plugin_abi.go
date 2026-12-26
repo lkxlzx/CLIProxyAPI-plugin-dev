@@ -49,6 +49,7 @@ import (
 	"unsafe"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/activity"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/feature/schedule"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
@@ -66,6 +67,7 @@ func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_a
 	hostAPI = host
 	shared.InjectHost(hostRPCCall)
 	internal.StartAccountSync()
+	schedule.StartUsageReplay()
 	activity.StartSchedulers()
 	plugin.abi_version = 1
 	plugin.call = C.cliproxy_plugin_call_fn(C.cliproxyPluginCall)
@@ -108,8 +110,9 @@ func cliproxyPluginFree(ptr unsafe.Pointer, length C.size_t) {
 func cliproxyPluginShutdown() {
 	// Halt background tickers before the host unloads the plugin, so they don't
 	// keep calling upstream or re-binding the callback port across a reload.
-	internal.StopAccountSync()
 	activity.StopSchedulers()
+	schedule.StopUsageReplay()
+	internal.StopAccountSync()
 }
 
 // hostRPCCall is the injected host callback (implements shared.HostCallFn).

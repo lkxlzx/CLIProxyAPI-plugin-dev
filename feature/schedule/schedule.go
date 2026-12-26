@@ -20,9 +20,10 @@ import (
 )
 
 var (
+	schedToggleMu    sync.Mutex // serialize persist, publish and cleanup, including retries
 	schedEnabledFlag int32
 	schedLoadOnce    sync.Once
-	schedLoadErr     error
+	schedUnreadable  atomic.Bool
 )
 
 // loadPersistedSchedState restores the persisted toggle exactly once. Done lazily
@@ -32,7 +33,7 @@ func loadPersistedSchedState() {
 	schedLoadOnce.Do(func() {
 		enabled, ok := internal.LoadSchedEnabled()
 		if !ok {
-			schedLoadErr = fmt.Errorf("scheduling state unreadable")
+			schedUnreadable.Store(true)
 			return
 		}
 		if enabled {
@@ -50,7 +51,7 @@ func SchedEnabled() bool {
 // SchedEnabledKnown reports whether the persisted toggle was readable.
 func SchedEnabledKnown() bool {
 	loadPersistedSchedState()
-	return schedLoadErr == nil
+	return !schedUnreadable.Load()
 }
 
 // init wires the global scheduling toggle into internal.ApplySmartSchedulingFor.
@@ -77,17 +78,25 @@ func HandleSchedulingSet(body []byte) internal.ManagementResponse {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "enabled (bool) is required"})
 	}
 	en := *req.Enabled
+	schedToggleMu.Lock()
+	defer schedToggleMu.Unlock()
+	loadPersistedSchedState() // no late lazy load may overwrite this publication
 	// Persist before publishing runtime state: a failed save must not change the
 	// process toggle. If disabling, clear per-account scheduling only after the
 	// persisted value is confirmed, and report cleanup failures separately.
 	if err := internal.PersistSchedEnabled(en); err != nil {
 		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": "persist scheduling failed: " + err.Error()})
 	}
+	schedUnreadable.Store(false)
 	if en {
-		atomic.StoreInt32(&schedEnabledFlag, 1)
+		if !SchedEnabled() {
+			internal.InvalidateScheduling()
+			atomic.StoreInt32(&schedEnabledFlag, 1)
+		}
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "enabled": true})
 	}
 	atomic.StoreInt32(&schedEnabledFlag, 0)
+	internal.InvalidateScheduling()
 	cleanupErr := clearSchedulingFromAll()
 	resp := map[string]any{"ok": true, "enabled": false}
 	if cleanupErr != nil {
@@ -101,6 +110,8 @@ func HandleSchedulingSet(body []byte) internal.ManagementResponse {
 // without changing the persisted toggle (used after a partial cleanup failure
 // while disabling).
 func HandleSchedulingCleanup() internal.ManagementResponse {
+	schedToggleMu.Lock()
+	defer schedToggleMu.Unlock()
 	if SchedEnabled() {
 		return internal.JSONResp(http.StatusConflict, map[string]any{"ok": false, "error": "scheduling is still enabled; disable it before cleanup"})
 	}

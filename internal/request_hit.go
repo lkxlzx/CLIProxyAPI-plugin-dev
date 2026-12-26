@@ -1,24 +1,8 @@
 package internal
 
-// request_hit.go: event-driven refresh of EVERYTHING cached for an account when
-// a model request hits it.
-//
-// The old behaviour only marked the account "active", which lowered the credits
-// cache TTL from 10 min to 2 s. That is passive: the credit number only moved
-// after the next poll happened to fetch, and none of the other per-account data
-// (credits, account info/plan, model catalogue, check-in view, official usage
-// ledger, growth/task cache) was refreshed at the moment of the request — they
-// sat on their own 5s–10min TTLs. This file gives the request path a single
-// entry point:
-//
-//   - MarkAccountActive   → account is "hot" for activeWindow (fast TTLs from now on)
-//   - InvalidateAccountAll → drop credits/info/models cache, check-in cache,
-//     daily usage ledger cache and growth cache so the next poll MUST re-fetch
-//   - kick a background refresh right now (so the very next 2.5s poll already
-//     serves fresh values instead of waiting for a cold fetch)
-//
-// The frontend polls /accounts/credits, /accounts/status and /token-quota every
-// 2.5s, so the freshly refreshed values surface within one poll.
+// Request hits mark an account active, invalidate auxiliary usage/check-in
+// views, and refresh balances, account information and models in the background.
+// The live catalogue must remain readable for max_tokens admission throughout.
 
 import (
 	"context"
@@ -63,6 +47,7 @@ func InvalidateLedgerCache(acc *core.Account) {
 	}
 	ledgerMu.Lock()
 	delete(ledgerCache, key)
+	delete(ledgerInflight, key)
 	ledgerMu.Unlock()
 }
 
@@ -70,11 +55,14 @@ func InvalidateLedgerCache(acc *core.Account) {
 // models, the check-in view cache, the official usage ledger cache and any
 // feature-side caches. It does NOT fetch. Safe with nil acc.
 func InvalidateAccountAll(acc *core.Account, authIndex string) {
-	if acc == nil && authIndex == "" {
-		return
-	}
 	if acc != nil {
 		Info.Invalidate(acc)
+	}
+	invalidateHitViews(acc, authIndex)
+}
+
+func invalidateHitViews(acc *core.Account, authIndex string) {
+	if acc != nil {
 		InvalidateLedgerCache(acc)
 		InvalidateUsageFlowCache(acc)
 	}
@@ -84,7 +72,7 @@ func InvalidateAccountAll(acc *core.Account, authIndex string) {
 	}
 }
 
-// RefreshAccountAllAsync invalidates every cached value for the account and
+// RefreshAccountAllAsync keeps last-good infoengine values available and
 // kicks a background re-fetch of credits, account info and models. `force`
 // (true when a request just completed) also re-fetches credits even though a
 // request started moments ago already triggered one — the completion is the
@@ -94,7 +82,7 @@ func RefreshAccountAllAsync(acc *core.Account, authIndex string, force bool) {
 	if acc == nil {
 		return
 	}
-	InvalidateAccountAll(acc, authIndex)
+	invalidateHitViews(acc, authIndex)
 	now := time.Now()
 	key := accountRefreshKey(acc)
 	creditsRefreshMu.Lock()
@@ -112,10 +100,9 @@ func RefreshAccountAllAsync(acc *core.Account, authIndex string, force bool) {
 		}
 	}
 	creditsRefreshMu.Unlock()
-	// Feature-owned caches (growth tasks, growth todo summary) are dropped in
-	// the hook above. Growth todo count is derived from growthCache, so it goes
-	// stale until the next growth poll; that is fine because the frontend polls
-	// growth on the activity tab.
+	// The executor may attach a model catalogue to its account immediately
+	// after this call; background reads should use their own account value.
+	worker := *acc
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), defaultReqTimeout)
 		defer cancel()
@@ -124,12 +111,8 @@ func RefreshAccountAllAsync(acc *core.Account, authIndex string, force bool) {
 		// so active accounts never drift into an expired STS (no global
 		// heartbeat needed). Throttled per account; failures fall back to the
 		// ExpiresSoon gate on the read paths.
-		acc = refreshCredentialOnHit(acc, authIndex)
-		if doCredits {
-			_, _ = Info.GetCreditsFresh(ctx, acc)
-		}
-		_, _ = Info.GetAccountInfo(ctx, acc)
-		_, _ = Info.GetModels(ctx, acc)
+		fresh := refreshCredentialOnHit(&worker, authIndex)
+		Info.RefreshOnHit(ctx, fresh, doCredits)
 	}()
 }
 
@@ -193,7 +176,6 @@ func refreshCredentialOnHit(acc *core.Account, authIndex string) *core.Account {
 		fresh = ForceRefreshCredentialLocked(c, authIndex, acc)
 	}
 	if fresh != nil {
-		Info.Invalidate(fresh)
 		return fresh
 	}
 	return acc
@@ -217,7 +199,7 @@ func accountRefreshKey(acc *core.Account) string {
 // request is routed to an account (executor start and usage completion).
 //
 //   - marks the account active (fast real-time TTLs)
-//   - invalidates every cached per-account value
+//   - invalidates auxiliary usage, check-in and feature views
 //   - refreshes credits/info/models in the background
 func OnAccountRequestHit(authIndex string, acc *core.Account, force bool) {
 	if acc == nil && strings.TrimSpace(authIndex) == "" {
@@ -354,10 +336,10 @@ func settleRefreshOnce(authIndex string, acc *core.Account) {
 		return
 	}
 	MarkAccountActive(acc.Provider, acc.UID)
-	InvalidateAccountAll(acc, authIndex)
+	invalidateHitViews(acc, authIndex)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultReqTimeout)
 	defer cancel()
-	cr, err := Info.GetCreditsFresh(ctx, acc)
+	cr, err := Info.RefreshCredits(ctx, acc)
 	if err != nil || cr == nil {
 		return
 	}

@@ -248,6 +248,10 @@ func TestRefreshFailureLogsWarnOncePerChain(t *testing.T) {
 	var mu sync.Mutex
 	var logs []map[string]any
 	shared.InjectHost(func(method string, req []byte) ([]byte, error) {
+		if method == "host.auth.get" {
+			return shared.OK(map[string]any{"auth_index": "idx-log", "name": "codearts-log.json",
+				"json": json.RawMessage(`{"uid":"u-log","auth":{"refresh_token":"spent-1"}}`)})
+		}
 		if method == "host.log" {
 			var p map[string]any
 			if json.Unmarshal(req, &p) == nil {

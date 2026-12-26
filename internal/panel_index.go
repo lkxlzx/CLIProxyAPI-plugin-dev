@@ -2,6 +2,8 @@ package internal
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"errors"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -18,18 +20,19 @@ import (
 // AccountBase is the entire allowlist for save receipts and change history.
 // Never retain a core.Account, credential bytes or a physical path in either.
 type AccountBase struct {
-	Key      string        `json:"row_key"`
-	Index    string        `json:"auth_index"`
-	ID       string        `json:"auth_id"`
-	Name     string        `json:"name"`
-	Provider core.Provider `json:"provider"`
-	Region   string        `json:"region"`
-	Nickname string        `json:"nickname,omitempty"`
-	Masked   string        `json:"uid_masked,omitempty"`
-	Expires  int64         `json:"token_expires_at,omitempty"`
-	Disabled bool          `json:"disabled"`
-	Status   string        `json:"status"`
-	State    string        `json:"credential_state"`
+	Key             string        `json:"row_key"`
+	IdentityVersion string        `json:"identity_version"`
+	Index           string        `json:"auth_index"`
+	ID              string        `json:"auth_id"`
+	Name            string        `json:"name"`
+	Provider        core.Provider `json:"provider"`
+	Region          string        `json:"region"`
+	Nickname        string        `json:"nickname,omitempty"`
+	Masked          string        `json:"uid_masked,omitempty"`
+	Expires         int64         `json:"token_expires_at,omitempty"`
+	Disabled        bool          `json:"disabled"`
+	Status          string        `json:"status"`
+	State           string        `json:"credential_state"`
 }
 
 // PanelRow contains only metadata. Rich views acquire their own short-lived
@@ -43,6 +46,43 @@ type PanelRow struct {
 	verifyUntil      time.Time
 	size             int64
 	multi            bool
+	identity         [sha256.Size]byte
+}
+
+// The fingerprint is private comparison metadata, never a client identifier.
+// Expose a random generation instead so replacements (even A -> B -> A)
+// invalidate late responses without publishing a stable hash of the UID.
+func panelIdentity(acc *core.Account) [sha256.Size]byte {
+	if acc == nil || acc.Provider == "" || strings.TrimSpace(acc.UID) == "" {
+		return [sha256.Size]byte{}
+	}
+	return sha256.Sum256([]byte(string(acc.Provider) + "\x00" + acc.UID))
+}
+
+func (r PanelRow) matches(acc *core.Account) bool {
+	return r.identity != [sha256.Size]byte{} && r.identity == panelIdentity(acc)
+}
+
+// PanelIdentityVersion labels detail data only when the loaded account agrees
+// with one unambiguous, verified row. It never looks up credentials or does I/O.
+func PanelIdentityVersion(index string, acc *core.Account) string {
+	if index == "" || acc == nil {
+		return ""
+	}
+	x := currentPanel()
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	var version string
+	for _, r := range x.rows {
+		if r.Base.Index != index {
+			continue
+		}
+		if version != "" || r.Base.State != "ready" || !r.matches(acc) {
+			return ""
+		}
+		version = r.Base.IdentityVersion
+	}
+	return version
 }
 
 func fileKey(name string) string {
@@ -66,8 +106,14 @@ func rowFor(e hostauth.HostAuthEntry, key string, acc *core.Account) PanelRow {
 		r.Base.State = "pending_verify"
 		return r
 	}
+	r.identity = panelIdentity(acc)
 	r.Base.Masked = shared.MaskUID(acc.UID)
-	r.Base.Nickname = shared.FirstNonEmpty(acc.Nickname, r.Base.Masked, e.Name)
+	nickname := acc.Nickname
+	if strings.TrimSpace(nickname) == strings.TrimSpace(acc.UID) {
+		// Credential parsers use the raw UID as a missing nickname fallback.
+		nickname = ""
+	}
+	r.Base.Nickname = shared.FirstNonEmpty(nickname, r.Base.Masked, e.Name)
 	r.Base.Expires = TokenExpiresAt(acc)
 	if b.Index == "" {
 		r.Base.State = "pending_index"
@@ -83,6 +129,7 @@ func rowFor(e hostauth.HostAuthEntry, key string, acc *core.Account) PanelRow {
 func (r PanelRow) ApplyBase(view map[string]any) {
 	b := r.Base
 	view["row_key"], view["credential_state"] = b.Key, b.State
+	view["identity_version"] = b.IdentityVersion
 	view["auth_index"], view["auth_id"], view["name"] = b.Index, b.ID, b.Name
 	view["provider"], view["region"] = string(b.Provider), b.Region
 	view["disabled"], view["status"] = b.Disabled, b.Status
@@ -94,10 +141,26 @@ func (r PanelRow) ApplyBase(view map[string]any) {
 	}
 }
 
+var errPanelIdentity = errors.New("panel account identity changed or unverified")
+
 func (r PanelRow) Load() (*core.Account, error) {
 	if r.Base.Index == "" {
 		return nil, ErrNoProvider
 	}
+	if r.Base.State != "ready" {
+		return nil, errPanelIdentity
+	}
+	acc, err := r.loadCredential()
+	if err != nil {
+		return nil, err
+	}
+	if !r.matches(acc) {
+		return nil, errPanelIdentity
+	}
+	return acc, nil
+}
+
+func (r PanelRow) loadCredential() (*core.Account, error) {
 	if !r.multi && r.Entry.Path != "" {
 		if data, err := hostauth.ReadSavedAuth(hostauth.SaveReceipt{Name: r.Base.Name, Path: r.Entry.Path}); err == nil {
 			return accountFromDocument(r.Entry, data)
@@ -112,24 +175,30 @@ func loadManagedAccount(e hostauth.HostAuthEntry) (*core.Account, error) {
 	if err != nil {
 		return nil, err
 	}
+	if got.AuthIndex != "" && got.AuthIndex != e.AuthIndex {
+		return nil, errPanelIdentity
+	}
 	return accountFromDocument(e, got.JSON)
 }
 
 type PanelSnapshot struct {
-	InstanceID string
-	Revision   uint64
-	Rows       []PanelRow
+	InstanceID  string
+	Revision    uint64
+	Rows        []PanelRow
+	Stale       bool
+	LastSuccess time.Time
 }
 
 const accountHistoryLimit = 1024
 
 type accountChange struct {
-	Revision uint64       `json:"revision"`
-	Op       string       `json:"op"`
-	Account  *AccountBase `json:"account,omitempty"`
-	Key      string       `json:"row_key,omitempty"`
-	Index    string       `json:"auth_index,omitempty"`
-	ID       string       `json:"auth_id,omitempty"`
+	Revision        uint64       `json:"revision"`
+	Op              string       `json:"op"`
+	Account         *AccountBase `json:"account,omitempty"`
+	Key             string       `json:"row_key,omitempty"`
+	IdentityVersion string       `json:"identity_version,omitempty"`
+	Index           string       `json:"auth_index,omitempty"`
+	ID              string       `json:"auth_id,omitempty"`
 }
 
 type AccountDelta struct {
@@ -142,16 +211,18 @@ type AccountDelta struct {
 }
 
 type accountIndex struct {
-	mu         sync.RWMutex
-	instance   string
-	rows       map[string]PanelRow
-	revision   uint64
-	history    []accountChange
-	ready      bool
-	refreshMu  sync.Mutex
-	wake       chan struct{}
-	rescan     atomic.Bool
-	generation uint64 // includes metadata-only changes invisible to the UI cursor
+	mu          sync.RWMutex
+	instance    string
+	rows        map[string]PanelRow
+	revision    uint64
+	history     []accountChange
+	ready       bool
+	lastSuccess time.Time
+	stale       bool
+	refreshMu   sync.Mutex
+	wake        chan struct{}
+	rescan      atomic.Bool
+	generation  uint64 // includes metadata-only changes invisible to the UI cursor
 }
 
 func newAccountIndex() *accountIndex {
@@ -168,27 +239,65 @@ func (x *accountIndex) record(c accountChange) {
 	}
 }
 
-func (x *accountIndex) put(r PanelRow) {
+// A filename gains or loses an index suffix as CPA splits or collapses
+// virtual rows. A pending basename may follow one verified match, never two.
+func carryPanelVersions(old, next map[string]PanelRow) {
+	matches := make(map[string]string)
+	for key, r := range next {
+		if _, known := old[key]; known || r.Base.Index == "" || r.identity == [sha256.Size]byte{} {
+			continue
+		}
+		from := fileKey(r.Base.Name)
+		if !r.multi {
+			from += "/" + r.Base.Index
+		}
+		prev, ok := old[from]
+		if !ok || prev.identity != r.identity || (prev.Base.Index != "" && prev.Base.Index != r.Base.Index) {
+			continue
+		}
+		if _, duplicate := matches[from]; duplicate {
+			matches[from] = ""
+		} else {
+			matches[from] = key
+		}
+	}
+	for from, key := range matches {
+		if key != "" {
+			r := next[key]
+			r.Base.IdentityVersion = old[from].Base.IdentityVersion
+			next[key] = r
+		}
+	}
+}
+
+func (x *accountIndex) put(r PanelRow) AccountBase {
 	x.generation++
 	old, found := x.rows[r.Base.Key]
+	if found && old.identity == r.identity && old.Base.Provider == r.Base.Provider {
+		r.Base.IdentityVersion = old.Base.IdentityVersion
+	} else if found || r.Base.IdentityVersion == "" {
+		// Only a new, unambiguously promoted key can arrive pre-versioned.
+		r.Base.IdentityVersion = rand.Text()
+	}
 	x.rows[r.Base.Key] = r
 	if !found || old.Base != r.Base {
 		b := r.Base
 		x.record(accountChange{Op: "upsert", Account: &b})
 	}
+	return r.Base
 }
 
 func (x *accountIndex) remove(key string) {
 	if r, ok := x.rows[key]; ok {
 		x.generation++
 		delete(x.rows, key)
-		x.record(accountChange{Op: "remove", Key: key, Index: r.Base.Index, ID: r.Base.ID})
+		x.record(accountChange{Op: "remove", Key: key, Index: r.Base.Index, ID: r.Base.ID, IdentityVersion: r.Base.IdentityVersion})
 	}
 }
 
 func (x *accountIndex) snapshot() PanelSnapshot {
 	x.mu.RLock()
-	s := PanelSnapshot{InstanceID: x.instance, Revision: x.revision, Rows: make([]PanelRow, 0, len(x.rows))}
+	s := PanelSnapshot{InstanceID: x.instance, Revision: x.revision, Rows: make([]PanelRow, 0, len(x.rows)), Stale: x.stale, LastSuccess: x.lastSuccess}
 	for _, row := range x.rows {
 		s.Rows = append(s.Rows, row)
 	}
@@ -239,7 +348,7 @@ func (x *accountIndex) publish(receipt hostauth.SaveReceipt, acc *core.Account) 
 		}
 	}
 	x.mu.Lock()
-	if old, ok := x.rows[key]; ok && old.Base.Provider == acc.Provider && !old.multi {
+	if old, ok := x.rows[key]; ok && !old.multi && old.matches(acc) {
 		e = old.Entry
 		if receipt.Path != "" {
 			e.Path = receipt.Path
@@ -252,8 +361,8 @@ func (x *accountIndex) publish(receipt hostauth.SaveReceipt, acc *core.Account) 
 		r.Base.State = "pending_verify"
 		r.verifyUntil = time.Now().Add(time.Minute)
 	}
-	x.put(r)
-	response := map[string]any{"account": r.Base, "auth_name": receipt.Name, "auth_index": e.AuthIndex, "instance_id": x.instance, "revision": x.revision}
+	base := x.put(r)
+	response := map[string]any{"account": base, "identity_version": base.IdentityVersion, "auth_name": receipt.Name, "auth_index": e.AuthIndex, "instance_id": x.instance, "revision": x.revision}
 	x.mu.Unlock()
 	// Confirmation is coalesced with watcher notifications and never awaited
 	// by the login request. Only the host can assign a usable auth_index.

@@ -24,6 +24,13 @@ func init() { core.Register(core.ProviderWBIntl, Core{}) }
 
 func (Core) Provider() core.Provider { return core.ProviderWBIntl }
 
+// ChatEndpoint describes the same outlet as specChat without building a request.
+func (Core) ChatEndpoint(acc *core.Account) string {
+	product, _ := acc.Opaque["product"].(string)
+	base, _ := chatEndpoint(product)
+	return base + pathChat
+}
+
 func (Core) ParseCredential(raw []byte) (*core.Account, error) {
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return nil, fmt.Errorf("empty credential")

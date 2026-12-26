@@ -1641,18 +1641,23 @@ function renderActivitySummary() {
   if (!box) return;
   const sum = backendSummary();
   const cnRemain = Number(sum.cn_remain || 0), intlRemain = Number(sum.intl_remain || 0), caRemain = Number(sum.codearts_remain || 0);
-  const cnConsume = Number(sum.cn_consume || 0), intlConsume = Number(sum.intl_consume || 0), caConsume = Number(sum.codearts_consume || 0);
+  const consumption = region => {
+    const value = sum[region + "_consume"], status = sum[region + "_consume_status"];
+    if (status === "partial") return "数据不完整";
+    if (value == null || status === "unknown") return "—";
+    return money(value) + (status === "local" ? "（本地）" : "");
+  };
   const cnExpiring = Number(sum.cn_expiring || 0), intlExpiring = Number(sum.intl_expiring || 0), caExpiring = Number(sum.codearts_expiring || 0);
   const taskDone = Number(sum.task_done || 0), taskTotal = Number(sum.task_total || 0);
   const auto = Number(sum.auto_on || 0), activeCount = Number(sum.account_count || 0) - Number(sum.disabled || 0);
   const todo = Number(sum.todo || 0);
   const coinIcon = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>`;
   const creditCard = (label, accent, iconColor, remain, consume, expiring) =>
-    `<article class="summary-card" style="--summary-accent:${accent}"><div class="summary-top"><span class="summary-label">${label}</span><span class="summary-icon"${iconColor ? ` style="color:${iconColor}"` : ""}>${coinIcon}</span></div><div class="expb2-row"><div class="expb2-lv">${money(remain)}</div><div class="expb2-rv" style="color:${accent}">${money(expiring)}</div><div class="expb2-lk">可用积分 · 今日消耗 ${money(consume)}</div><div class="expb2-rk">今日到期积分</div></div>${SC_WAVE}</article>`;
+    `<article class="summary-card" style="--summary-accent:${accent}"><div class="summary-top"><span class="summary-label">${label}</span><span class="summary-icon"${iconColor ? ` style="color:${iconColor}"` : ""}>${coinIcon}</span></div><div class="expb2-row"><div class="expb2-lv">${money(remain)}</div><div class="expb2-rv" style="color:${accent}">${money(expiring)}</div><div class="expb2-lk">可用积分 · 今日消耗 ${consume}</div><div class="expb2-rk">今日到期积分</div></div>${SC_WAVE}</article>`;
   box.innerHTML = `
-    ${creditCard("WorkBuddyCN", "var(--success-color)", "", cnRemain, cnConsume, cnExpiring)}
-    ${creditCard("WorkBuddyAI", "var(--primary-color)", "", intlRemain, intlConsume, intlExpiring)}
-    ${creditCard("CodeArts", "#00a8a0", "#00a8a0", caRemain, caConsume, caExpiring)}
+    ${creditCard("WorkBuddyCN", "var(--success-color)", "", cnRemain, consumption("cn"), cnExpiring)}
+    ${creditCard("WorkBuddyAI", "var(--primary-color)", "", intlRemain, consumption("intl"), intlExpiring)}
+    ${creditCard("CodeArts", "#00a8a0", "#00a8a0", caRemain, consumption("codearts"), caExpiring)}
     <article class="summary-card" style="--summary-accent: #8b5cf6"><div class="summary-top"><span class="summary-label">今日任务</span><span class="summary-icon violet"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/><path d="m9 16 2 2 4-4"/></svg></span></div><div class="expb2-row"><div class="expb2-lv">${taskDone} / ${taskTotal}</div><div class="expb2-rv" style="color:#8b5cf6">${auto} / ${activeCount}</div><div class="expb2-lk">签到 / 活跃</div><div class="expb2-rk">自动领取</div></div>${SC_WAVE}</article>
     <article class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">待领取奖励</span><span class="summary-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3 2.7 5.5 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1-4.4-4.3 6.1-.9L12 3Z"/></svg></span></div><div class="expb2-row"><div class="expb2-lv">${todo}</div><div class="expb2-rv" style="color:var(--primary-color)">${todo > 0 ? "可领取" : "—"}</div><div class="expb2-lk">成长任务可领取</div><div class="expb2-rk">状态</div></div>${SC_WAVE}</article>`;
 }
@@ -1823,28 +1828,44 @@ function schedDaysLabel(days) {
   return { text: Number(days).toFixed(0) + " 天", cls: "muted" };
 }
 
+function schedEligible(a, ui = acctUI(a)) {
+  // A sparse receipt may carry a newer host status than its retained UI block.
+  return !a.disabled && !a.pendingIndex && !a.unavailable && a.credentialState !== "pending_index" &&
+    !["disabled", "error", "unavailable", "pending", "refreshing"].includes(a.status) &&
+    effectiveStatus(a) === "active" && ui.scheduling_eligible === true && !ui.floor_triggered;
+}
+function schedRequests(a) {
+  return Number(acctUI(a).requests ?? ((Number(a.success) || 0) + (Number(a.failed) || 0))) || 0;
+}
+function schedRank(a, b) {
+  return schedPriorityFor(b) - schedPriorityFor(a) || schedWeightFor(b) - schedWeightFor(a) ||
+    String(a.id).localeCompare(String(b.id));
+}
 function renderScheduling() {
   const sumBox = document.getElementById("schedSummary");
   const body = document.getElementById("schedTableBody");
   if (!sumBox || !body) return;
 
-  const sum = backendSummary();
-  const activeCount = Number(sum.sched_active ?? 0);
-  // 调度候选：禁用账号不参与调度，直接排除
+  // Status and credits patches can change eligibility without a new summary.
+  // Keep parked rows in the table and request history, not the recommendation.
+  const list = accounts.filter(a => !a.disabled && a.status !== "disabled" && !a.pendingIndex && a.credentialState !== "pending_index");
+  const eligible = list.filter(a => schedEligible(a));
+  const activeCount = eligible.length;
+  const top = eligible.reduce((best, a) => !best || schedRank(a, best) < 0 ? a : best, null);
   const schedMetric = (a, key) => {
     const ui = acctUI(a);
     switch (key) {
       case "weight": return schedWeightFor(a);
-      case "remain": return Number(ui.credits_remain ?? 0) || 0;
+      case "remain": return Number(a.credits?.remain ?? ui.credits_remain ?? 0) || 0;
       case "expiry": { const d = schedExpiryDays(a); return d === null ? Infinity : d; }
       case "expiring": return Number(ui.expiring_amount ?? 0) || 0;
-      case "requests": return Number(ui.requests ?? 0) || 0;
+      case "requests": return schedRequests(a);
       case "priority": default: return schedPriorityFor(a);
     }
   };
   const sortKey = state.schedSortKey || "priority";
   const sortDir = state.schedSortDir === "asc" ? 1 : -1;
-  const list = accounts.filter(a => !a.disabled && !a.pendingIndex).slice().sort((a, b) => {
+  list.sort((a, b) => {
     const va = schedMetric(a, sortKey), vb = schedMetric(b, sortKey);
     const c = (va < vb ? -1 : va > vb ? 1 : 0);
     if (c !== 0) return sortDir * c;
@@ -1859,29 +1880,30 @@ function renderScheduling() {
     if (th.dataset.schedSort === sortKey) th.classList.add(state.schedSortDir === 'asc' ? 'sort-asc' : 'sort-desc');
   });
 
-  // 当前最优先账号（list 已按实时优先级降序）
-  const top = list.length ? list[0] : null;
   const topDays = top ? schedExpiryDays(top) : null;
-  const totalReqs = Number(sum.sched_requests ?? 0);
+  const totalReqs = list.reduce((n, a) => n + schedRequests(a), 0);
 
   // 统计卡
   const wave = SC_WAVE;
   sumBox.innerHTML = `
-    <article class="summary-card" style="--summary-accent: var(--danger-color)"><div class="summary-top"><span class="summary-label">当前最优先账号</span></div><div class="summary-value" style="font-size:22px">${top ? top.nickname : "—"}</div><div class="summary-sub">${top ? `优先级 ${schedPriorityFor(top)} · 临期 ${topDays===null?"—":(topDays.toFixed(1)+" 天")}` : "暂无可用账号"}</div><div class="summary-sub" style="margin-top:2px"><span class="badge badge-error">最先被调度</span></div>${wave}</article>
+    <article class="summary-card" style="--summary-accent: var(--danger-color)"><div class="summary-top"><span class="summary-label">当前最优先账号</span></div><div class="summary-value" style="font-size:22px">${top ? amEscape(top.nickname) : "—"}</div><div class="summary-sub">${top ? `优先级 ${schedPriorityFor(top)} · 权重 ${schedWeightFor(top)} · 临期 ${topDays===null?"—":(topDays.toFixed(1)+" 天")}` : "暂无可用账号"}</div>${wave}</article>
     <article class="summary-card" style="--summary-accent: var(--primary-color)"><div class="summary-top"><span class="summary-label">参与调度账号</span></div><div class="summary-value">${activeCount}</div><div class="summary-sub">活跃且可用</div>${wave}</article>
     <article class="summary-card" style="--summary-accent: var(--success-color)"><div class="summary-top"><span class="summary-label">累计请求数</span></div><div class="summary-value">${totalReqs.toLocaleString("en-US")}</div><div class="summary-sub">成功+失败（CPAMP 同源）</div>${wave}</article>
     <article class="summary-card" style="--summary-accent: #8b5cf6"><div class="summary-top"><span class="summary-label">调度模式</span></div><div class="summary-value" style="font-size:22px">智能调度</div><div class="summary-sub">临期→优先级 · 积分→权重</div>${wave}</article>`;
 
-  // 优先级分布（后端汇总的分档计数）
+  // Use the same rows as the table, including status-only priority updates.
   const counts = {};
-  SCHED_BANDS.forEach(b => counts[b.key] = Number((sum.sched_band_counts || {})[b.key] || 0));
+  for (const a of list) {
+    const key = schedBand(schedPriorityFor(a)).key;
+    counts[key] = (counts[key] || 0) + 1;
+  }
   const total = list.length || 1;
   // SVG 环形
   const cx = 66, cy = 66, rOut = 62, rIn = 40;
   let ang = -90, sectors = "", legend = "";
   const pt = (r, a) => [cx + r * Math.cos(a * Math.PI / 180), cy + r * Math.sin(a * Math.PI / 180)];
   SCHED_BANDS.forEach(b => {
-    const cnt = counts[b.key];
+    const cnt = counts[b.key] || 0;
     const pct = total ? Math.round(cnt / total * 100) : 0;
     legend += `<div data-key="${b.key}"><i class="dot" style="background:${b.color}"></i><span class="lg-label">${b.key} · ${b.label}</span><span class="lg-bar"><i style="width:${pct}%;background:${b.color}"></i></span><b>${cnt}</b></div>`;
     if (!cnt) return;
@@ -1899,7 +1921,7 @@ function renderScheduling() {
   if (lg) lg.innerHTML = legend;
 
   // 请求分布
-  const reqs = list.map(a => ({ a, n: Number(acctUI(a).requests ?? 0) || 0 }));
+  const reqs = list.map(a => ({ a, n: schedRequests(a) }));
   const maxReq = Math.max(1, ...reqs.map(r => r.n));
   const dist = document.getElementById("schedDist");
   if (dist) dist.innerHTML = reqs.length
@@ -1929,13 +1951,14 @@ function renderScheduling() {
     const wt = schedWeightFor(a);
     const dl = ui.days_label || { text: "—", cls: "muted" };
     const exp = schedExpiringCredits(a);
-    const reqN = Number(ui.requests ?? ((Number(a.success) || 0) + (Number(a.failed) || 0))) || 0;
+    const reqN = schedRequests(a);
     const lastAt = a.lastRequestAt || "—";
-    const disabled = a.disabled ? "badge-disabled" : (effectiveStatus(a) === "error" ? "badge-error" : "badge-active");
+    const available = schedEligible(a);
+    const badge = ui.floor_triggered ? "已触底" : a.unavailable ? "不可用" : statusText(a);
     const basis = ui.priority_basis_text || "";
     return `<tr>
       <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : (a.region === "codearts" ? "codearts" : "")}">${initials(a.nickname)}</div><div class="account-cell"><strong>${amEscape(a.nickname)}${providerBadge(a)}</strong><small>${a.provider || "workbuddy"} · ${categoryName(a.region)}</small></div></div></td>
-      <td><span class="badge ${disabled}">${statusText(a)}</span></td>
+      <td><span class="badge ${available ? "badge-active" : "badge-error"}">${amEscape(badge)}</span>${available ? "" : '<div class="muted">不参与调度</div>'}</td>
       <td><div class="quota-cell"><div class="num" style="font-weight:700">${pri}</div><div class="muted" style="font-size:11px">${expiryLabel}</div></div></td>
       <td><div class="quota-cell"><div class="num">${wt}</div><div class="mini-bar"><i style="width:${ui.weight_bar_width || 0}%"></i></div></div></td>
       <td><span class="num">${creditAmount(a, "remain")}</span></td>
@@ -2012,7 +2035,7 @@ function renderHealth() {
     // so a host "active" credential with a recent auth/quota failure is not
     // presented as healthy without explanation.
     const latest = a.latestRequestStatus || "";
-    const lastErr = a.statusMessage || "";
+    const lastErr = a.statusMessage || a.lastError || a.lastMessage || "";
     const latestLabel = latest === "auth" ? "最近鉴权失败" : latest === "quota" ? "最近额度受限（429）"
       : latest === "failed" ? "最近请求失败" : latest === "error" ? "最近上游错误"
       : latest === "ok" || latest === "success" ? "最近请求正常" : "";
@@ -2523,7 +2546,8 @@ function renderAutoClaim() {
   const body = document.getElementById("autoClaimBody");
   const pageData = pagedActivityList(activityAccounts(), "auto");
   body.innerHTML = pageData.list.map((a) => {
-    const ac = a.autoClaim || { enabled: false, time: "09:00", intervalSeconds: 1, actions: "—", next: "未启用", last: "—" };
+    const ac = a.autoClaim || { enabled: false, time: "09:00", intervalSeconds: 1, actions: "—", next: "未启用", last: "" };
+    const last = ac.runState === "running" ? "已触发，后台执行中…" : ac.runState === "unknown" ? "执行结果未确认" : ac.last || "—";
     return `<tr>
       <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div><strong>${amEscape(a.nickname)}</strong><small>UID ${amEscape(a.uid)}</small></div></div></td>
       <td><span class="badge badge-region-${a.region}">${categoryName(a.region)}</span></td>
@@ -2532,7 +2556,7 @@ function renderAutoClaim() {
       <td><input class="input" style="width:92px;min-height:30px" type="number" min="1" max="300" step="1" value="${ac.intervalSeconds || 1}" data-auto-interval="${amEscape(a.id)}" title="同账号相邻任务执行间隔（秒）"></td>
       <td><span class="muted" style="font-size:11.5px">${ac.actions}</span></td>
       <td><span class="muted" style="font-size:11.5px">${ac.next}</span></td>
-      <td><span class="muted" style="font-size:11.5px">${ac.last}</span>${ac.migrationWarning ? `<div style="font-size:11px;color:var(--warning-color);margin-top:2px">${amEscape(ac.migrationWarning)}</div>` : ""}</td>
+      <td><span class="muted" style="font-size:11.5px">${amEscape(last)}</span>${ac.migrationWarning ? `<div style="font-size:11px;color:var(--warning-color);margin-top:2px">${amEscape(ac.migrationWarning)}</div>` : ""}</td>
       <td><div style="display:flex;gap:6px"><button class="btn small primary" data-auto-run="${amEscape(a.id)}">立即执行</button></div></td>
     </tr>`;
   }).join("");
@@ -3202,26 +3226,29 @@ function amPackageTable(a) {
 
 function amUsageFlowEntries(a) {
   const flow = state.usageFlow;
-  if (flow && flow.accountId === a.id && flow.loaded && flow.range) {
-    // A loaded official response is authoritative even when it is an empty
-    // array. Never fall back to local history for a successful empty result.
-    return { entries: flow.items || [], source: flow.source || "official", loaded: true, error: flow.error || "" };
+  // Only the usage endpoint filters rows to the selected CST window. The
+  // account's unfiltered creditHistory must never stand in for this result.
+  if (flow?.accountId === a.id && flow.range && !flow.stale && flow.day === todayCSTString()) {
+    return { entries: flow.items || [], source: flow.source, loaded: flow.loaded, error: flow.error };
   }
-  const local = (Array.isArray(a.creditHistory) ? a.creditHistory : []).slice().reverse();
-  return { entries: local, source: "local", loaded: false, error: "" };
+  return { entries: [], loaded: false };
 }
 
 function amUsageSourceText(meta, source) {
-  if (source === "local") return "本地记录";
-  const u = meta && meta.usage ? meta.usage : null;
-  const g = meta && meta.grants ? meta.grants : null;
-  if (u && g) {
-    const parts = [];
-    parts.push(u.ok ? `官方消耗 ${u.fetched} 条${u.complete ? "" : "（不完整）"}` : `消耗不可用${u.error ? `：${u.error}` : ""}`);
-    parts.push(g.ok ? `官方福利包 ${g.fetched} 条` : `福利包不可用${g.error ? `：${g.error}` : ""}`);
-    return parts.join(" + ");
+  const parts = [];
+  for (const [key, label] of [["usage", "官方消耗"], ["grants", "官方福利包"], ["local", "本地记录"]]) {
+    const info = meta?.[key];
+    if (!info || (source === "local" && info.supported === false)) continue;
+    let text = info.ok ? `${label} ${info.fetched ?? info.rows ?? "—"} 条` : `${label}不可用`;
+    if (info.ok && key === "usage") {
+      if (info.total_known && info.total != null) text += `（共 ${info.total} 条）`;
+      else if (info.total_known === false) text += "（总数未知）";
+    }
+    if (info.ok && (info.complete === false || info.truncated)) text += info.truncated ? "（已截断，不完整）" : "（不完整）";
+    if (info.error) text += `：${info.error}`;
+    parts.push(text);
   }
-  return source === "official" ? "官方消耗明细 + 官方积分包" : "本地记录";
+  return parts.join(" + ") || (source === "official" ? "官方消耗明细 + 官方积分包" : "本地记录");
 }
 
 function amCreditHistoryTable(a) {
@@ -3230,25 +3257,20 @@ function amCreditHistoryTable(a) {
     return '<div class="am-empty">正在加载官方积分流水…</div>';
   }
   const { entries, source, loaded, error } = amUsageFlowEntries(a);
-  if (!entries.length) {
-    if (loaded && error) {
-      return `<div class="am-empty">官方流水加载失败：${amEscape(error)}<br><button class="btn small" type="button" data-am-usage-retry="${amEscape(a.id)}">重试</button></div>`;
-    }
-    if (loaded) {
-      return `<div class="am-usage-meta" style="padding:8px 16px;color:var(--am-text-muted);font-size:11px">数据来源：${amEscape(amUsageSourceText(flow.meta, source))} · 共 0 条</div><div class="am-empty">暂无积分流水数据</div>`;
-    }
-    return '<div class="am-empty">暂无积分流水数据</div>';
-  }
-  const errHint = (flow.accountId === a.id && flow.loaded && flow.error)
-    ? `<div class="am-usage-meta" style="padding:6px 16px;color:var(--am-danger);font-size:11px">官方流水加载失败（${amEscape(flow.error)}），当前显示本地记录 <button class="btn small" type="button" data-am-usage-retry="${amEscape(a.id)}">重试</button></div>`
-    : "";
+  const retry = `<button class="btn small" type="button" data-am-usage-retry="${amEscape(a.id)}">重试</button>`;
+  if (!loaded) return error
+    ? `<div class="am-empty">积分流水加载失败：${amEscape(error)}<br>${retry}</div>`
+    : '<div class="am-empty">积分流水待刷新</div>';
+  const incomplete = flow.complete === false;
+  const hint = error ? `刷新失败（${amEscape(error)}），显示上次查询结果 ${retry}` : "";
+  const summary = `<div class="am-usage-meta" style="padding:8px 16px;color:var(--am-text-muted);font-size:11px">数据来源：${amEscape(amUsageSourceText(flow.meta, source))} · ${incomplete ? "已获取" : "共"} ${entries.length} 条${incomplete ? " · 流水不完整，导出需确认" : ""}${hint ? " · " + hint : ""}</div>`;
+  if (!entries.length) return summary + `<div class="am-empty">${incomplete ? "尚未获取到流水，未确认是否有记录" : "暂无积分流水数据"}</div>`;
   const typeLabel = { snapshot: "初始快照", grant: "积分增加", consume: "积分消耗", free: "免费请求", checkin: "签到奖励", daily: "每日活跃", growth: "成长任务", travel: "猫猫旅行", lottery: "连登抽奖" };
   const clip = (v, n) => {
     const str = String(v == null ? "" : v).replace(/\s+/g, " ").trim();
     return str.length > n ? str.slice(0, n) + "…" : str;
   };
-  const sourceText = amUsageSourceText(flow.meta, source);
-  return `${errHint}<div class="am-usage-meta" style="padding:8px 16px;color:var(--am-text-muted);font-size:11px">数据来源：${amEscape(sourceText)} · 共 ${entries.length} 条</div><div class="am-table-scroll"><table class="am-credit-table am-usage-table"><thead><tr><th>时间</th><th>类型</th><th>说明</th><th style="text-align:right">积分变动</th></tr></thead><tbody>${entries.map((entry) => {
+  return `${summary}<div class="am-table-scroll"><table class="am-credit-table am-usage-table"><thead><tr><th>时间</th><th>类型</th><th>说明</th><th style="text-align:right">积分变动</th></tr></thead><tbody>${entries.map((entry) => {
     const amount = Number(entry.amount) || 0;
     const amountText = amount > 0 ? "+" + amount.toFixed(2) : amount < 0 ? amount.toFixed(2) : "0.00";
     const color = amount > 0 ? "var(--am-green)" : (amount < 0 ? "var(--am-danger)" : "var(--am-text-muted)");
@@ -3269,96 +3291,80 @@ function amRerenderAccountModal(id, full) {
   const active = document.querySelector("#accountModalBody .am-panel.active");
   const activeTab = active ? active.dataset.amPanel : "credits";
   body.innerHTML = renderAccountModalPanels(account);
-  setAccountModalTab(activeTab);
+  setAccountModalTab(activeTab, false);
 }
 
 let usageFlowReqSeq = 0;
-let usageFlowReloadPending = false;
+function usagePanelVisible(id) {
+  return !document.hidden && state.accountModalId === id &&
+    document.getElementById("accountModalMask")?.classList.contains("open") &&
+    document.querySelector("#accountModalBody .am-panel.active")?.dataset.amPanel === "credits";
+}
+
+function currentActivityAccount(a) {
+  return accounts.find(row => !row.pendingIndex && row.id === a.id && row.provider === a.provider &&
+    row.identityInstance === a.identityInstance && row.identityVersion === a.identityVersion && row.authId === a.authId);
+}
+
 async function hydrateAccountUsage(id, range, opts) {
-  if (!hasAccountIndex(id)) return;
-  const flow = state.usageFlow;
-  const nextRange = range || flow.range || "7d";
-  const force = !!(opts && opts.force);
-  const sameContext = flow.accountId === id && flow.range === nextRange;
-  // Skip if a fresh result for this account+range already exists.
-  if (!force && sameContext && flow.loaded &&
-      flow.loadedAt && Date.now() - flow.loadedAt < 30000) {
-    return;
-  }
-  // Hidden page: do not fire requests; mark the flow stale so the next
-  // visibility/activity refresh re-reads once.
-  if (typeof document !== "undefined" && document.hidden) {
-    flow.stale = true;
-    usageFlowReloadPending = true;
-    return;
-  }
-  // Coalesce repeated invalidations while a request is already in flight.
-  if (flow.loading && sameContext && !force) {
-    usageFlowReloadPending = true;
-    return;
-  }
-  usageFlowReloadPending = false;
-  // Never abort an in-flight read: canceling the browser fetch cancels the
-  // host request context and makes the host log "management handler ...
-  // context canceled". The request generation below discards stale responses
-  // instead, so the backend finishes cleanly and its cache stays warm.
+  const account = accounts.find(a => a.id === id && !a.pendingIndex);
+  if (!account) return;
+  const prior = state.usageFlow;
+  const nextRange = range || prior?.range || "7d";
+  const day = todayCSTString();
+  const sameContext = prior?.accountId === id && prior.range === nextRange && prior.day === day && !prior.stale;
+  if (!opts?.force && sameContext && (prior.loading ||
+      (prior.loaded && !prior.error && Date.now() - prior.loadedAt < 30000))) return;
+  // A new generation owns its loading flag and snapshot. Never abort the old
+  // HTTP call or let its finally block clear a newer request's loading flag.
   const reqSeq = ++usageFlowReqSeq;
-  const previous = sameContext ? { items: flow.items, meta: flow.meta, source: flow.source, loaded: flow.loaded, loadedAt: flow.loadedAt } : null;
-  flow.accountId = id;
-  flow.range = nextRange;
-  flow.requestedRange = nextRange;
-  flow.loading = true;
+  const flow = state.usageFlow = sameContext ? { ...prior } : {
+    accountId: id, range: nextRange, day, loaded: false, items: [], meta: {}, loadedAt: 0
+  };
+  flow.stale = !!document.hidden;
+  flow.loading = !flow.stale;
   flow.error = "";
-  if (!sameContext) {
-    flow.items = [];
-    flow.meta = {};
-    flow.loaded = false;
-  }
-  if (state.accountModalId === id) {
+  if (flow.stale) return;
+  const current = () => reqSeq === usageFlowReqSeq && state.usageFlow === flow && currentActivityAccount(account);
+  const render = () => {
+    if (state.accountModalId !== id) return;
     const body = document.getElementById("accountModalBody");
     const scrollTop = body ? body.scrollTop : 0;
     amRerenderAccountModal(id);
-    const body2 = document.getElementById("accountModalBody");
-    if (body2) body2.scrollTop = scrollTop;
-  }
+    if (body) body.scrollTop = scrollTop;
+  };
+  render();
   try {
     const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(nextRange)}&_=${Date.now()}`;
     const init = { credentials: "same-origin", timeoutMs: 45000 };
     const response = await managementFetch(url, init);
-    const data = await response.json().catch(() => ({}));
+    const data = await response.json();
+    if (!current()) return;
     if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
-    if (state.usageFlow.accountId !== id || state.usageFlow.range !== nextRange || reqSeq !== usageFlowReqSeq) return;
-    flow.items = Array.isArray(data.items) ? data.items : [];
+    if (!Array.isArray(data.items) || (data.auth_index && data.auth_index !== id) || (data.range && data.range !== nextRange)) {
+      throw new Error("流水响应与当前查询不符");
+    }
+    flow.items = data.items;
     flow.source = data.source || "official";
-    flow.meta = data.sources || {};
-    flow.complete = data.complete !== false;
-    flow.truncated = data.truncated === true;
+    flow.meta = { ...data.sources };
+    if (flow.source !== "local" && (flow.meta.usage || data.usage_fetched != null)) {
+      flow.meta.usage = { ok: true, fetched: data.usage_fetched, total: data.usage_total,
+        total_known: data.usage_total_known, truncated: data.truncated, ...flow.meta.usage };
+    }
+    flow.truncated = data.truncated === true || !!flow.meta.usage?.truncated;
+    const sources = flow.source === "local" ? [flow.meta.local] : [flow.meta.usage, flow.meta.grants];
+    flow.complete = data.complete !== false && !flow.truncated && !sources.some(s => s?.complete === false || s?.ok === false);
     flow.snapshotId = data.snapshot_id || "";
     flow.snapshotAt = data.snapshot_at || "";
     flow.loaded = true;
     flow.loadedAt = Date.now();
-    flow.error = "";
   } catch (err) {
-    if (state.usageFlow.accountId === id && state.usageFlow.range === nextRange && reqSeq === usageFlowReqSeq) {
-      // Keep rows only for the same account/range; never attach an old range's
-      // rows to the newly selected range after a failed request.
-      flow.source = previous ? (previous.source || "local") : "local";
-      flow.items = previous ? previous.items : [];
-      flow.meta = previous ? previous.meta : {};
-      flow.loaded = previous ? previous.loaded : true;
-      flow.loadedAt = previous ? previous.loadedAt : Date.now();
-      flow.error = String(err && err.message ? err.message : err);
-    }
+    if (current()) flow.error = String(err && err.message ? err.message : err);
   } finally {
-    if (state.usageFlow.accountId === id && state.usageFlow.range === nextRange && reqSeq === usageFlowReqSeq) {
+    if (current()) {
       flow.loading = false;
-      if (state.accountModalId === id) {
-        const body = document.getElementById("accountModalBody");
-        const scrollTop = body ? body.scrollTop : 0;
-        amRerenderAccountModal(id);
-        const body2 = document.getElementById("accountModalBody");
-        if (body2) body2.scrollTop = scrollTop;
-      }
+      if (day !== todayCSTString()) invalidateAccountUsage(id);
+      else render();
     }
   }
 }
@@ -3367,31 +3373,30 @@ async function exportAccountUsage(id) {
   if (!hasAccountIndex(id)) return;
   const flow = state.usageFlow || {};
   const range = flow.accountId === id && flow.range ? flow.range : "7d";
+  if (flow.accountId !== id || !flow.loaded || flow.stale || flow.loading || flow.day !== todayCSTString() || !flow.snapshotId) {
+    toast("请先查询流水", "确认当前时间范围的快照后再导出", "err");
+    if (!flow.loading && state.accountModalId === id) void hydrateAccountUsage(id, range, { force: true });
+    return;
+  }
+  const current = () => state.usageFlow === flow && hasAccountIndex(id) && flow.day === todayCSTString();
   try {
-    let url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(range)}&format=csv&_=${Date.now()}`;
-    if (flow.snapshotId) url += `&snapshot_id=${encodeURIComponent(flow.snapshotId)}`;
+    const url = `/v0/management/plugins/workbuddy/accounts/usage?auth_index=${encodeURIComponent(id)}&range=${encodeURIComponent(range)}&format=csv&_=${Date.now()}&snapshot_id=${encodeURIComponent(flow.snapshotId)}`;
     let response = await managementFetch(url, { credentials: "same-origin" });
     if (response.status === 409) {
       const conflict = await response.json().catch(() => ({}));
+      if (!current()) return;
       const message = conflict.error || "当前流水快照已失效或不完整";
-      if (conflict.snapshot_id && !flow.snapshotId) {
-        // Backend returned a fresh snapshot id; re-query first.
+      if (conflict.snapshot_id !== flow.snapshotId || conflict.complete !== false) {
         toast("需要重新查询", message, "err");
-        hydrateAccountUsage(id, range, { force: true });
+        void hydrateAccountUsage(id, range, { force: true });
         return;
       }
-      if (flow.complete === false && flow.snapshotId) {
-        const allow = window.confirm(`${message}\n\n仍要导出当前不完整/已变更的快照吗？`);
-        if (!allow) return;
-        response = await managementFetch(url + "&allow_partial=1", { credentials: "same-origin" });
-      } else {
-        toast("导出被阻止", message, "err");
-        hydrateAccountUsage(id, range, { force: true });
-        return;
-      }
+      if (!window.confirm(`${message}\n\n仅导出当前已获取的部分流水吗？`)) return;
+      response = await managementFetch(url + "&allow_partial=1", { credentials: "same-origin" });
     }
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const blob = await response.blob();
+    if (!current()) return;
     const link = document.createElement("a");
     const account = accounts.find((item) => item.id === id);
     link.href = URL.createObjectURL(blob);
@@ -3559,14 +3564,11 @@ function renderAccountModalPanels(a) {
   </section>`;
 }
 
-function setAccountModalTab(tab) {
+function setAccountModalTab(tab, refreshUsage = true) {
   document.querySelectorAll("#accountModalTabs .am-tab").forEach((button) => button.classList.toggle("active", button.dataset.amTab === tab));
   document.querySelectorAll("#accountModalBody .am-panel").forEach((panel) => panel.classList.toggle("active", panel.dataset.amPanel === tab));
-  if (tab === "credits" && state.accountModalId && state.usageFlow) {
-    const stale = !state.usageFlow.loaded || state.usageFlow.accountId !== state.accountModalId ||
-      state.usageFlow.stale === true ||
-      (state.usageFlow.loadedAt && Date.now() - state.usageFlow.loadedAt > 30000);
-    if (stale) hydrateAccountUsage(state.accountModalId, state.usageFlow.range || "7d");
+  if (refreshUsage && tab === "credits" && state.accountModalId) {
+    void hydrateAccountUsage(state.accountModalId, state.usageFlow?.range || "7d");
   }
 }
 
@@ -3625,13 +3627,7 @@ function openAccountModal(id) {
   }
   modal.classList.add("open");
   modal.setAttribute("aria-hidden", "false");
-  // Only fetch when the cached flow is missing or older than 30s; the credit
-  // poll invalidates it when a ledger row changes, and opening the 积分明细 tab
-  // refreshes it on demand.
-  const flow = state.usageFlow;
-  if (!flow.loaded || !flow.loadedAt || Date.now() - flow.loadedAt > 30000) {
-    hydrateAccountUsage(id, flow.range || "7d");
-  }
+  // The overview opens first; the credits tab loads its own window on demand.
 }
 
 function closeAccountModal() {
@@ -3709,7 +3705,10 @@ async function importAccountsRaw(raw) {
     if (!response.ok) throw new Error(data.error || "导入失败");
     const receipts = Array.isArray(data.receipts) ? data.receipts : [];
     const added = applyAccountReceipts(receipts);
-    toast("导入完成", `已导入 ${data.imported || 0} 个账号`);
+    const counts = [`已导入 ${data.imported || 0} 个账号`];
+    if (data.failed) counts.push(`失败 ${data.failed} 个`);
+    if (data.skipped) counts.push(`重复跳过 ${data.skipped} 个`);
+    toast(data.failed ? "部分导入失败" : "导入完成", counts.join("，"), data.failed ? "err" : "ok");
     if (!added || receipts.length < data.imported) {
       // Compatibility only: old import replies contain no per-account rows.
       void confirmOAuthAccountListed({});
@@ -4223,42 +4222,57 @@ async function refreshStatusOnly() {
     if (accountSync.retired.has(data.instance_id)) return false;
     if (versioned(data)) {
       if (data.instance_id !== accountSync.instance || accountSync.cursor == null) return resetAccountSnapshot();
-      if (data.revision > accountSync.cursor) { void syncAccountChanges(); return true; }
+      if (data.revision > accountSync.cursor) {
+        await syncAccountChanges(true);
+        if (!isCurrentRegionRequest("status", seq) || accountSync.reset ||
+            accountSync.instance !== data.instance_id || accountSync.cursor !== data.revision) return false;
+      }
       if (staleAccountVersion(data)) return false;
     } else if (accountSync.cursor != null) return false;
     const byId = new Map(data.items.map(item => [accountRowId(item), item]));
-    if (byId.size !== accounts.length || accounts.some(a => !byId.has(a.id))) {
+    if (byId.size !== accounts.length || accounts.some(a => !byId.has(a.id) || !sameAccountOwner(byId.get(a.id), a))) {
       // Legacy host membership changes and equal-version inconsistencies need
       // a rich snapshot. Do not queue repeated reads behind a slow snapshot.
       return hydrateFromManagement();
     }
-    let changed = false, schedChanged = false;
+    let changed = false;
     for (const account of accounts) {
       const item = byId.get(account.id);
-      const patch = {
-        disabled: !!item.disabled, status: item.status || "unknown", statusMessage: item.status_message || "",
-        unavailable: !!item.unavailable, latestRequestStatus: item.latest_request_status || item.last_status || account.latestRequestStatus,
-        lastRequestAt: item.last_request_at ? normalizeTimeShort(item.last_request_at) : account.lastRequestAt,
-        lastCheckAt: item.last_check_at ? normalizeTimeShort(item.last_check_at) : account.lastCheckAt,
-        priority: item.priority == null ? account.priority : Number(item.priority) || 0,
-        weight: item.weight == null ? account.weight : Number(item.weight) || 0
-      };
-      if (patch.priority !== account.priority || patch.weight !== account.weight) schedChanged = true;
+      const patch = {};
+      for (const [field, key] of Object.entries({
+        status:"status", status_message:"statusMessage", last_message:"lastMessage", last_error:"lastError",
+        note:"note", domain:"domain", proxy_url:"proxy", last_status:"latestRequestStatus",
+        latest_request_status:"latestRequestStatus"
+      })) if (Object.hasOwn(item, field)) patch[key] = item[field] ?? "";
+      for (const key of ["disabled", "unavailable"]) if (Object.hasOwn(item, key)) patch[key] = !!item[key];
+      for (const key of ["priority", "weight", "success", "failed"]) {
+        if (Object.hasOwn(item, key)) patch[key] = Number(item[key]) || 0;
+      }
+      if (Object.hasOwn(item, "last_request_at")) patch.lastRequestAt = normalizeTimeShort(item.last_request_at || "");
+      if (Object.hasOwn(item, "last_check_at")) patch.lastCheckAt = normalizeTimeShort(item.last_check_at || "");
       if (Object.keys(patch).some(key => account[key] !== patch[key])) {
         Object.assign(account, patch);
         changed = true;
       }
-      if (item.ui && Object.keys(item.ui).some(key => account.ui?.[key] !== item.ui[key])) {
-        account.ui = { ...account.ui, ...item.ui };
+      const ui = { ...account.ui, ...item.ui };
+      if (item.ui?.scheduling_eligible != null) {
+        ui.scheduling_eligible = item.ui.scheduling_eligible === true && !ui.floor_triggered &&
+          !account.pendingIndex && !account.disabled && !account.unavailable;
+      }
+      for (const key of ["priority", "weight"]) if (key in patch) ui[key] = patch[key];
+      if ("success" in patch || "failed" in patch) ui.requests = account.success + account.failed;
+      if (Object.keys(ui).some(key => account.ui?.[key] !== ui[key])) {
+        account.ui = ui;
         changed = true;
       }
     }
     if (changed) {
       renderAccountDataViews();
       refreshOpenAccountModalIfSafe();
+      if (state.tab === "sched") renderScheduling();
+      if (state.tab === "health") renderHealth();
       saveAccountCache();
     }
-    if (schedChanged) renderScheduling();
     return true;
   } catch (_) { return false; }
 }
@@ -5003,29 +5017,53 @@ async function runGrowthCommand(endpoint, a, button, logLabel) {
 }
 
 let growthBatchInFlight = false;
-async function pollGrowthBatchStatus(batchId, title, logLabel) {
+function showGrowthBatchResult(data, title) {
+  const rows = Array.isArray(data.results) ? data.results : [];
+  const skipped = row => row.skipped || row.status === "skipped";
+  const skipN = Number(data.skipped ?? rows.filter(skipped).length);
+  const okN = Number(data.ok_count ?? rows.filter(row => !skipped(row) && row.ok).length);
+  const failN = Number(data.failed ?? (rows.length - skipN - okN));
+  const total = Number(data.total ?? (okN + failN + skipN));
+  // ok describes the lookup, not the outcome. Older hosts even returned
+  // succeeded for all-failed batches, so check counts before claiming success.
+  let status = "完成";
+  if (data.run_state === "failed") status = "失败";
+  else if (data.run_state === "partial" || data.partial || rows.some(row => row.partial) || (okN && failN)) status = "部分完成";
+  else if (data.error || failN || !total) status = "失败";
+  else if (data.run_state === "skipped" || skipN === total) status = "全部跳过";
+  else if (!okN || okN + skipN !== total) status = "结果未确认";
+  const log = document.getElementById("growthLog");
+  if (log && !data.logs?.length) {
+    log.textContent = rows.map(row => `${skipped(row) ? "跳过" : row.ok ? "成功" : "失败"} ${row.nickname || row.auth_index}：${row.msg || row.error || row.logs?.at(-1) || ""}`).join("\n") || data.error || `批量${status}`;
+  }
+  const detail = `目标 ${total} 个，成功 ${okN} 个，失败 ${failN} 个，跳过 ${skipN} 个`;
+  const suffix = data.error ? `；${data.error}` : data.credit_added != null ? `，共 +${data.credit_added} 积分` : "";
+  toast(title, `批量${status}：${detail}${suffix}`, status === "完成" ? "ok" : "err");
+}
+
+async function pollGrowthBatchStatus(batchId, title) {
   const log = document.getElementById("growthLog");
   for (let i = 0; i < 200; i++) {
     await new Promise((resolve) => setTimeout(resolve, 3000));
+    let data;
     try {
       const response = await managementFetch(`/v0/management/plugins/workbuddy/growth/batch/status?batch_id=${encodeURIComponent(batchId)}`, { credentials: "same-origin" });
       if (!response.ok) continue;
-      const data = await response.json();
-      if (data.found === false) {
-        toast(title + "状态未知", "未找到批次记录，请稍后重新查询", "err");
-        return;
-      }
-      if (log && Array.isArray(data.logs) && data.logs.length) log.textContent = data.logs.join("\n");
-      if (!data.running) {
-        const okN = Number(data.ok_count || 0);
-        const failN = Number(data.failed || 0);
-        toast(title, `批量${data.partial ? "部分完成" : "完成"}：成功 ${okN} 个${failN ? `，失败 ${failN} 个` : ""}`, failN ? "err" : "ok");
-        await refreshActivityData(state.growthAccountId || "all");
-        return;
-      }
-    } catch (_) { /* transient poll error */ }
+      data = await response.json();
+    } catch (_) { continue; }
+    if (!data || data.ok === false || (data.batch_id && data.batch_id !== batchId)) continue;
+    if (data.found === false || data.run_state === "unknown") {
+      toast(title + "状态未知", "未找到批次记录，请稍后重新查询", "err");
+      return;
+    }
+    if (log && Array.isArray(data.logs) && data.logs.length) log.textContent = data.logs.join("\n");
+    if (data.running || data.run_state === "running") continue;
+    if (data.run_state ? !["failed", "partial", "succeeded", "skipped"].includes(data.run_state) : data.running !== false) continue;
+    showGrowthBatchResult(data, title);
+    await refreshActivityData(state.growthAccountId || "all");
+    return;
   }
-  toast(title + "仍在后台执行", "可稍后刷新页面查看结果");
+  toast(title + "结果未确认", "查询超时，请稍后刷新页面查看结果", "err");
 }
 
 async function runGrowthBatch(endpoint, button, logLabel, title) {
@@ -5040,23 +5078,15 @@ async function runGrowthBatch(endpoint, button, logLabel, title) {
     if (data.async === true && data.batch_id) {
       toast(title + "已受理", "后台批量执行中，完成后自动刷新");
       if (log) log.textContent = (logLabel || "") + "\n批次 " + data.batch_id + " 执行中…";
-      pollGrowthBatchStatus(data.batch_id, title, logLabel);
+      await pollGrowthBatchStatus(data.batch_id, title);
       return;
     }
-    // Legacy synchronous response (backend without async support).
-    const results = data.results || [];
-    const okN = results.filter((r) => r.ok).length;
-    const failN = results.length - okN;
-    if (log) log.textContent = results.map((r) => `${r.ok ? "✓" : "✗"} ${r.nickname || r.auth_index}：${r.msg || r.error || (r.logs || []).slice(-1)[0] || ""}`).join("\n") || logLabel;
-    toast(title, `批量完成：成功 ${okN} 个${failN ? `，失败 ${failN} 个` : ""}`, failN ? "err" : "ok");
+    // Legacy synchronous hosts may return rows on both success and error.
+    showGrowthBatchResult(data, title);
     await refreshActivityData(state.growthAccountId || "all");
   } catch (err) {
-    if (err && err.data && Array.isArray(err.data.results)) {
-      const results = err.data.results;
-      const okN = results.filter((r) => r.ok).length;
-      const failN = results.length - okN;
-      if (log) log.textContent = results.map((r) => `${r.ok ? "✓" : "✗"} ${r.nickname || r.auth_index}：${r.msg || r.error || (r.logs || []).slice(-1)[0] || ""}`).join("\n") || logLabel;
-      toast(title, `批量部分完成：成功 ${okN} 个${failN ? `，失败 ${failN} 个` : ""}`, failN ? "err" : "ok");
+    if (Array.isArray(err?.data?.results)) {
+      showGrowthBatchResult(err.data, title);
       await refreshActivityData(state.growthAccountId || "all");
     } else if (err && err.kind === "network") {
       toast(title + "结果未知", "批量请求已发出但等待超时，请稍后刷新查看结果，勿重复提交", "err");
@@ -5165,29 +5195,31 @@ document.getElementById("growthOpenBtn").addEventListener("click", async (e) => 
   } catch (err) { toast("Buddy 盲盒开启失败", err.message || String(err)); }
 });
 
-async function pollGrowthRunStatus(id, runId) {
+async function pollGrowthRunStatus(id, runId, account = accounts.find(row => row.id === id)) {
+  if (!account) return;
   const log = document.getElementById("growthLog");
   for (let i = 0; i < 100; i++) {
-    if (!hasAccountIndex(id)) return;
     await new Promise((resolve) => setTimeout(resolve, 3000));
-    if (!hasAccountIndex(id)) return;
+    if (!currentActivityAccount(account)) return;
     try {
       const query = `/v0/management/plugins/workbuddy/growth/tasks/run/status?auth_index=${encodeURIComponent(id)}${runId ? `&run_id=${encodeURIComponent(runId)}` : ""}`;
       const response = await managementFetch(query, { credentials: "same-origin" });
       if (!response.ok) continue;
       const data = await response.json();
+      if (!currentActivityAccount(account)) return;
+      if (data.ok === false || (data.run_id && data.run_id !== runId)) continue;
       const isCurrentAccount = state.growthAccountId === id;
       if (log && isCurrentAccount && Array.isArray(data.logs) && data.logs.length) log.textContent = data.logs.join("\n");
-      if (!data.running) {
-        if (data.found === false || data.run_state === "unknown") {
+      if (!data.running && data.run_state !== "running") {
+        if (data.found === false || (data.run_state ? !["succeeded", "partial", "failed"].includes(data.run_state) : data.running !== false)) {
           if (isCurrentAccount) toast("接取并领取任务状态未知", "未找到任务记录，请稍后重新查询", "err");
           return;
         }
         if (isCurrentAccount) {
-          if (data.error && data.partial) {
+          if (data.run_state === "partial" || data.partial) {
             toast("接取并领取任务部分完成", `部分步骤失败（${data.failed || 0} 项），已获得 +${data.earned || 0} 积分`);
-          } else if (data.error) {
-            toast("接取并领取任务失败", data.error);
+          } else if (data.run_state === "failed" || data.error) {
+            toast("接取并领取任务失败", data.error || "任务执行失败", "err");
           } else {
             toast("接取并领取任务", data.earned ? `+${data.earned} 积分` : "当前无可用任务");
           }
@@ -5215,30 +5247,7 @@ document.getElementById("growthNightBtn").addEventListener("click", async (e) =>
     }
   }
   if (state.growthAccountId === "all") {
-    const btn = e.currentTarget;
-    const log = document.getElementById("growthLog");
-    if (btn) busy(btn, true);
-    if (log) log.textContent = "接取并领取任务（全部国内账号）执行中，请稍候...";
-    const batchTimeout = Math.max(150000, (accounts.filter((a) => !a.pendingIndex && a.region === "cn").length + 2) * 25000);
-    try {
-      const data = await postManagementJSON("/v0/management/plugins/workbuddy/growth/tasks/run", { auth_index: "all", async: true }, batchTimeout);
-      if (data.async === true && data.batch_id) {
-        toast("接取并领取任务已受理", "后台批量执行中，完成后自动刷新");
-        if (log) log.textContent = "批次 " + data.batch_id + " 执行中…";
-        pollGrowthBatchStatus(data.batch_id, "接取并领取任务", "");
-        return;
-      }
-      const results = data.results || [];
-      const okN = results.filter((r) => r.ok).length;
-      if (log) log.textContent = results.map((r) => `${r.ok ? "✓" : "✗"} ${r.nickname || r.auth_index}：${(r.logs || []).slice(-1)[0] || ""}`).join("\n") || log.textContent;
-      toast("接取并领取任务", `批量完成：成功 ${okN}/${results.length}，共 +${data.credit_added || 0} 积分`);
-      await refreshActivityData("all");
-    } catch (err) {
-      if (err && err.kind === "network") toast("接取并领取任务结果未知", "请求已发出但等待超时，请稍后刷新查看，勿重复提交", "err");
-      else toast("接取并领取任务失败", err.message || String(err));
-    } finally {
-      if (btn) busy(btn, false);
-    }
+    await runGrowthBatch("/v0/management/plugins/workbuddy/growth/tasks/run", e.currentTarget, "接取并领取任务（全部国内账号）执行中，请稍候...", "接取并领取任务");
     return;
   }
   const a = currentGrowthAccount();
@@ -5254,7 +5263,7 @@ document.getElementById("growthNightBtn").addEventListener("click", async (e) =>
       return;
     }
     toast("接取并领取任务已触发", "后台执行中，完成后自动刷新");
-    pollGrowthRunStatus(a.id, data.run_id || "");
+    void pollGrowthRunStatus(a.id, data.run_id, a);
   } catch (err) {
     toast("接取并领取任务失败", err.message || String(err));
   } finally {
@@ -5287,42 +5296,53 @@ document.addEventListener("click", async (e) => {
   } catch (err) { toast("领取失败", err.message || String(err)); }
 });
 
-async function pollAutoClaimRun(a, baselineAt, baselineLast, runId) {
+async function pollAutoClaimRun(a, baselineAt, baselineLast, runId = "") {
+  const token = a.autoClaim.pendingRun;
+  const current = () => {
+    const ac = currentActivityAccount(a)?.autoClaim;
+    return ac && ac.pendingRun === token ? ac : null;
+  };
   for (let i = 0; i < 60; i++) {
     await new Promise((resolve) => setTimeout(resolve, 3000));
-    if (!accounts.some((entry) => entry.id === a.id)) return;
+    if (!current()) return;
+    let data;
     try {
       const response = await managementFetch("/v0/management/plugins/workbuddy/growth/auto-claim", { credentials: "same-origin" });
       if (!response.ok) continue;
-      const data = await response.json();
-      const item = (data.items || []).find((entry) => entry.auth_index === a.id);
-      if (!item) continue;
-      if (runId && item.run_id && item.run_id !== runId) continue;
-      const state = item.run_state || "";
-      const terminal = state === "succeeded" || state === "failed" || state === "partial" || state === "unknown";
-      const changed = (item.last_run_at || "") !== (baselineAt || "") || (item.last_result || "") !== (baselineLast || "");
-      if (changed || (terminal && (!runId || item.run_id === runId) && item.run_id === runId)) {
-        a.autoClaim.lastRunAt = item.last_run_at || "";
-        a.autoClaim.last = item.last_result || a.autoClaim.last;
-        a.autoClaim.next = item.next_run_at || a.autoClaim.next;
-        renderAutoClaim();
-        if (state === "failed" || state === "unknown") {
-          toast("自动领取执行失败", item.last_result || "执行失败", "err");
-        } else if (state === "partial") {
-          toast("自动领取部分完成", item.last_result || "部分动作失败", "err");
-        } else {
-          toast("自动领取执行完成", item.last_result || "执行完成", "ok");
-        }
-        return;
-      }
-    } catch (_) { /* transient polling error */ }
+      data = await response.json();
+    } catch (_) { continue; }
+    const ac = current();
+    if (!ac) return;
+    const item = Array.isArray(data?.items) && data.items.find(entry => entry.auth_index === a.id);
+    if (!item || data.ok === false || (item.run_id || "") !== runId) continue;
+    const status = item.run_state || "";
+    if (status === "running") continue;
+    if (status === "unknown") break;
+    // Only old servers without run IDs can use a change in raw result/time.
+    if ((runId || status) && !["succeeded", "failed", "partial"].includes(status)) continue;
+    if (!runId && (item.last_run_at || "") === baselineAt && (item.last_result || "") === baselineLast) continue;
+    delete ac.pendingRun;
+    ac.lastRunAt = item.last_run_at || "";
+    ac.last = item.last_result || "";
+    ac.next = item.next_run_at || ac.next;
+    ac.runState = status || (ac.last.startsWith("失败") ? "failed" : "succeeded");
+    renderAutoClaim();
+    if (ac.runState === "failed") toast("自动领取执行失败", ac.last || "执行失败", "err");
+    else if (ac.runState === "partial") toast("自动领取部分完成", ac.last || "部分动作失败", "err");
+    else toast("自动领取执行完成", ac.last || "执行完成", "ok");
+    return;
   }
-  toast("自动领取仍在后台执行", "可稍后刷新页面查看结果");
+  const ac = current();
+  if (!ac) return;
+  delete ac.pendingRun;
+  ac.runState = "unknown";
+  renderAutoClaim();
+  toast("自动领取结果未确认", "请稍后刷新页面查看结果", "err");
 }
 
 async function saveAutoClaim(a, extra = {}) {
   const baselineAt = a.autoClaim.lastRunAt || "";
-  const baselineLast = a.autoClaim.last || "";
+  const baselineLast = a.autoClaim.last === "—" ? "" : a.autoClaim.last || "";
   const data = await postManagementJSON("/v0/management/plugins/workbuddy/growth/auto-claim", {
     auth_index: a.id,
     enabled: !!a.autoClaim.enabled,
@@ -5330,19 +5350,28 @@ async function saveAutoClaim(a, extra = {}) {
     interval_seconds: Number(a.autoClaim.intervalSeconds) || 1,
     ...extra
   });
+  // Account list refreshes replace row objects. Update the live row only if
+  // it still belongs to this account, and retire pre-save schedule reads.
+  a = currentActivityAccount(a);
+  if (!a) return;
+  autoClaimHydrateSeq++;
+  const ac = a.autoClaim;
   if (data.item) {
-    a.autoClaim.enabled = !!data.item.enabled;
-    a.autoClaim.time = data.item.time || a.autoClaim.time;
-    a.autoClaim.intervalSeconds = Number(data.item.interval_seconds) || 1;
-    a.autoClaim.next = data.item.next_run_at || (a.autoClaim.enabled ? `明天 ${a.autoClaim.time}` : "未启用");
-    a.autoClaim.last = data.item.last_result || a.autoClaim.last;
-    a.autoClaim.lastRunAt = data.item.last_run_at || a.autoClaim.lastRunAt || "";
+    ac.enabled = !!data.item.enabled;
+    ac.time = data.item.time || ac.time;
+    ac.intervalSeconds = Number(data.item.interval_seconds) || 1;
+    ac.next = data.item.next_run_at || (ac.enabled ? "明天 " + ac.time : "未启用");
+    if (!ac.pendingRun) {
+      ac.last = data.item.last_result ?? baselineLast;
+      ac.lastRunAt = data.item.last_run_at ?? baselineAt;
+    }
   }
   if (data.run_triggered) {
-    a.autoClaim.last = "已触发，后台执行中…";
-    a.autoClaim.runId = data.run_id || "";
+    ac.runId = data.run_id || data.item?.run_id || "";
+    ac.runState = "running";
+    ac.pendingRun = Symbol(); // supersede older polls without persisting a lock
     renderAutoClaim();
-    pollAutoClaimRun(a, baselineAt, baselineLast, data.run_id || "");
+    void pollAutoClaimRun(a, baselineAt, baselineLast, ac.runId);
     return data;
   }
   if (data.run_error) {
@@ -5942,6 +5971,8 @@ function mapAccountItem(item, prev) {
   const displayUI = (item && item.ui) || {};
   return {
     id,
+    identityVersion: item.identity_version || prev?.identityVersion || "",
+    identityInstance: accountSync.instance,
     rowKey: item.row_key || prev?.rowKey || "",
     fileName: item.name || prev?.fileName || "",
     pendingIndex: !item.auth_index,
@@ -5957,6 +5988,8 @@ function mapAccountItem(item, prev) {
     productLabel: item.product_label || productLabelOf(item.product),
     status: item.status || "unknown",
     statusMessage: item.status_message || "",
+    lastMessage: item.last_message || "",
+    lastError: item.last_error || "",
     unavailable: !!item.unavailable,
     latestRequestStatus: item.latest_request_status || (item.latest_request && item.latest_request.status) || "",
     lastRequestAt: normalizeTimeShort(item.last_request_at || (item.latest_request && item.latest_request.time) || ""),
@@ -5977,6 +6010,8 @@ function mapAccountItem(item, prev) {
     modelUsage: item.model_usage || item.modelUsage || [],
     creditHistory: item.credit_history || item.creditHistory || [],
     todayConsumed: typeof item.today_consumed === "number" ? item.today_consumed : undefined,
+    todayConsumedStatus: item.today_consumed_status || "",
+    todayConsumedPartial: item.today_consumed_partial ?? null,
     tokenExpiresAt: Number(item.token_expires_at) || 0,
     plan: {
       // Plan version from the backend (tier.package). Never fall back to the
@@ -6050,7 +6085,7 @@ function mapAccountItem(item, prev) {
     growth: null,
     // Preserve an already-hydrated schedule: mapAccountItem is called on every
     // list rebuild, so defaulting here unconditionally reset the row to 09:00.
-    autoClaim: (prev && prev.autoClaim) || { enabled: false, time: "09:00", intervalSeconds: 1, actions: region === "cn" ? "Buddy 签到 / 每日活跃奖励 / 成长任务 / 猫猫旅行 / 连登抽奖 / Buddy 盲盒" : "每日签到", next: "未启用", last: "—" },
+    autoClaim: (prev && prev.autoClaim) || { enabled: false, time: "09:00", intervalSeconds: 1, actions: region === "cn" ? "Buddy 签到 / 每日活跃奖励 / 成长任务 / 猫猫旅行 / 连登抽奖 / Buddy 盲盒" : "每日签到", next: "未启用", last: "" },
     note: item.note || "",
     priority: Number(item.priority) || 0,
     weight: Number(item.weight) || 0,
@@ -6076,11 +6111,15 @@ function isCurrentAccountRequestSeq(id, seq) {
 
 function invalidateAccountUsage(id) {
   const flow = state.usageFlow;
-  if (flow && (!id || flow.accountId === id)) {
-    flow.loaded = false;
-    flow.loadedAt = 0;
-    flow.stale = true;
-  }
+  if (!flow || !flow.accountId || (id && flow.accountId !== id)) return;
+  const seq = ++usageFlowReqSeq;
+  const { accountId, range } = flow;
+  state.usageFlow = { accountId, range, stale: true, loaded: false, loading: false, items: [], loadedAt: 0 };
+  // Only the final invalidation in this turn schedules a read. A manual read,
+  // range change, account replacement or modal close supersedes it as well.
+  Promise.resolve().then(() => {
+    if (seq === usageFlowReqSeq && usagePanelVisible(accountId)) void hydrateAccountUsage(accountId, range);
+  });
 }
 
 // Basic receipts, status rows, full snapshots and detail have different field
@@ -6091,13 +6130,14 @@ function mergeAccountRow(item, prev) {
   const fields = {
     nickname: ["nickname"], uid: ["uid_masked"], region: ["region"], provider: ["provider"],
     product: ["product"], productLabel: ["product_label", "product"], status: ["status"],
-    disabled: ["disabled"], unavailable: ["unavailable"], statusMessage: ["status_message", "status"],
+    disabled: ["disabled"], unavailable: ["unavailable"], statusMessage: ["status_message"],
+    lastMessage: ["last_message"], lastError: ["last_error"],
     latestRequestStatus: ["latest_request_status", "latest_request"], lastRequestAt: ["last_request_at", "latest_request"],
     lastCheckAt: ["last_check_at"], success: ["success"], failed: ["failed"], note: ["note"],
     priority: ["priority"], weight: ["weight"], domain: ["domain"], platform: ["platform"],
     chatEndpoint: ["chat_endpoint"], proxy: ["proxy_url", "proxy"], createdAt: ["created_at"],
     tokenQuota: ["token_quota", "tokenQuota"], modelUsage: ["model_usage", "modelUsage"],
-    creditsFloor: ["credits_floor", "creditsFloor"], todayConsumed: ["today_consumed"],
+    creditsFloor: ["credits_floor", "creditsFloor"], todayConsumedStatus: ["today_consumed_status"],
     creditHistory: ["credit_history", "creditHistory"]
   };
   for (const [key, aliases] of Object.entries(fields)) {
@@ -6109,9 +6149,11 @@ function mergeAccountRow(item, prev) {
       next[key + "Pending"] = prev[key + "Pending"];
     }
   }
-  if (item.credits && !item.credits.error && prev.credits && !item.credits.packages?.length) {
+  if (item.credits && !item.credits.error && prev.credits && !Object.hasOwn(item.credits, "packages")) {
     next.credits.packages = prev.credits.packages || [];
   }
+  if (!Object.hasOwn(item, "today_consumed")) next.todayConsumed = prev.todayConsumed;
+  if (!Object.hasOwn(item, "today_consumed_partial")) next.todayConsumedPartial = prev.todayConsumedPartial;
   if (!next.tokenExpiresAt) next.tokenExpiresAt = prev.tokenExpiresAt;
   next.ui = { ...prev.ui, ...next.ui };
   next.growth = prev.growth;
@@ -6120,9 +6162,30 @@ function mergeAccountRow(item, prev) {
   return { ...prev, ...next };
 }
 
+// A row key locates a slot, not its owner. Only a membership response may
+// replace the owner; detail and polling may enrich the current owner only.
+function sameAccountOwner(item, prev) {
+  if (!prev || (item.provider && prev.provider && item.provider !== prev.provider)) return false;
+  if (prev.identityInstance && prev.identityInstance !== accountSync.instance) return false;
+  if (prev.identityVersion || item.identity_version) return !!prev.identityVersion && prev.identityVersion === item.identity_version;
+  // Old plugins have no identity version. Allow a unique pending promotion,
+  // but never infer a formal index change is a re-login.
+  return prev.pendingIndex || !item.auth_index || prev.id === item.auth_index;
+}
+
+function reconcileAccountOwner(item, prev) {
+  if (prev && !sameAccountOwner(item, prev)) {
+    cleanupRemovedAccount(prev.id);
+    prev = undefined;
+  }
+  const row = mergeAccountRow(item, prev);
+  migrateAccountRow(prev, row);
+  return row;
+}
+
 function applyAccountDetail(rawItem) {
   const index = accounts.findIndex(a => a.id === rawItem.auth_index && !a.pendingIndex);
-  if (index < 0) return false; // details never establish membership
+  if (index < 0 || !sameAccountOwner(rawItem, accounts[index])) return false;
   const row = accounts[index] = mergeAccountRow(rawItem, accounts[index]);
   invalidateAccountUsage(row.id);
   renderAccountDataViews();
@@ -6164,7 +6227,7 @@ function restoreAccountCache() {
     const parsed = JSON.parse(raw);
     if (!parsed || !Array.isArray(parsed.accounts) || !parsed.accounts.length) return false;
     if (parsed.savedAt && Date.now() - parsed.savedAt > 24 * 60 * 60 * 1000) return false;
-    const mapped = parsed.accounts.filter((item) => item && item.id);
+    const mapped = parsed.accounts.filter(item => item?.id && item.identityVersion && item.identityInstance);
     if (!mapped.length) return false;
     accounts.splice(0, accounts.length, ...mapped);
     if (parsed.uiSummary && typeof parsed.uiSummary === "object") uiSummary = parsed.uiSummary;
@@ -6309,13 +6372,12 @@ function commitAccountSnapshot(data, epoch, fast = false) {
     if (prev && consumed.has(prev)) continue;
     if (prev) consumed.add(prev);
     const keep = prev && protectedRow(prev) && (accountSync.pending.get(prev.id).revision != null || !item.auth_index);
-    const row = keep ? prev : mergeAccountRow(item, prev);
+    const row = keep ? prev : reconcileAccountOwner(item, prev);
     if (!keep && prev) {
       accountSync.pending.delete(prev.id);
       // An unversioned detail started before this snapshot is no longer current.
       if (accountRequestSeq[prev.id]) nextAccountRequestSeq(prev.id);
     }
-    migrateAccountRow(prev, row);
     mapped.push(row);
   }
   for (const prev of accounts) {
@@ -6338,8 +6400,7 @@ function commitAccountSnapshot(data, epoch, fast = false) {
 }
 
 function applyAccountUpsert(item, prev) {
-  const row = mergeAccountRow(item, prev);
-  migrateAccountRow(prev, row);
+  const row = reconcileAccountOwner(item, prev);
   invalidateAccountReads(row.id);
   if (prev) accounts[accounts.indexOf(prev)] = row;
   else accounts.push(row);
@@ -6378,7 +6439,7 @@ function applyAccountReceipts(receipts) {
     const prev = findAccountRow(item);
     const pending = prev && accountSync.pending.get(prev.id);
     if (tagged && (receipt.revision <= (accountSync.cursor ?? -1) || receipt.revision <= pending?.revision)) {
-      if (prev) last = prev;
+      if (sameAccountOwner(item, prev)) last = prev;
       continue;
     }
     last = applyAccountUpsert(item, prev);
@@ -6512,6 +6573,7 @@ function cleanupRemovedAccount(id) {
   if (!id) return;
   invalidateAccountReads(id);
   accountSync.pending.delete(id);
+  recentHitRefresh.delete(id);
   if (state.locateId === id) state.locateId = "";
   if (state.highlightId === id) state.highlightId = "";
   delete state.growthHydrated[id];
@@ -6591,11 +6653,16 @@ async function syncAccountCredits() {
     let changed = false;
     items.forEach((item) => {
       const account = accounts.find((entry) => !entry.pendingIndex && entry.id === item.auth_index);
-      if (!account) return;
+      if (!sameAccountOwner(item, account)) return;
       // Server-computed today's consumption rides in the same response as the
       // balance, so the consumed card and balance card always agree.
-      if (typeof item.today_consumed === "number") {
-        account.todayConsumed = item.today_consumed;
+      if (Object.hasOwn(item, "today_consumed")) {
+        const total = item.today_consumed ?? undefined;
+        if (total !== account.todayConsumed || item.today_consumed_status !== account.todayConsumedStatus ||
+            (item.today_consumed_partial ?? null) !== account.todayConsumedPartial) changed = true;
+        account.todayConsumed = total;
+        account.todayConsumedStatus = item.today_consumed_status;
+        account.todayConsumedPartial = item.today_consumed_partial ?? null;
       }
       if (typeof item.token_expires_at === "number" && item.token_expires_at > 0 && item.token_expires_at !== (account.tokenExpiresAt || 0)) {
         account.tokenExpiresAt = item.token_expires_at;
@@ -6646,8 +6713,18 @@ async function syncAccountCredits() {
           }
         }
       }
+      if (item.credits_floor != null && account.creditsFloor !== Number(item.credits_floor)) {
+        account.creditsFloor = Number(item.credits_floor);
+        changed = true;
+      }
       if (item.ui && typeof item.ui === "object") {
-        account.ui = Object.assign({}, account.ui || {}, item.ui);
+        const ui = { ...account.ui, ...item.ui };
+        // A cache miss is not evidence that a previously parked account recovered.
+        if (account.ui?.floor_triggered && account.creditsFloor > 0 && (item.remain == null || item.size == null)) {
+          ui.floor_triggered = true;
+        }
+        if (ui.scheduling_eligible != null) ui.scheduling_eligible = schedEligible(account, ui);
+        account.ui = ui;
         changed = true;
       }
       if (item.plan?.name) {
@@ -6748,6 +6825,7 @@ async function syncAccountCredits() {
       renderCheckin();
       renderSummary();
       renderPlans();
+      if (state.tab === "sched") renderScheduling();
       refreshOpenAccountModalIfSafe();
       saveAccountCache();
     }
@@ -6778,6 +6856,9 @@ let autoClaimHydrateSeq = 0;
 async function hydrateAutoClaim() {
   const seq = ++autoClaimHydrateSeq;
   const epoch = accountSync.epoch;
+  // A schedule response started during a manual run can arrive after its
+  // terminal poll. It may refresh other rows, but not that run's result.
+  const polling = new Set(accounts.filter(a => a.autoClaim?.pendingRun).map(a => a.id));
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/growth/auto-claim", { credentials: "same-origin" });
     if (seq !== autoClaimHydrateSeq || epoch !== accountSync.epoch) return false;
@@ -6788,7 +6869,7 @@ async function hydrateAutoClaim() {
     if (!items.length) return false;   // empty/error must NOT wipe a visible schedule
     items.forEach((item) => {
       const account = accounts.find((entry) => !entry.pendingIndex && entry.id === item.auth_index);
-      if (!account) return;
+      if (!account || polling.has(account.id) || account.autoClaim?.pendingRun) return;
       // The backend marks rows it has never seen configured as `configured:false`.
       // Do not let such a default overwrite a non-default schedule we already show
       // (e.g. a just-typed value, or one saved earlier this session).
@@ -6802,7 +6883,9 @@ async function hydrateAutoClaim() {
         intervalSeconds: Number(item.interval_seconds) || 1,
         actions,
         next: item.next_run_at || (item.enabled ? `明天 ${item.time || "09:00"}` : "未启用"),
-        last: item.last_result || "—",
+        last: item.last_result || "",
+        runId: item.run_id || "",
+        runState: item.run_state || "",
         lastRunAt: item.last_run_at || "",
         migrationWarning: item.migration_warning || "",
         configured: item.configured !== false
@@ -7058,8 +7141,8 @@ document.addEventListener("visibilitychange", () => {
     syncAccountCredits();
     if (accountSync.instance) void syncAccountChanges(true);
     else void hydrateFromManagement();
-    if (state.accountModalId && state.usageFlow && state.usageFlow.stale) {
-      hydrateAccountUsage(state.accountModalId, state.usageFlow.range || "7d");
+    if (state.accountModalId && usagePanelVisible(state.accountModalId)) {
+      void hydrateAccountUsage(state.accountModalId, state.usageFlow?.range || "7d");
     }
   }
 });

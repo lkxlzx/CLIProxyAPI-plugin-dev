@@ -1,8 +1,11 @@
 package internal
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,11 +18,11 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
-// authRefreshLock per-auth mutex + last map (from executor).
-var (
-	refreshLocksMu sync.Mutex
-	refreshLocks   = map[string]*sync.Mutex{}
-)
+// Refresh and document stripes must be independent: refresh holders acquire
+// the document lock when committing a rotation.
+const maxRefreshLocks = 256
+
+var refreshLocks [maxRefreshLocks]sync.Mutex
 
 func ProviderForParse(explicit string, storage []byte) core.Provider {
 	p := strings.ToLower(strings.TrimSpace(explicit))
@@ -265,7 +268,8 @@ type refreshWaitCall struct {
 // fresh". On success the rotated credential is persisted here, so the host's
 // disk-write outcome can no longer leave a spent token on disk.
 func RefreshCredentialLocked(c core.Core, authID string, acc *core.Account) *core.Account {
-	return refreshCredentialLocked(c, authID, acc, false)
+	fresh, _ := refreshCredentialLocked(c, authID, acc, false)
+	return fresh
 }
 
 // ForceRefreshCredentialLocked rotates the credential even when it is still
@@ -275,86 +279,8 @@ func RefreshCredentialLocked(c core.Core, authID string, acc *core.Account) *cor
 // RefreshCredentialLocked (the rotated single-use refresh_token is persisted
 // under the per-document lock).
 func ForceRefreshCredentialLocked(c core.Core, authID string, acc *core.Account) *core.Account {
-	return refreshCredentialLocked(c, authID, acc, true)
-}
-
-func refreshCredentialLocked(c core.Core, authID string, acc *core.Account, force bool) *core.Account {
-	if c == nil || acc == nil {
-		return nil
-	}
-	// Failure backoff fast path: when authID already is the auth_index (every
-	// management poll passes e.AuthIndex) an active backoff is answered before
-	// any host RPC (ResolveAuthIndex / auth.get), so polls stay cheap and no
-	// "skipped" log line is emitted — only the original "refresh failed" (with
-	// its retry_in) is logged, once per backoff window. A credential whose
-	// fingerprint changed (re-login / import / manual renew) drops the stale
-	// failure so the new credential is refreshed normally.
-	if !force && authID != "" {
-		if active, _ := refreshFailureActive(authID, credentialFingerprint(acc), time.Now()); active {
-			return nil
-		}
-	}
-	authIndex := ResolveAuthIndex(authID)
-	lockKey := authIndex
-	if lockKey == "" {
-		lockKey = string(acc.Provider) + "|" + acc.UID
-	}
-	lock := AuthRefreshLock(lockKey)
-	lock.Lock()
-	defer lock.Unlock()
-	// Failure backoff: a failed rotation (spent single-use refresh_token,
-	// upstream 4xx, transport error) must not be retried on every management
-	// poll — status/detail are polled every ~2.5s, so a credential that still
-	// reads as expiring on disk would otherwise hammer the upstream and spam
-	// "refresh failed" once per poll. Forced/manual refreshes bypass the gate.
-	// Checked before the re-read below: a peer's successful rotation clears
-	// the state, so an active backoff means there is nothing fresh to reuse.
-	if !force {
-		if active, _ := refreshFailureActive(lockKey, credentialFingerprint(acc), time.Now()); active {
-			return nil
-		}
-	}
-	// Under the lock: re-read the persisted credential. A peer may have rotated
-	// while we waited — reuse its result instead of spending another token.
-	if authIndex != "" {
-		if raw, _, gerr := hostauth.GetAuth(authIndex); gerr == nil && len(raw) > 0 {
-			if a2, perr := c.ParseCredential(raw); perr == nil && a2.UID == acc.UID {
-				acc = a2
-			}
-		}
-	}
-	if rc, ok := c.(core.RefreshableCredential); !ok || (!force && !rc.ExpiresSoon(acc)) {
-		return acc // already fresh (refreshed by a peer)
-	}
-	if rerr := c.RefreshToken(acc); rerr != nil {
-		// Classify permanent rejections (spent/invalid refresh_token, missing
-		// DPOP material, 4xx from the token endpoint) vs transient failures.
-		// Permanent ones stop automatic retries entirely until the credential
-		// changes; both are logged once at WARN (never ERROR), so a dead
-		// account can no longer flood the host log with red lines.
-		recordRefreshFailure(lockKey, acc, rerr)
-		return nil // real failure — caller must not treat this as success
-	}
-	clearRefreshFailure(lockKey)
-	if len(acc.Raw) > 0 && authIndex != "" {
-		// Persist the rotated credential under the shared per-document lock, and
-		// merge in any concurrent non-credential edits (proxy/product/disabled/
-		// checkin_history/token_quota) made while the refresh was in flight so the
-		// whole-document overwrite doesn't clobber them (and vice-versa).
-		docLock := hostauth.AuthDocLock(authIndex)
-		docLock.Lock()
-		if curRaw, resp, gerr := hostauth.GetAuth(authIndex); gerr == nil {
-			merged := MergePreservingManagedFields(curRaw, acc.Raw)
-			if serr := hostauth.SaveAuth(resp.Name, merged); serr != nil {
-				// CRITICAL for CA: refresh_token is single-use — if the rotated
-				// credential isn't persisted, the next refresh reuses a spent token
-				// and the account breaks. Surface it in the log.
-				shared.Log("error", "refresh persist failed", map[string]any{"auth": authIndex, "err": serr.Error()})
-			}
-		}
-		docLock.Unlock()
-	}
-	return acc
+	fresh, _ := RenewCredential(c, authID, acc)
+	return fresh
 }
 
 // --- refresh failure backoff ------------------------------------------------
@@ -404,9 +330,18 @@ func credentialFingerprint(acc *core.Account) string {
 		return ""
 	}
 	var b strings.Builder
+	b.WriteString(strconv.Quote(string(acc.Provider)))
 	b.WriteString(strconv.Quote(acc.UID))
-	if len(acc.Opaque) > 0 {
-		if raw, err := json.Marshal(acc.Opaque); err == nil {
+	// Opaque also contains routing metadata (product, domain, hostBase).
+	// Changing it is not a new token generation.
+	opaque := make(map[string]any)
+	for key, value := range acc.Opaque {
+		if credentialFieldKeys[key] {
+			opaque[key] = value
+		}
+	}
+	if len(opaque) > 0 {
+		if raw, err := json.Marshal(opaque); err == nil {
 			b.WriteByte('|')
 			b.Write(raw)
 		}
@@ -554,10 +489,12 @@ func recordRefreshFailure(lockKey string, acc *core.Account, err error) {
 	if err == nil {
 		return
 	}
-	fp := credentialFingerprint(acc)
+	recordRefreshFailureFor(lockKey, credentialFingerprint(acc), err, isPermanentRefreshError(err.Error()))
+}
+
+func recordRefreshFailureFor(lockKey, fp string, err error, permanent bool) {
 	now := time.Now()
 	msg := err.Error()
-	permanent := isPermanentRefreshError(msg)
 	var (
 		backoff time.Duration
 		emit    bool
@@ -583,10 +520,8 @@ func recordRefreshFailure(lockKey string, acc *core.Account, err error) {
 	shared.Log("warn", "refresh failed", fields)
 }
 
-// RecordRefreshFailure records a failed rotation performed outside
-// refreshCredentialLocked (host-driven auth.refresh) so it shares the same
-// classification, backoff and single-WARN logging instead of emitting its own
-// ERROR line on every host retry.
+// RecordRefreshFailure lets callers outside the shared rotation path use the
+// same classification, backoff and single-WARN logging.
 func RecordRefreshFailure(lockKey string, acc *core.Account, err error) {
 	recordRefreshFailure(lockKey, acc, err)
 }
@@ -611,7 +546,7 @@ func ClearKnownRefreshFailures(keys ...string) {
 }
 
 // ClearRefreshFailure drops the failure backoff for an auth after a rotation
-// performed outside refreshCredentialLocked (manual renew, host auth.refresh).
+// performed outside refreshCredentialLocked (for example, a new login).
 // Without it the fast-path backoff check would keep answering nil for an
 // account whose credential was just rotated successfully. key may be an
 // auth_index, a file name, or a "provider|uid" lock key.
@@ -658,6 +593,7 @@ func MergePreservingManagedFields(cur, fresh []byte) []byte {
 	if json.Unmarshal(cur, &curDoc) != nil || json.Unmarshal(fresh, &freshDoc) != nil || freshDoc == nil {
 		return fresh // can't merge safely — prefer the rotated credential
 	}
+	before := maps.Clone(freshDoc)
 	// Credential fields that MUST come from the freshly rotated document.
 	credentialKeys := map[string]bool{
 		"type": true, "provider": true, "oauth_provider": true,
@@ -709,6 +645,10 @@ func MergePreservingManagedFields(cur, fresh []byte) []byte {
 			freshDoc["auth"] = curAuth
 		}
 	}
+	// Keep the provider's original encoding if the merge was a no-op.
+	if maps.EqualFunc(before, freshDoc, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) {
+		return fresh
+	}
 	out, err := json.Marshal(freshDoc)
 	if err != nil {
 		return fresh
@@ -738,32 +678,11 @@ func ResolveAuthIndex(ref string) string {
 	return ref
 }
 
-// maxRefreshLocks bounds the refresh-locks map. Each entry is a *sync.Mutex for
-// an auth id. Idle (unheld) locks beyond the cap are evicted with TryLock — a
-// held lock is never deleted (V3 #23). Recreating an evicted lock is harmless
-// (it just re-locks).
-const maxRefreshLocks = 256
-
+// AuthRefreshLock never retires a mutex already handed out to a caller.
 func AuthRefreshLock(authID string) *sync.Mutex {
-	refreshLocksMu.Lock()
-	defer refreshLocksMu.Unlock()
-	// Evict idle locks beyond the cap. TryLock succeeds only on an unheld lock,
-	// so deleting it is safe; a held lock is kept.
-	if len(refreshLocks) >= maxRefreshLocks {
-		for k, m := range refreshLocks {
-			if m.TryLock() {
-				m.Unlock()
-				delete(refreshLocks, k)
-				break
-			}
-		}
-	}
-	m := refreshLocks[authID]
-	if m == nil {
-		m = &sync.Mutex{}
-		refreshLocks[authID] = m
-	}
-	return m
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(strings.TrimSpace(authID)))
+	return &refreshLocks[h.Sum32()%maxRefreshLocks]
 }
 
 // FirstNonEmptyLocal returns the first non-empty trimmed string.

@@ -165,6 +165,9 @@ func dispatchManagement(method, path string, req internal.ManagementRequest) int
 	case method == http.MethodPost && path == "/plugins/oauth/poll":
 		return oauth.HandleOAuthPoll(req.Body)
 	case method == http.MethodGet && path == "/plugins/accounts":
+		if internal.FirstQuery(req.Query, "fresh") == "1" {
+			return account.HandleRefresh()
+		}
 		return account.HandleAccountsList()
 	case method == http.MethodGet && path == "/plugins/accounts/changes":
 		return account.HandleAccountChanges(req.Query)

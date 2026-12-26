@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
-	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
@@ -22,7 +21,7 @@ import (
 func HandleAccountsStatus() internal.ManagementResponse {
 	snapshot, err := internal.PanelAccounts(true)
 	if err != nil {
-		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error(), "items": []any{}})
+		return internal.PanelRefreshFailure(snapshot)
 	}
 	items := make([]map[string]any, 0, len(snapshot.Rows))
 	for _, row := range snapshot.Rows {
@@ -30,6 +29,7 @@ func HandleAccountsStatus() internal.ManagementResponse {
 		it := map[string]any{
 			"label": shared.FirstNonEmpty(e.Label, e.Name), "note": e.Note,
 			"success": e.Success, "failed": e.Failed,
+			"unavailable": e.Unavailable, "status_message": e.StatusMessage,
 			"domain": row.Domain, "proxy_url": row.Proxy,
 			"priority": row.Priority, "weight": row.Weight,
 		}
@@ -151,54 +151,9 @@ func HandleAccountRenew(body []byte) internal.ManagementResponse {
 	if err != nil || sa == nil {
 		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
 	}
-	// Manual renew is an explicit force-refresh, but it MUST serialize with the
-	// request-triggered auto-refresh on the same per-auth lock — CA refresh_token
-	// is single-use, so two concurrent refreshes would consume it twice and break
-	// the account. Hold the account lock across the read, refresh, merge and save.
-	renewLock := internal.AuthRefreshLock(e.AuthIndex)
-	renewLock.Lock()
-	defer renewLock.Unlock()
-	// Under the lock: a concurrent request may have just auto-refreshed. Re-read
-	// the persisted credential so we reuse the rotated one instead of spending
-	// another single-use refresh_token.
-	if raw, _, gerr := hostauth.GetAuth(e.AuthIndex); gerr == nil && len(raw) > 0 {
-		if cur, perr := core.Dispatch(sa.Provider).ParseCredential(raw); perr == nil && cur.UID == sa.UID {
-			sa = cur
-		}
-	}
-	if err := core.Dispatch(sa.Provider).RefreshToken(sa); err != nil {
-		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
-	}
-	// Manual renew bypassed the failure-backoff gate; clear it so the next
-	// automatic refresh (fast-path check) sees the freshly rotated credential.
-	internal.ClearRefreshFailure(e.AuthIndex)
-	if len(sa.Raw) == 0 {
-		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": "refreshed but no credential to save"})
-	}
-	// Persist under the shared per-document lock + merge every non-credential
-	// field from the current on-disk document. Failure is never reported as a
-	// successful save.
-	docLock := hostauth.AuthDocLock(e.AuthIndex)
-	docLock.Lock()
-	curRaw, resp, gerr := hostauth.GetAuth(e.AuthIndex)
-	if gerr != nil {
-		docLock.Unlock()
-		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": "refreshed but current credential read failed: " + gerr.Error()})
-	}
-	merged := internal.MergePreservingManagedFields(curRaw, sa.Raw)
-	serr := hostauth.SaveAuth(resp.Name, merged)
-	docLock.Unlock()
-	if serr != nil {
-		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": "refreshed but save failed: " + serr.Error()})
-	}
-	// Re-read after save so the response reflects what actually landed on disk.
-	savedRaw, _, rerr := hostauth.GetAuth(e.AuthIndex)
-	if rerr != nil {
-		return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "message": "已续期", "auth_index": e.AuthIndex, "saved": true})
-	}
-	savedAcc, perr := core.Dispatch(sa.Provider).ParseCredential(savedRaw)
-	if perr != nil || savedAcc == nil {
-		return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "message": "已续期", "auth_index": e.AuthIndex, "saved": true})
+	savedAcc, err := internal.RenewCredential(core.Dispatch(sa.Provider), e.AuthIndex, sa)
+	if err != nil {
+		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "error": shared.RedactSecrets(err.Error())})
 	}
 	internal.Info.Invalidate(savedAcc)
 	respBody := map[string]any{"ok": true, "message": "已续期", "auth_index": e.AuthIndex, "saved": true}

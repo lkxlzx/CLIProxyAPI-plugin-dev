@@ -20,36 +20,20 @@ import (
 // balances arrive). Only the credits poll records balances and schedules writes.
 func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Provider, region string) map[string]any {
 	view := map[string]any{
-		"auth_index": e.AuthIndex,
-		"auth_id":    e.ID,
-		"name":       e.Name,
-		"label":      shared.FirstNonEmpty(e.Label, e.Name),
-		"provider":   string(prov),
-		"region":     region,
-		"disabled":   e.Disabled,
-		"status":     internal.AcctStatus(e),
-		"note":       e.Note,
-		"success":    e.Success,
-		"failed":     e.Failed,
+		"auth_index":  e.AuthIndex,
+		"auth_id":     e.ID,
+		"name":        e.Name,
+		"label":       shared.FirstNonEmpty(e.Label, e.Name),
+		"provider":    string(prov),
+		"region":      region,
+		"disabled":    e.Disabled,
+		"unavailable": e.Unavailable, "status_message": e.StatusMessage,
+		"status":  internal.AcctStatus(e),
+		"note":    e.Note,
+		"success": e.Success,
+		"failed":  e.Failed,
 	}
-	// Last request: always a single point in time. The plugin's in-memory
-	// executor record is exact; the host recent_requests history is only a
-	// 10-minute bucket fallback converted to its end instant by
-	// LastRequestFromEntry.
-	if lastAt, hasAny := internal.LastRequestFromEntry(e); hasAny {
-		view["last_request_at"] = lastAt
-		view["latest_request_status"] = "已请求"
-	}
-	if rs, ok := internal.LookupRequestStatus(e.AuthIndex, e.ID); ok {
-		view["latest_request_status"] = rs.Status
-		view["latest_request"] = map[string]any{"status": rs.Status, "time": rs.Time.Format(time.RFC3339)}
-		if _, has := view["last_request_at"]; !has {
-			view["last_request_at"] = rs.Time.Format(time.RFC3339)
-		}
-		if rs.Message != "" {
-			view["status_message"] = rs.Message
-		}
-	}
+	applyRecentRequest(view, e)
 	if acc != nil {
 		view["nickname"] = shared.FirstNonEmpty(acc.Nickname, acc.UID)
 		view["uid_masked"] = shared.MaskUID(acc.UID)
@@ -120,7 +104,7 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 		if cerr == nil && cr != nil {
 			view["credits"] = creditSnapshotView(cr)
 			view["credit_history"] = internal.CreditHistoryFor(acc)
-			view["today_consumed"] = todayConsumedForCached(acc)
+			internal.ApplyTodayConsumedCached(view, acc)
 		}
 		if acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderCodeArts {
 			view["welfare_granted"] = internal.RoundCredit(internal.WelfareGrantedFor(acc))
@@ -194,7 +178,7 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 			view["domain"] = "codearts.huaweicloud.com"
 		}
 	}
-	if strings.TrimSpace(shared.Str(view["chat_endpoint"])) == "" && acc != nil {
+	if acc != nil {
 		if ep := internal.ChatEndpointFor(acc); ep != "" {
 			view["chat_endpoint"] = ep
 		}
@@ -204,9 +188,12 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 }
 
 func HandleAccountsList() internal.ManagementResponse {
-	snapshot, err := internal.PanelAccounts(false)
+	return accountsList(internal.PanelAccounts(false))
+}
+
+func accountsList(snapshot internal.PanelSnapshot, err error) internal.ManagementResponse {
 	if err != nil {
-		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error(), "accounts": []any{}, "summary": map[string]any{}})
+		return internal.PanelRefreshFailure(snapshot)
 	}
 	accounts := make([]map[string]any, 0, len(snapshot.Rows))
 	stats := map[string]int{"cn": 0, "intl": 0, "codearts": 0}
@@ -530,28 +517,45 @@ func isOpaqueID(s string) bool {
 	return true
 }
 
-func HandleAccountDetail(idx string) internal.ManagementResponse {
-	e, sa, err := internal.FindAccountEntry(idx)
+func applyRecentRequest(view map[string]any, e hostauth.HostAuthEntry) {
+	if rs, ok := internal.LookupRequestStatus(e.AuthIndex, e.ID); ok {
+		view["latest_request_status"] = rs.Status
+		view["last_message"] = rs.Message
+		view["last_request_at"] = rs.Time.Format(time.RFC3339)
+		view["latest_request"] = map[string]any{"status": rs.Status, "time": view["last_request_at"]}
+	} else if lastAt, hasAny := internal.LastRequestFromEntry(e); hasAny {
+		view["last_request_at"] = lastAt
+		view["latest_request_status"] = "已请求"
+	}
+}
+
+// Keep synchronous reads separate from background business-data hydration.
+func loadAccountDetail(idx string) (hostauth.HostAuthEntry, *core.Account, error) {
+	e, acc, err := internal.FindAccountEntry(idx)
 	if err != nil {
-		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
+		return e, nil, err
 	}
-	acc, perr := internal.AccountFromEntry(e)
-	if perr != nil {
-		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": perr.Error()})
+	files, err := hostauth.ManagedAuthFiles()
+	if err != nil {
+		return e, nil, err
 	}
-	// FindAccountEntry builds a slim entry and cannot carry disabled/status/note.
-	// Prefer the complete host list entry so detail never overwrites a real
-	// disabled/note value with Go zero values.
-	if files, ferr := hostauth.ListAuthFiles(); ferr == nil {
-		for _, fe := range files {
-			if fe.AuthIndex == e.AuthIndex {
-				e = fe
-				break
-			}
+	for _, fe := range files {
+		if fe.AuthIndex == e.AuthIndex {
+			return fe, acc, nil
 		}
+	}
+	return e, nil, internal.ErrNoProvider
+}
+
+func HandleAccountDetail(idx string) internal.ManagementResponse {
+	e, acc, err := loadAccountDetail(idx)
+	if err != nil || acc == nil {
+		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
 	}
 	view := map[string]any{
 		"auth_index": e.AuthIndex, "auth_id": e.ID, "name": e.Name, "label": shared.FirstNonEmpty(e.Label, e.Name), "uid": acc.UID,
+		"identity_version": internal.PanelIdentityVersion(e.AuthIndex, acc),
+		"status_message":   e.StatusMessage, "unavailable": e.Unavailable,
 		"nickname": acc.Nickname, "domain": acc.Domain, "proxy_url": acc.ProxyURL,
 		"provider": string(acc.Provider), "region": internal.ProviderRegion(acc.Provider),
 		"package_name": acc.PackageName, "plan_paid": acc.PlanPaid, "plan_trial": acc.PlanTrial,
@@ -587,30 +591,7 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 	// Normalise the credits floor to a float regardless of how the auth doc stored
 	// it (raw number vs string), so the modal input renders a number.
 	view["credits_floor"] = shared.ToFloat(acc.Fields["credits_floor"])
-	// Request counters + last-request outcome — reuse the host's unified request
-	// records (lifetime success/failed + recent_requests buckets) instead of a
-	// plugin-side stats engine. The full entry was selected above; retain the
-	// lookup as a fallback for hosts that omit it from the list.
-	if files, ferr := hostauth.ListAuthFiles(); ferr == nil {
-		for _, fe := range files {
-			if fe.AuthIndex != e.AuthIndex {
-				continue
-			}
-			view["success"] = fe.Success
-			view["failed"] = fe.Failed
-			if lastAt, hasAny := internal.LastRequestFromEntry(fe); hasAny {
-				view["last_request_at"] = lastAt
-				view["latest_request_status"] = "已请求"
-			}
-			if rs, ok := internal.LookupRequestStatus(fe.AuthIndex, fe.ID); ok {
-				view["latest_request_status"] = rs.Status
-				if rs.Message != "" {
-					view["status_message"] = rs.Message
-				}
-			}
-			break
-		}
-	}
+	applyRecentRequest(view, e)
 	// Provider-specific display fields the codearts credential lacks but the UI
 	// renders unconditionally: platform + chat endpoint. WB carries platform in
 	// its credential already; for codearts derive them from the provider.
@@ -622,10 +603,8 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 			view["domain"] = "codearts.huaweicloud.com"
 		}
 	}
-	if strings.TrimSpace(shared.Str(view["chat_endpoint"])) == "" {
-		if ep := internal.ChatEndpointFor(acc); ep != "" {
-			view["chat_endpoint"] = ep
-		}
+	if ep := internal.ChatEndpointFor(acc); ep != "" {
+		view["chat_endpoint"] = ep
 	}
 	// Async STS refresh: the detail endpoint is polled (event-driven hits and
 	// modal refreshes), so it must not block on a token-refresh round-trip.
@@ -649,7 +628,7 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 		// no 今日消耗 / 余额流水 / 签到, so opening an account showed less than the
 		// row it was opened from.
 		view["credit_history"] = internal.CreditHistoryFor(acc)
-		view["today_consumed"] = todayConsumedForCached(acc)
+		internal.ApplyTodayConsumedCached(view, acc)
 	}
 	// Check-in state is cached for a few seconds, so this costs no extra upstream
 	// call when the list poll just fetched it.
@@ -662,7 +641,6 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 		}
 		view["models"] = ai.Models
 	}
-	_ = sa
 	view["ui"] = internal.AccountUI(view)
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "account": view})
 }
@@ -735,7 +713,7 @@ func HandleAccountProxy(body []byte) internal.ManagementResponse {
 }
 
 func HandleRefresh() internal.ManagementResponse {
-	return HandleAccountsList()
+	return accountsList(internal.PanelAccountsFresh())
 }
 
 func HandleAccountsCredits() internal.ManagementResponse {
@@ -777,7 +755,7 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			// Piggyback a short-lived STS refresh in the BACKGROUND so CodeArts
 			// never 401s on the read without blocking the poll.
 			acc = internal.EnsureFreshCredentialAsync(core.Dispatch(acc.Provider), acc, e.AuthIndex)
-			it := map[string]any{"row_key": row.Base.Key, "auth_index": e.AuthIndex, "auth_id": row.Base.ID, "disabled": e.Disabled}
+			it := map[string]any{"row_key": row.Base.Key, "identity_version": row.Base.IdentityVersion, "auth_index": e.AuthIndex, "auth_id": row.Base.ID, "disabled": e.Disabled}
 			// Event-driven flag: set once per request hit (consumed by the
 			// frontend to pull the full account detail), never an always-true
 			// active-window flag that would re-fetch detail on every 2.5s poll.
@@ -827,7 +805,7 @@ func HandleAccountsCredits() internal.ManagementResponse {
 					internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
 				}
 				it["credit_history"] = internal.CreditHistoryFor(acc)
-				it["today_consumed"] = todayConsumedForCached(acc)
+				internal.ApplyTodayConsumedCached(it, acc)
 			}
 			// Piggyback check-in / daily-activity state so the same poll refreshes the
 			// "每日任务" board (cached, non-blocking; stale entries refresh in the
@@ -835,10 +813,21 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			if ckv := internal.CheckinViewCached(acc, e.AuthIndex); ckv != nil {
 				it["checkin"] = ckv
 			}
-			it["ui"] = internal.AccountCreditsUI(it)
 			// Build the summary view AFTER the fresh credits fetch above so the
 			// summary reflects the balances just polled (not the previous cache).
 			view := buildAccountView(e, acc, acc.Provider, internal.ProviderRegion(acc.Provider))
+			it["credits_floor"] = view["credits_floor"]
+			it["status"], it["unavailable"] = view["status"], e.Unavailable
+			it["latest_request_status"] = view["latest_request_status"]
+			creditUI := internal.AccountCreditsUI(it)
+			it["ui"] = creditUI
+			// The cache can change between reads. Qualify the summary against
+			// the exact balance delivered in this item, not a second snapshot.
+			if ui, ok := view["ui"].(map[string]any); ok {
+				for _, key := range []string{"floor_active", "floor_triggered", "scheduling_eligible"} {
+					ui[key] = creditUI[key]
+				}
+			}
 			// Carry the account's plan / period token quota in the SAME poll so
 			// an event-driven hit updates every panel field at once, not only
 			// credits (the frontend merges token_quota/model_usage/plan from
@@ -878,30 +867,6 @@ func HandleAccountsCredits() internal.ManagementResponse {
 		"ui_summary":  internal.SumUI(views),
 		"server_date": shared.TodayCST(),
 	})
-}
-
-// todayConsumedFor prefers the official billing ledger (authoritative: survives
-// retries, cross-client spend, offline periods and carries the server's own
-// rounding) and falls back to this plugin's local balance diff when the ledger
-// is unavailable — intl/CodeArts have no ledger, and a transient billing error
-// must not blank the card.
-func todayConsumedFor(acc *core.Account) float64 {
-	if v, ok := internal.TodayConsumedFromAPILedger(acc); ok {
-		return v
-	}
-	return internal.TodayConsumedFromLedger(acc)
-}
-
-// todayConsumedForCached is the NON-BLOCKING variant for poll handlers: it
-// serves the cached official-ledger total and refreshes stale entries in the
-// background, falling back to the local ledger while the cache is cold. A
-// synchronous ledger walk (up to 20 pages) inside the 2.5s poll blocked the
-// request long enough for the browser to abort it.
-func todayConsumedForCached(acc *core.Account) float64 {
-	if v, ok := internal.TodayConsumedFromAPILedgerCached(acc); ok {
-		return v
-	}
-	return internal.TodayConsumedFromLedger(acc)
 }
 
 // creditSnapshotView is the UI-facing credits object shared by the list and

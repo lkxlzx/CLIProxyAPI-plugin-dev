@@ -96,10 +96,8 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 	if authIndex == "" {
 		authIndex = req.AuthID
 	}
-	// Event-driven account refresh: a request hitting this account marks it
-	// active (fast real-time TTLs) and invalidates + background-refreshes ALL of
-	// its cached data (credits, account info/plan, model catalogue, check-in,
-	// usage ledger, growth cache) so the frontend's 2.5s poll serves fresh values.
+	// Refresh account data in the background without evicting the model limits
+	// used by this request while the new catalogue is in flight.
 	internal.OnAccountRequestHit(authIndex, acc, false)
 	// Proactive credential refresh for short-lived tokens (CodeArts STS ~2h).
 	// refresh_token is single-use: concurrent refreshes would consume it and
@@ -116,12 +114,13 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 	if len(body) == 0 {
 		body = req.OriginalRequest
 	}
-	// Token-quota admission FIRST: if this credential is already over quota,
-	// return 429 so the host cools it down and fails over — before paying the
-	// cost of building the signed spec.
-	if exceeded, retryAfter, msg := schedule.PrecheckTokenQuota(authIndex, "", model, body); exceeded {
-		return shared.UpstreamErr(429, retryAfter, msg), nil
+	// Only the executor owns an attempt. Release on every synchronous exit;
+	// the stream pump takes ownership only after successful preflight.
+	lease, retryAfter, quotaMsg := schedule.AdmitTokenQuota(authIndex, model, body)
+	if quotaMsg != "" {
+		return shared.UpstreamErr(429, retryAfter, quotaMsg), nil
 	}
+	defer func() { lease.Release() }()
 	// Credits-floor admission: when the account's remaining credits have fallen
 	// to its configured floor, reject with 429 so CPA fails over instead of
 	// draining the account to zero. Checked AFTER quota: an over-quota account is
@@ -167,44 +166,41 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 	}
 
 	if !stream {
-		ctx, cancel := internal.ReqCtxFor(spec.Timeout)
-		out, status, err := internal.Eng.Do(ctx, *spec)
-		cancel()
-		if err != nil {
-			internal.RecordRequestStatus(authIndex, "", "error", 502, err.Error())
-			return shared.UpstreamErr(502, 0, err.Error()), nil
-		}
-		if status >= 400 {
-			st2, ra, msg := mapQuotaStatus(status, out)
-			recordUpstreamCooldown(authIndex, model, status, out)
-			internal.RecordRequestStatus(authIndex, "", internal.ClassifyStatus(st2), st2, string(out))
-			return shared.UpstreamErr(st2, ra, msg), nil
-		}
-		// The upstream cores force stream:true, so a non-stream client request
-		// comes back as an SSE stream here. Collapse it into a single
-		// chat.completion JSON, otherwise a non-stream client receives raw
-		// "data: ..." frames (host passthrough is same-format, no translation).
-		if looksLikeSSE(out) {
-			out = collapseSSEToChatCompletion(out, model)
-		}
-		// An HTTP-200 body can still be a business error: CodeArts reports
-		// TM.00001041/TM.00001050 inside a 200 frame, and some gateways answer a
-		// plain {"error":...} object with 200. Surfacing that as a 200 would let
-		// the host treat it as success (no failover, silent empty reply). Reject it
-		// through the SAME status mapper the HTTP-error path uses.
-		if code, msg := embeddedError(out); code != "" {
-			st2, ra, m := mapQuotaStatus(200, out)
-			recordUpstreamCooldown(authIndex, model, 200, out)
-			internal.RecordRequestStatus(authIndex, "", internal.ClassifyStatus(st2), st2, code+": "+msg)
-			return shared.UpstreamErr(st2, ra, m), nil
-		}
-		internal.RecordRequestStatus(authIndex, "", "ok", status, "")
-		// Token accounting is owned by the host's usage plugin framework, which
-		// calls usage.handle (HandleUsageRecord) after every request with the
-		// authoritative record. Recording here too would double-count quota.
-		return shared.OK(executorResponse{Payload: out})
+		return runNonStream(spec, authIndex, model)
 	}
-	return runStream(req.StreamID, spec, authIndex, model)
+	return runStreamWithLease(req.StreamID, spec, authIndex, model, func() *schedule.QuotaLease {
+		owned := lease
+		lease = nil
+		return owned
+	})
+}
+
+func runNonStream(spec *engine.RequestSpec, authIndex, model string) ([]byte, error) {
+	ctx, cancel := internal.ReqCtxFor(spec.Timeout)
+	defer cancel()
+	out, status, err := internal.Eng.Do(ctx, *spec)
+	if err == nil {
+		switch {
+		case status >= 400:
+			err = &engine.UpstreamError{Status: status, Body: out}
+		case looksLikeSSE(out):
+			// Providers force stream:true even for buffered requests. Reuse the
+			// very same stateful decoder as OpenStream, including its errors.
+			out, err = decodeChatCompletion(out, model, spec.Decoder)
+		default:
+			if code, _ := embeddedError(out); code != "" {
+				err = &engine.UpstreamError{Status: status, Body: out}
+			} else if !json.Valid(out) {
+				err = errors.New("invalid or empty chat response")
+			}
+		}
+	}
+	if err != nil {
+		st, ra, msg := recordStreamError(authIndex, model, err)
+		return shared.UpstreamErr(st, ra, msg), nil
+	}
+	internal.RecordRequestStatus(authIndex, "", "ok", status, "")
+	return shared.OK(executorResponse{Payload: out})
 }
 
 // embeddedError reports a business error carried inside an HTTP-200 body.
@@ -439,13 +435,30 @@ func looksLikeSSE(b []byte) bool {
 	return bytes.Contains(t, []byte("data:"))
 }
 
-// collapseSSEToChatCompletion merges an SSE chat.completion.chunk stream into
-// one non-stream chat.completion object (concatenate delta.content /
-// reasoning_content and tool_call arguments, keep the last non-null usage).
+// collapseSSEToChatCompletion preserves the generic caller's JSON-in/JSON-out
+// contract. The executor uses decodeChatCompletion for typed provider errors.
 func collapseSSEToChatCompletion(body []byte, model string) []byte {
 	if !looksLikeSSE(body) {
-		return body // bare JSON errors and completions are already complete bodies
+		return body
 	}
+	out, err := decodeChatCompletion(body, model, shared.SSEDecoder)
+	var upstream *engine.UpstreamError
+	if errors.As(err, &upstream) {
+		return upstream.Body
+	}
+	if err != nil {
+		return shared.MustJSON(map[string]any{"error": map[string]any{
+			"code": "sse_decode_error", "message": err.Error(),
+		}})
+	}
+	return out
+}
+
+func decodeChatCompletion(body []byte, model string, decode engine.StreamDecoder) ([]byte, error) {
+	if decode == nil {
+		decode = shared.SSEDecoder
+	}
+	done := false
 	id := ""
 	created := int64(0)
 	usedModel := model
@@ -459,21 +472,22 @@ func collapseSSEToChatCompletion(body []byte, model string) []byte {
 
 	r := bufio.NewReader(bytes.NewReader(body))
 	for {
-		data, err := shared.SSEDecoder(r)
+		data, err := decode(r)
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			// Never turn an incomplete/oversized event into a successful completion.
-			return shared.MustJSON(map[string]any{"error": map[string]any{
-				"code": "sse_decode_error", "message": err.Error(),
-			}})
+			return nil, err
 		}
-		if len(data) == 0 || shared.IsDonePayload(data) {
+		if len(data) == 0 {
 			continue
 		}
+		if shared.IsDonePayload(data) {
+			done = true
+			continue // still inspect trailing frames for errors
+		}
 		if code, _ := embeddedError(data); code != "" {
-			return data // preserve the complete error envelope, even after content
+			return nil, &engine.UpstreamError{Status: 200, Body: data}
 		}
 		var chunk struct {
 			ID      string `json:"id"`
@@ -485,7 +499,7 @@ func collapseSSEToChatCompletion(body []byte, model string) []byte {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
 					ToolCalls        []struct {
-						Index    int    `json:"index"`
+						Index    *int   `json:"index"`
 						ID       string `json:"id"`
 						Type     string `json:"type"`
 						Function struct {
@@ -498,8 +512,8 @@ func collapseSSEToChatCompletion(body []byte, model string) []byte {
 			} `json:"choices"`
 			Usage json.RawMessage `json:"usage"`
 		}
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
+		if err := json.Unmarshal(data, &chunk); err != nil {
+			return nil, errors.New("invalid chat completion SSE event")
 		}
 		if id == "" {
 			id = chunk.ID
@@ -522,12 +536,16 @@ func collapseSSEToChatCompletion(body []byte, model string) []byte {
 			if ch.FinishReason != "" {
 				finish = ch.FinishReason
 			}
-			for _, tc := range ch.Delta.ToolCalls {
-				acc, ok := tcIndex[tc.Index]
+			for i, tc := range ch.Delta.ToolCalls {
+				// Full message.tool_calls can omit the streaming index.
+				if tc.Index != nil {
+					i = *tc.Index
+				}
+				acc, ok := tcIndex[i]
 				if !ok {
-					acc = map[string]any{"index": tc.Index, "type": "function", "function": map[string]any{"name": "", "arguments": ""}}
-					tcIndex[tc.Index] = acc
-					tcOrder = append(tcOrder, tc.Index)
+					acc = map[string]any{"index": i, "type": "function", "function": map[string]any{"name": "", "arguments": ""}}
+					tcIndex[i] = acc
+					tcOrder = append(tcOrder, i)
 				}
 				if tc.ID != "" {
 					acc["id"] = tc.ID
@@ -543,8 +561,17 @@ func collapseSSEToChatCompletion(body []byte, model string) []byte {
 			}
 		}
 	}
+	if strings.TrimSpace(content.String()) == "" && strings.TrimSpace(reasoning.String()) == "" && len(tcOrder) == 0 {
+		return nil, errors.New("SSE response has no assistant content or tool calls")
+	}
 	if finish == "" {
+		if !done {
+			return nil, errors.New("SSE response ended without a completion signal")
+		}
 		finish = "stop"
+		if len(tcOrder) > 0 {
+			finish = "tool_calls"
+		}
 	}
 	for _, idx := range tcOrder {
 		toolCalls = append(toolCalls, tcIndex[idx])
@@ -565,14 +592,14 @@ func collapseSSEToChatCompletion(body []byte, model string) []byte {
 	if len(usage) > 0 {
 		resp["usage"] = usage
 	}
-	b, err := json.Marshal(resp)
-	if err != nil {
-		return body // fall back to original on any marshal issue
-	}
-	return b
+	return json.Marshal(resp)
 }
 
 func runStream(streamID string, spec *engine.RequestSpec, authID, model string) ([]byte, error) {
+	return runStreamWithLease(streamID, spec, authID, model, func() *schedule.QuotaLease { return nil })
+}
+
+func runStreamWithLease(streamID string, spec *engine.RequestSpec, authID, model string, takeLease func() *schedule.QuotaLease) ([]byte, error) {
 	// Streams are long-lived, so a fixed WithTimeout would kill them prematurely.
 	// Use WithCancel bound to the stream's lifetime: cancel on Close/EOF so a
 	// disconnected client/host actually cancels the upstream request (V3 #10).
@@ -626,7 +653,11 @@ func runStream(streamID string, spec *engine.RequestSpec, authID, model string) 
 		}
 		return shared.OK(executorStreamResponse{Chunks: chunks})
 	}
-	go pumpStream(streamID, st, cancel, first, authID, model)
+	lease := takeLease()
+	go func() {
+		defer lease.Release()
+		pumpStream(streamID, st, cancel, first, authID, model)
+	}()
 	return shared.OK(executorStreamResponse{})
 }
 

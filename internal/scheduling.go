@@ -38,8 +38,9 @@ func DefaultSchedPrefs() SchedPrefs {
 }
 
 var (
-	schedWriteMu   sync.Mutex
-	schedLastWrite = map[string]time.Time{}
+	schedWriteMu    sync.Mutex
+	schedGeneration uint64
+	schedLastWrite  = map[string]time.Time{}
 )
 
 // maxSchedLastWrite bounds the throttle map (V3 #23). Entries past the throttle
@@ -179,23 +180,38 @@ func SetSchedEnabledHook(fn func() bool) { schedEnabledHook = fn }
 // rebalance (diagnostics/tests). Reports the hook value, not the raw default.
 func SchedActive() bool { return schedEnabledHook() }
 
-func ApplySmartSchedulingFor(acc *core.Account, authIndex string, snap *core.CreditSnapshot) {
-	if acc == nil || snap == nil || !schedEnabledHook() {
-		return
-	}
-	authIndex = strings.TrimSpace(authIndex)
-	if authIndex == "" {
-		return
+// InvalidateScheduling retires both queued work and the previous generation's
+// throttle. The toggle owner calls this while disabled, before restoring docs.
+func InvalidateScheduling() {
+	schedWriteMu.Lock()
+	schedGeneration++
+	clear(schedLastWrite)
+	schedWriteMu.Unlock()
+}
+
+func schedCurrent(generation uint64, index string) bool {
+	if !schedEnabledHook() {
+		return false
 	}
 	schedWriteMu.Lock()
-	if last, ok := schedLastWrite[authIndex]; ok && time.Since(last) < schedThrottle {
-		schedWriteMu.Unlock()
+	defer schedWriteMu.Unlock()
+	return generation == schedGeneration && time.Since(schedLastWrite[index]) >= schedThrottle
+}
+
+func ApplySmartSchedulingFor(acc *core.Account, authIndex string, snap *core.CreditSnapshot) {
+	authIndex = strings.TrimSpace(authIndex)
+	if acc == nil || snap == nil || authIndex == "" {
 		return
 	}
-	now := time.Now()
-	pruneSchedLastWriteLocked(now)
-	schedLastWrite[authIndex] = now
+	// Sample before the enabled check: an off/on cycle during that check must
+	// not make an old credit snapshot eligible for the new generation.
+	schedWriteMu.Lock()
+	generation := schedGeneration
+	last := schedLastWrite[authIndex]
 	schedWriteMu.Unlock()
+	if time.Since(last) < schedThrottle || !schedEnabledHook() {
+		return
+	}
 
 	p := DefaultSchedPrefs()
 	// Hold the shared per-document lock across the whole read-modify-write so
@@ -204,12 +220,15 @@ func ApplySmartSchedulingFor(acc *core.Account, authIndex string, snap *core.Cre
 	lock := hostauth.AuthDocLock(authIndex)
 	lock.Lock()
 	defer lock.Unlock()
+	if !schedCurrent(generation, authIndex) {
+		return
+	}
 	raw, resp, err := hostauth.GetAuth(authIndex)
 	if err != nil {
 		return
 	}
 	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return
 	}
 	if _, isExport := doc["accounts"]; isExport {
@@ -242,14 +261,21 @@ func ApplySmartSchedulingFor(acc *core.Account, authIndex string, snap *core.Cre
 			changed = true
 		}
 	}
-	if !changed {
-		return
+	if changed {
+		out, err := json.Marshal(doc)
+		if err != nil || !schedCurrent(generation, authIndex) || hostauth.SaveAuth(resp.Name, out) != nil {
+			return
+		}
 	}
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return
+	// Still under the document lock, so a waiter sees either this successful
+	// processing time or no throttle at all if reading/saving failed.
+	schedWriteMu.Lock()
+	if generation == schedGeneration {
+		now := time.Now()
+		pruneSchedLastWriteLocked(now)
+		schedLastWrite[authIndex] = now
 	}
-	_ = hostauth.SaveAuth(resp.Name, out)
+	schedWriteMu.Unlock()
 }
 
 // SetJSONInt sets doc[key]=n and reports whether it changed.

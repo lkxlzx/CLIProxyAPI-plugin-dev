@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
@@ -595,43 +596,19 @@ func ProviderOfEntry(e HostAuthEntry) core.Provider {
 	return ""
 }
 
-// authDocLocks guards the read-modify-write of a single auth credential document.
-// host.auth.get → modify → host.auth.save is a whole-document RMW; without a
-// shared per-document lock, concurrent writers (proxy edit, check-in history,
-// quota ledger, token rotation) each load the same baseline and the last writer
-// wins — silently dropping the others' changes (lost update). The host RPC gap
-// between get and save is not atomic, so race detection cannot catch it.
-var (
-	authDocLocksMu sync.Mutex
-	authDocLocks   = map[string]*sync.Mutex{}
-)
-
-// maxAuthDocLocks bounds the per-document lock map (V3 #23). Beyond the cap,
-// idle (unheld) locks are evicted with TryLock; a held lock is never deleted.
-// Recreating an evicted lock is harmless — it just re-locks.
+// authDocLocks guards whole-document read-modify-write operations. Hash
+// collisions serialize unrelated credentials, but a stripe is never replaced
+// while a caller may still hold its pointer.
 const maxAuthDocLocks = 512
 
-// AuthDocLock returns the shared per-credential-document mutex for an auth index.
-// Every whole-document RMW on that auth (GetAuth … SaveAuth) must hold it.
+var authDocLocks [maxAuthDocLocks]sync.Mutex
+
+// AuthDocLock returns a stable per-document mutex for an auth index. Every
+// whole-document RMW on that auth (GetAuth … SaveAuth) must hold it.
 func AuthDocLock(authIndex string) *sync.Mutex {
-	authIndex = strings.TrimSpace(authIndex)
-	authDocLocksMu.Lock()
-	defer authDocLocksMu.Unlock()
-	if len(authDocLocks) >= maxAuthDocLocks {
-		for k, m := range authDocLocks {
-			if m.TryLock() {
-				m.Unlock()
-				delete(authDocLocks, k)
-				break
-			}
-		}
-	}
-	m := authDocLocks[authIndex]
-	if m == nil {
-		m = &sync.Mutex{}
-		authDocLocks[authIndex] = m
-	}
-	return m
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(strings.TrimSpace(authIndex)))
+	return &authDocLocks[int(h.Sum32()%uint32(len(authDocLocks)))]
 }
 
 // UpdateAuth runs an atomic read-modify-write on one credential document under

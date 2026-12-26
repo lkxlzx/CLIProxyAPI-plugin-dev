@@ -4,13 +4,72 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
-	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 )
+
+type importResult struct {
+	OK       bool             `json:"ok"`
+	Total    int              `json:"total"`
+	Imported int              `json:"imported"`
+	Failed   int              `json:"failed"`
+	Skipped  int              `json:"skipped"`
+	Name     string           `json:"name,omitempty"`
+	UID      string           `json:"uid,omitempty"`
+	Provider core.Provider    `json:"provider,omitempty"`
+	Receipts []map[string]any `json:"receipts"`
+	Error    string           `json:"error,omitempty"`
+}
+
+type importTarget struct {
+	name       string
+	account    *core.Account
+	duplicates int
+	conflict   bool
+}
+
+// Group the whole batch before doing any I/O. Do not let input order decide
+// ownership of a filename shared by distinct sanitized/truncated identities.
+func planImport(docs []json.RawMessage, name string) []*importTarget {
+	var targets []*importTarget
+	byName := make(map[string]*importTarget)
+	for _, raw := range docs {
+		raw = normalizeHubAccount(raw)
+		prov := internal.ProviderForParse("", raw)
+		c := core.Dispatch(prov)
+		if c == nil {
+			continue
+		}
+		acc, err := c.ParseCredential(raw)
+		if err != nil || acc == nil || acc.Provider != prov || strings.TrimSpace(acc.UID) == "" {
+			continue
+		}
+		filename := string(prov) + "-" + internal.SanitizeUID(acc.UID) + ".json"
+		if len(docs) == 1 && strings.TrimSpace(name) != "" {
+			filename = internal.SanitizeUID(name)
+			if !strings.HasSuffix(strings.ToLower(filename), ".json") {
+				filename += ".json"
+			}
+		}
+		key := internal.CredentialNameKey(filename)
+		if prev := byName[key]; prev != nil {
+			if prev.account.Provider != prov || prev.account.UID != acc.UID {
+				prev.conflict = true
+			}
+			prev.duplicates++
+			continue
+		}
+		target := &importTarget{name: filename, account: acc}
+		byName[key] = target
+		targets = append(targets, target)
+	}
+	return targets
+}
 
 // handleImport imports a credential document from any of these shapes:
 //   - {"raw_json": {...creds...}, "name": "..."}  (explicit wrapper)
@@ -27,6 +86,11 @@ func handleImport(body []byte) internal.ManagementResponse {
 		Accounts []json.RawMessage `json:"accounts"`
 		Name     string            `json:"name"`
 	}
+	result := importResult{Receipts: []map[string]any{}}
+	if !json.Valid(body) {
+		result.Error = "invalid credential JSON"
+		return internal.JSONResp(http.StatusBadRequest, result)
+	}
 	_ = json.Unmarshal(body, &req)
 
 	// Collect the individual credential documents to import.
@@ -36,77 +100,57 @@ func handleImport(body []byte) internal.ManagementResponse {
 		docs = append(docs, req.RawJSON)
 	case len(req.JSON) > 0:
 		docs = append(docs, req.JSON)
-	case len(req.Accounts) > 0: // multi export {"accounts":[...]}
+	case req.Accounts != nil: // multi export {"accounts":[...]}
 		docs = append(docs, req.Accounts...)
 	default:
 		// Bare body: array of creds, or a single credential object.
 		trimmed := strings.TrimSpace(string(body))
 		if strings.HasPrefix(trimmed, "[") {
-			var arr []json.RawMessage
-			if json.Unmarshal(body, &arr) != nil {
-				return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON array"})
-			}
-			docs = append(docs, arr...)
+			_ = json.Unmarshal(body, &docs) // already validated above
 		} else if trimmed != "" && trimmed != "{}" && trimmed != "null" {
 			docs = append(docs, json.RawMessage(body))
 		}
 	}
 	if len(docs) == 0 {
-		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "missing credential (raw_json / json / accounts / bare object)"})
+		result.Error = "missing credential (raw_json / json / accounts / bare object)"
+		return internal.JSONResp(http.StatusBadRequest, result)
 	}
 
-	saved := 0
-	receipts := make([]map[string]any, 0, len(docs))
-	lastName, lastUID, lastProv := "", "", ""
-	for _, raw := range docs {
-		// A hub `workbuddy-accounts` export entry puts accessToken/refreshToken/
-		// uid/realm at the TOP level; the CPA credential schema the cores parse
-		// expects them under `auth`/`account`. Convert first, and save the
-		// converted doc (not the hub shape) so later AccountFromEntry parses work.
-		raw = normalizeHubAccount(raw)
-		prov := internal.ProviderForParse("", raw)
-		if prov == "" {
-			if len(docs) == 1 {
-				return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "unrecognized credential provider"})
-			}
-			continue // skip bad entry in a batch
+	result.Total = len(docs)
+	status := http.StatusBadRequest
+	loadTargets := sync.OnceValues(internal.ImportTargets)
+	for _, target := range planImport(docs, req.Name) {
+		if target.conflict {
+			continue
 		}
-		acc, err := core.Dispatch(prov).ParseCredential(raw)
+		result.Skipped += target.duplicates
+		listed, lookupErr := loadTargets()
+		if lookupErr != nil {
+			status = http.StatusInternalServerError
+			continue
+		}
+		acc := target.account
+		receipt, err := internal.SaveManagedCredential(target.name, acc, listed[internal.CredentialNameKey(target.name)])
 		if err != nil {
-			if len(docs) == 1 {
-				return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			if !errors.Is(err, internal.ErrCredentialConflict) {
+				status = http.StatusInternalServerError
 			}
 			continue
 		}
-		name := strings.TrimSpace(req.Name)
-		if name == "" || len(docs) > 1 {
-			name = string(prov) + "-" + internal.SanitizeUID(acc.UID) + ".json"
-		} else {
-			// Sanitise a caller-supplied filename to prevent path traversal
-			// ("../") or directory separators reaching the host auth save.
-			name = internal.SanitizeUID(name)
-			if !strings.HasSuffix(strings.ToLower(name), ".json") {
-				name += ".json"
-			}
-		}
-		receipt, err := hostauth.SaveAuthWithReceipt(name, raw)
-		if err != nil {
-			if len(docs) == 1 {
-				return internal.JSONResp(http.StatusInternalServerError, map[string]any{"ok": false, "error": "save auth failed"})
-			}
-			continue
-		}
-		internal.Info.Invalidate(acc)
-		saved++
-		lastName, lastUID, lastProv = receipt.Name, acc.UID, string(prov)
-		receipts = append(receipts, internal.PublishSavedAccount(receipt, acc))
+		result.Name, result.UID, result.Provider = target.name, acc.UID, acc.Provider
+		result.Receipts = append(result.Receipts, receipt)
 	}
-	if saved == 0 {
-		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "no credential imported"})
+	result.Imported = len(result.Receipts)
+	result.Failed = result.Total - result.Imported - result.Skipped
+	result.OK = result.Imported > 0
+	if result.OK {
+		status = http.StatusOK
+	} else if status == http.StatusInternalServerError {
+		result.Error = "save auth failed"
+	} else {
+		result.Error = "invalid credential or conflicting target"
 	}
-	return internal.JSONResp(http.StatusOK, map[string]any{
-		"ok": true, "imported": saved, "name": lastName, "uid": lastUID, "provider": lastProv, "receipts": receipts,
-	})
+	return internal.JSONResp(status, result)
 }
 
 // normalizeHubAccount converts a hub "workbuddy-accounts" export entry (top-level

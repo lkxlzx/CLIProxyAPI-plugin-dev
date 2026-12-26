@@ -1,13 +1,13 @@
 package schedule
 
-// intercept.go: token-quota request interception + usage accounting. Implements
-// the ABI methods request.intercept_after and usage.handle so token quota is
-// enforced (429 terminate) and exact host-reported usage is folded into each
-// account ledger. Ported from quota_intercept.go.
-
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-	"net/http"
+	"errors"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -16,216 +16,262 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
 
-// RequestInterceptResponse mirrors pluginapi.RequestInterceptResponse.
-type RequestInterceptResponse struct {
-	Path            string      `json:"path,omitempty"`
-	Headers         http.Header `json:"Headers,omitempty"`
-	Body            []byte      `json:"Body,omitempty"`
-	Terminate       bool        `json:"Terminate,omitempty"`
-	StatusCode      int         `json:"StatusCode,omitempty"`
-	ResponseHeaders http.Header `json:"ResponseHeaders,omitempty"`
-	ResponseBody    []byte      `json:"ResponseBody,omitempty"`
+// RequestInterceptResponse is the empty (pass-through) ABI response.
+type RequestInterceptResponse struct{}
+
+// The interception RequestID is not an executor or usage ID. In particular a
+// single lifecycle may select more than one credential. Only the executor can
+// own a reservation and reliably release it on every exit.
+func HandleInterceptAfter(_ []byte) ([]byte, error) { return shared.OK(struct{}{}) }
+
+// Never journal the full ABI record: it can contain API keys, headers, session
+// identifiers, and upstream error bodies.
+type usageRecord struct {
+	RequestID, SelectionID, AuthID, AuthIndex, Provider, Model, Alias, RequestedAt string
+	Detail                                                                         struct {
+		InputTokens, OutputTokens, CachedTokens, CacheReadTokens, CacheCreationTokens, TotalTokens int64
+	}
 }
 
-// HandleInterceptAfter is the token-quota admission gate (request.intercept_after).
-func HandleInterceptAfter(raw []byte) ([]byte, error) {
-	var req struct {
-		RequestID string         `json:"RequestID"`
-		Model     string         `json:"Model"`
-		Body      []byte         `json:"Body"`
-		Metadata  map[string]any `json:"Metadata"`
-	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return shared.OK(RequestInterceptResponse{})
-		}
-	}
-	authIndex := stringFromMetadata(req.Metadata, "selected_auth_index")
-	authID := stringFromMetadata(req.Metadata, "selected_auth_id")
-	// Resolve to a real auth_index FIRST. The host may send only
-	// selected_auth_id, or a file id in the index field; using the raw value as
-	// the reservation key made every such request collapse onto "uid:" (empty
-	// index) and diverge from PrecheckTokenQuota's resolved key, so pending
-	// tokens were cross-counted across accounts or not counted at all.
-	authIndex = internal.ResolveAuthIndex(internal.FirstNonEmptyLocal(authIndex, authID))
-	if authIndex == "" {
-		// Cannot attribute this request to an account: nothing to gate or reserve.
-		return shared.OK(RequestInterceptResponse{})
-	}
-	_, q, ok := findQuotaByAuth(authIndex, "")
-	if !ok || q == nil || !q.Enabled {
-		return shared.OK(RequestInterceptResponse{})
-	}
-	now := time.Now()
-	bucket := quotaBucket(q, now)
-	model := quotaModelName(req.Model)
-	key := "uid:" + authIndex
-	estimate := estimateTokenQuotaRequest(req.Body)
-	limit, limitKey := modelLimitFor(q, model)
-	// Pending reservations are booked under the canonical model key. The account
-	// gate must count ALL in-flight requests for the account (any model); the
-	// per-model gate counts only the matching model's reservations.
-	pending := quotaPendingTokens(key, "", now)
-	modelPending := quotaPendingTokens(key, limitKey, now)
-	accountExceeded := q.LimitTokens > 0 && bucket.UsedTokens+pending+estimate > q.LimitTokens
-	modelExceeded := false
-	if limit > 0 {
-		used := int64(0)
-		if c := quotaBucketModel(bucket, limitKey); c != nil {
-			used = c.UsedTokens
-		}
-		modelExceeded = used+modelPending+estimate > limit
-	}
-	if accountExceeded && modelExceeded {
-		return shared.OK(RequestInterceptResponse{
-			Terminate: true, StatusCode: 429,
-			ResponseHeaders: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
-			ResponseBody:    tokenQuotaErrorBody("WorkBuddy account and model token quota exceeded for " + model),
-		})
-	}
-	if accountExceeded {
-		return shared.OK(RequestInterceptResponse{
-			Terminate: true, StatusCode: 429,
-			ResponseHeaders: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
-			ResponseBody:    tokenQuotaErrorBody("WorkBuddy account token quota exceeded for " + model),
-		})
-	}
-	if modelExceeded {
-		return shared.OK(RequestInterceptResponse{
-			Terminate: true, StatusCode: 429,
-			ResponseHeaders: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
-			ResponseBody:    tokenQuotaErrorBody("WorkBuddy model token quota exceeded for " + limitKey),
-		})
-	}
-	// Reserve the estimate against this account so concurrent in-flight requests
-	// don't over-admit. usage.handle releases the reservation by RequestID, so the
-	// map key MUST be that same RequestID — keying by account instead left every
-	// real reservation unreachable and it only cleared after the TTL, inflating
-	// pending and tripping false 429s.
-	//
-	// With no RequestID there is no future report to correlate with: we still want
-	// concurrent-request protection within this request's lifetime, so record a
-	// synthetic entry carrying the account Key (counted by quotaPendingTokens) and
-	// a short TTL. It is swept on the next intercept after it expires.
-	reqID := strings.TrimSpace(req.RequestID)
-	ttl := 15 * time.Minute
-	if reqID == "" {
-		reqID = "nores|" + key + "|" + now.UTC().Format("20060102150405.000000000")
-		ttl = 60 * time.Second
-	}
-	quotaResMu.Lock()
-	sweepExpiredReservationsLocked(now)
-	quotaReservations[reqID] = tokenQuotaReservation{RequestID: reqID, Key: key, Model: model, Tokens: estimate, ExpiresAt: now.Add(ttl)}
-	quotaResMu.Unlock()
-	return shared.OK(RequestInterceptResponse{})
+type usageEvent struct {
+	ID, Index, AuthID, Provider, Owner, Model string
+	At                                        time.Time
+	Total, Input, Output, Cached              int64
 }
 
-// HandleUsageRecord folds host-reported actual usage into the ledger
-// (usage.handle). Releases the reservation keyed by RequestID.
+func usageDigest(parts ...string) string {
+	sum := sha256.Sum256(shared.MustJSON(parts))
+	return hex.EncodeToString(sum[:])
+}
+
 func HandleUsageRecord(raw []byte) ([]byte, error) {
-	var rec struct {
-		RequestID string `json:"RequestID"`
-		AuthID    string `json:"AuthID"`
-		AuthIndex string `json:"AuthIndex"`
-		Model     string `json:"Model"`
-		Alias     string `json:"Alias"`
-		Failed    bool   `json:"Failed"`
-		// RequestedAt is when the host received the request (time.Time JSON
-		// RFC3339). Bucketing by this timestamp keeps usage in the correct CST
-		// day/week/month bucket even when the usage callback is delayed past a
-		// boundary. Older hosts omit it → fall back to receipt time.
-		RequestedAt string `json:"RequestedAt"`
-		Detail      struct {
-			InputTokens         int64 `json:"InputTokens"`
-			OutputTokens        int64 `json:"OutputTokens"`
-			ReasoningTokens     int64 `json:"ReasoningTokens"`
-			CachedTokens        int64 `json:"CachedTokens"`
-			CacheReadTokens     int64 `json:"CacheReadTokens"`
-			CacheCreationTokens int64 `json:"CacheCreationTokens"`
-			TotalTokens         int64 `json:"TotalTokens"`
-		} `json:"Detail"`
+	var rec usageRecord
+	if json.Unmarshal(raw, &rec) != nil {
+		return nil, errors.New("invalid usage record")
 	}
-	if len(raw) == 0 || json.Unmarshal(raw, &rec) != nil {
-		return shared.OK(map[string]any{})
+	provider := strings.ToLower(strings.TrimSpace(rec.Provider))
+	// CPA broadcasts usage for other plugins and native providers as well.
+	switch provider {
+	case "", "workbuddy", "workbuddy-cn", "codearts":
+	default:
+		return shared.OK(struct{}{})
 	}
-	quotaResMu.Lock()
-	delete(quotaReservations, strings.TrimSpace(rec.RequestID))
-	sweepExpiredReservationsLocked(time.Now())
-	quotaResMu.Unlock()
+	d := rec.Detail
+	if d.TotalTokens <= 0 {
+		d.TotalTokens = d.InputTokens + d.OutputTokens
+	}
+	if d.TotalTokens <= 0 {
+		return shared.OK(struct{}{})
+	}
+	if d.CachedTokens == 0 {
+		d.CachedTokens = d.CacheReadTokens + d.CacheCreationTokens
+	}
+	e := usageEvent{Index: strings.TrimSpace(rec.AuthIndex), AuthID: strings.TrimSpace(rec.AuthID), Provider: provider,
+		Model: quotaModelName(shared.FirstNonEmpty(rec.Model, rec.Alias)), Total: d.TotalTokens, Input: d.InputTokens, Output: d.OutputTokens, Cached: d.CachedTokens}
+	if e.Index == "" && e.AuthID == "" {
+		return nil, errors.New("usage account missing")
+	}
+	at, dated := parseQuotaTimestamp(rec.RequestedAt)
+	if !dated {
+		at = time.Now()
+	}
+	e.At = at.UTC()
+	// CPA UsageRecord.RequestID is per execution, including retries. Do not
+	// deduplicate by trace, model or token counts alone. Legacy records without
+	// any stable identity must remain distinct, including across local retries.
+	switch {
+	case strings.TrimSpace(rec.RequestID) != "":
+		e.ID = usageDigest("request", strings.TrimSpace(rec.RequestID))
+	case dated:
+		e.ID = usageDigest("legacy", strings.TrimSpace(rec.SelectionID), e.At.Format(time.RFC3339Nano), strings.ToLower(e.Model), fmt.Sprint(d))
+	default:
+		e.ID = usageDigest("delivery", rand.Text())
+	}
+	if err := settleUsage(e, ""); err != nil {
+		return nil, err
+	}
+	return shared.OK(struct{}{})
+}
 
-	total := rec.Detail.TotalTokens
-	if total <= 0 {
-		total = rec.Detail.InputTokens + rec.Detail.OutputTokens
-	}
-	if total <= 0 {
-		return shared.OK(map[string]any{})
-	}
-	model := strings.TrimSpace(rec.Model)
-	if model == "" {
-		model = strings.TrimSpace(rec.Alias)
-	}
-	model = quotaModelName(model)
-	cached := rec.Detail.CachedTokens
-	if cached == 0 {
-		cached = rec.Detail.CacheReadTokens + rec.Detail.CacheCreationTokens
-	}
-	// Serialise the whole read-modify-write ledger update: concurrent usage.handle
-	// for the same account would otherwise each load the same baseline and the
-	// later persist would drop the earlier increments (lost update).
-	ledgerMu.Lock()
-	defer ledgerMu.Unlock()
-	// Resolve the credential to a real auth_index (host reports AuthID/AuthIndex;
-	// either may be an index or a file id).
-	idx := internal.ResolveAuthIndex(internal.FirstNonEmptyLocal(strings.TrimSpace(rec.AuthIndex), strings.TrimSpace(rec.AuthID)))
-	if idx == "" {
-		return shared.OK(map[string]any{})
-	}
-	now := time.Now()
-	// Bucket the usage by the request's received time (CST day/week/month),
-	// falling back to now when the host did not report RequestedAt.
-	usedAt := now
-	if t, ok := parseQuotaTimestamp(rec.RequestedAt); ok {
-		usedAt = t
-	}
-	err := hostauth.UpdateAuth(idx, func(doc map[string]json.RawMessage) (bool, error) {
-		q := loadQuota(doc)
-		q.ensureMaps()
-		// Lifetime cumulative ledger is always updated (never zeroed on period
-		// boundaries).
-		q.UsedTokens += total
-		q.InputTokens += rec.Detail.InputTokens
-		q.OutputTokens += rec.Detail.OutputTokens
-		q.CachedTokens += cached
-		// Book usage against the canonical configured model key when one exists
-		// (case/whitespace differences in the reported model must not fragment
-		// the ledger and hide usage from the configured limit).
-		bookKey := model
-		if _, key := modelLimitFor(q, model); key != "" {
-			bookKey = key
-		}
-		c := q.Models[bookKey]
-		if c == nil {
-			c = &tokenCounters{}
-			q.Models[bookKey] = c
-		}
-		c.UsedTokens += total
-		c.InputTokens += rec.Detail.InputTokens
-		c.OutputTokens += rec.Detail.OutputTokens
-		c.CachedTokens += cached
-		c.Requests++
-		// Period-window buckets: daily / weekly / monthly filtered by usedAt.
-		quotaAddToBuckets(q, usedAt, total, rec.Detail.InputTokens, rec.Detail.OutputTokens, cached, bookKey)
-		rawQ, _ := json.Marshal(q)
-		doc[tokenQuotaKey] = rawQ
-		return true, nil
-	})
+var errUsageIdentity = errors.New("usage account identity mismatch")
+
+// Bind both identifiers to one managed CPA entry. Never redirect an already
+// bound event by filename after deletion or index reassignment.
+func (e *usageEvent) resolve() error {
+	files, err := hostauth.ManagedAuthFiles()
 	if err != nil {
-		return shared.OK(map[string]any{})
+		return errors.New("usage account lookup failed")
 	}
-	// Request completed and consumed tokens: force a full event-driven refresh
-	// of this account's cached data (credits, info, models, check-in, ledger,
-	// growth) so the frontend sees the new balance on its next poll instead of
-	// waiting for a TTL to expire.
-	internal.WarmAccountFromAuthIndex(idx)
-	return shared.OK(map[string]any{})
+	var match *hostauth.HostAuthEntry
+	var referenceFound bool
+	for i := range files {
+		f := &files[i]
+		matches := func(ref string) bool { return ref != "" && (ref == f.AuthIndex || ref == f.ID || ref == f.Name) }
+		indexMatches, idMatches := matches(e.Index), matches(e.AuthID)
+		referenceFound = referenceFound || indexMatches || idMatches
+		if f.AuthIndex == "" || (e.Index != "" && !indexMatches) || (e.AuthID != "" && !idMatches) {
+			continue
+		}
+		if match != nil {
+			return errUsageIdentity
+		}
+		match = f
+	}
+	if match == nil {
+		if referenceFound {
+			return errUsageIdentity
+		}
+		return errors.New("usage account not listed")
+	}
+	if e.Owner != "" && match.AuthIndex != e.Index {
+		return errUsageIdentity
+	}
+	e.Index = match.AuthIndex
+	if match.Name != "" {
+		e.AuthID = match.Name
+	}
+	return nil
+}
+
+func usageOwner(index, name string, raw []byte) (string, string) {
+	var doc struct {
+		Account struct{ UID string }
+		UserID  string `json:"user_id"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return "", ""
+	}
+	provider := internal.ProviderKeyFromStorage(raw)
+	uid := strings.TrimSpace(doc.Account.UID)
+	if provider == "codearts" && uid == "" {
+		uid = strings.TrimSpace(doc.UserID)
+	}
+	if uid == "" || provider == "" || name == "" || index == "" {
+		return "", provider
+	}
+	return usageDigest(index, name, provider, uid), provider
+}
+
+// settleUsage owns the same document lock as config/reset/credential updates.
+// Read the host response directly so the name and index can be verified inside
+// the lock before saving. A cold read failure still leaves a durable event.
+func settleUsage(e usageEvent, path string) error {
+	if err := e.resolve(); err != nil {
+		if path == "" && !errors.Is(err, errUsageIdentity) {
+			return queueUsageFailure(e, err)
+		}
+		return err
+	}
+	lock := hostauth.AuthDocLock(e.Index)
+	lock.Lock()
+	changed, err := applyUsageLocked(e, path)
+	lock.Unlock()
+	if changed {
+		internal.WarmAccountFromAuthIndex(e.Index)
+	}
+	return err
+}
+
+func applyUsageLocked(e usageEvent, path string) (bool, error) {
+	replay := path != ""
+	if !replay {
+		path = usagePath(e)
+	}
+	previous, exists, err := readPendingUsage(path)
+	if err != nil {
+		return false, err
+	}
+	if replay && !exists {
+		return false, nil
+	} // already finished by another delivery
+	if exists {
+		// A later read cannot establish who owned this index when the usage
+		// arrived. Keep the unbound event on disk for reconciliation.
+		if previous.Owner == "" {
+			return false, errors.New("usage journal owner unverified; reconciliation required")
+		}
+		if previous.ID != e.ID || previous.Index != e.Index {
+			return false, errors.New("usage journal identity mismatch")
+		}
+		e.At, e.Owner = previous.At, previous.Owner
+		if previous.Model != e.Model || previous.Total != e.Total || previous.Input != e.Input || previous.Output != e.Output || previous.Cached != e.Cached {
+			return false, errors.New("conflicting usage delivery")
+		}
+	}
+	fail := func(err error) (bool, error) {
+		if !exists {
+			return false, errors.Join(err, writeUsageFile(path, e))
+		}
+		return false, err
+	}
+	resp, err := hostauth.GetAuthByIndexOnly(e.Index)
+	if err != nil || len(resp.JSON) == 0 {
+		// A transient RPC failure need not make a later replay blind to a
+		// replacement. Use the trusted file for identity only, never for RMW.
+		if !exists && e.AuthID != "" {
+			receipt := hostauth.SaveReceipt{Name: e.AuthID, Path: filepath.Join(hostauth.CachedAuthDir(), e.AuthID)}
+			if raw, readErr := hostauth.ReadSavedAuth(receipt); readErr == nil && json.Valid(raw) {
+				e.Owner, _ = usageOwner(e.Index, e.AuthID, raw)
+			}
+		}
+		return fail(errors.New("usage account read failed"))
+	}
+	owner, provider := usageOwner(e.Index, resp.Name, resp.JSON)
+	if (resp.AuthIndex != "" && resp.AuthIndex != e.Index) || resp.Name == "" || (e.AuthID != "" && e.AuthID != resp.Name) ||
+		(e.Owner != "" && e.Owner != owner) || provider == "" || (e.Provider != "" && e.Provider != provider && !(e.Provider == "workbuddy" && provider == "workbuddy-cn")) {
+		return false, errors.New("usage credential identity mismatch")
+	}
+	if owner == "" {
+		return fail(errors.New("usage credential owner unavailable"))
+	}
+	e.Owner = owner
+	var doc map[string]json.RawMessage
+	var q tokenQuotaConfig
+	if json.Unmarshal(resp.JSON, &doc) != nil || doc == nil || (doc[tokenQuotaKey] != nil && json.Unmarshal(doc[tokenQuotaKey], &q) != nil) {
+		return fail(errors.New("invalid usage ledger"))
+	}
+	dir := filepath.Dir(path)
+	recorded, err := q.usageRecorded(dir, owner, e.ID)
+	if err != nil {
+		return fail(err)
+	}
+	if recorded {
+		return false, removePendingUsage(path)
+	}
+	// Persist before host.auth.save. The receipt is in the SAME document write
+	// as all counters, so a lost reply or a crash before unlink is replay-safe.
+	if !exists {
+		if err := writeUsageFile(path, e); err != nil {
+			return false, err
+		}
+	}
+	if err := q.addReceipt(dir, owner, e.ID); err != nil {
+		return false, err
+	}
+	q.addUsage(e)
+	doc[tokenQuotaKey] = shared.MustJSON(q)
+	if err := hostauth.SaveAuth(resp.Name, shared.MustJSON(doc)); err != nil {
+		return false, errors.New("usage save unconfirmed; queued for replay")
+	}
+	return true, removePendingUsage(path)
+}
+
+func (q *tokenQuotaConfig) addUsage(e usageEvent) {
+	q.ensureMaps()
+	q.UsedTokens += e.Total
+	q.InputTokens += e.Input
+	q.OutputTokens += e.Output
+	q.CachedTokens += e.Cached
+	_, key := modelLimitFor(q, e.Model)
+	c := q.Models[key]
+	if c == nil {
+		c = &tokenCounters{}
+		q.Models[key] = c
+	}
+	c.UsedTokens += e.Total
+	c.InputTokens += e.Input
+	c.OutputTokens += e.Output
+	c.CachedTokens += e.Cached
+	c.Requests++
+	quotaAddToBuckets(q, e.At, e.Total, e.Input, e.Output, e.Cached, key)
 }

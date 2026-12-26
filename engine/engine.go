@@ -7,6 +7,7 @@ import (
 	"compress/zlib"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -114,23 +115,47 @@ func (e *Engine) bucket(key string, proxyURL string) *acctBucket {
 	return actual.(*acctBucket)
 }
 
+const maxResponseBytes = 4 << 20
+
+// ErrResponseTooLarge indicates the decoded response exceeded the buffering limit.
+var ErrResponseTooLarge = errors.New("engine: decoded response exceeds 4 MiB size limit")
+
+// acquire always takes the account slot first: a saturated account must never
+// consume global capacity while waiting for its own queue to drain.
+func (e *Engine) acquire(ctx context.Context, spec RequestSpec) (*acctBucket, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	key := spec.BucketKey
+	if key == "" {
+		key = "_global"
+	}
+	b := e.bucket(key, spec.ProxyURL)
+	select {
+	case b.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	select {
+	case e.globalSem <- struct{}{}:
+		return b, func() { <-e.globalSem; <-b.sem }, nil
+	case <-ctx.Done():
+		<-b.sem
+		return nil, nil, ctx.Err()
+	}
+}
+
 // Do performs a non-streaming request. Returns raw body + status (status>=400
-// is NOT an error here — caller/CPA classifies; only transport errors return err).
+// is NOT an error here — caller/CPA classifies the returned body).
 func (e *Engine) Do(ctx context.Context, spec RequestSpec) (body []byte, status int, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	bucketKey := spec.BucketKey
-	if bucketKey == "" {
-		bucketKey = "_global"
+	b, release, err := e.acquire(ctx, spec)
+	if err != nil {
+		return nil, 0, err
 	}
-	b := e.bucket(bucketKey, spec.ProxyURL)
-
-	// global + per-account admission
-	e.globalSem <- struct{}{}
-	defer func() { <-e.globalSem }()
-	b.sem <- struct{}{}
-	defer func() { <-b.sem }()
+	defer release()
 
 	req, err := e.buildRequest(ctx, spec)
 	if err != nil {
@@ -146,7 +171,10 @@ func (e *Engine) Do(ctx context.Context, spec RequestSpec) (body []byte, status 
 	if err != nil {
 		return nil, resp.StatusCode, err
 	}
-	raw, err := io.ReadAll(io.LimitReader(decoded, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(decoded, maxResponseBytes+1))
+	if len(raw) > maxResponseBytes {
+		return nil, resp.StatusCode, ErrResponseTooLarge
+	}
 	if err != nil {
 		return nil, resp.StatusCode, err
 	}
@@ -211,27 +239,24 @@ func (e *Engine) OpenStream(ctx context.Context, spec RequestSpec) (Stream, erro
 	if !spec.Stream || spec.Decoder == nil {
 		return nil, fmt.Errorf("OpenStream requires Stream=true and a Decoder")
 	}
-	bucketKey := spec.BucketKey
-	if bucketKey == "" {
-		bucketKey = "_global"
+	b, release, err := e.acquire(ctx, spec)
+	if err != nil {
+		return nil, err
 	}
-	b := e.bucket(bucketKey, spec.ProxyURL)
-
-	e.globalSem <- struct{}{}
-	b.sem <- struct{}{}
-
+	// Transfer ownership to the pump only once stream setup succeeds.
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	req, err := e.buildRequest(ctx, spec)
 	if err != nil {
-		<-e.globalSem
-		<-b.sem
 		return nil, err
 	}
 	// Streaming: no overall client timeout; idle watchdog instead.
 	client := &http.Client{Transport: b.getTransport(spec.ProxyURL)}
 	resp, err := client.Do(req)
 	if err != nil {
-		<-e.globalSem
-		<-b.sem
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
@@ -241,28 +266,27 @@ func (e *Engine) OpenStream(ctx context.Context, spec RequestSpec) (Stream, erro
 		}
 		raw, _ := io.ReadAll(io.LimitReader(body, 1<<18))
 		_ = resp.Body.Close()
-		<-e.globalSem
-		<-b.sem
 		// Surface upstream body+status so caller can classify (429 → failover).
 		return nil, &UpstreamError{Status: resp.StatusCode, Body: raw}
 	}
 
-	decBody, derr := decodeResponseBody(resp)
-	if derr != nil || decBody == nil {
-		// Decode init failed: fall back to the raw body rather than handing the
-		// decoder a nil reader (which would panic the pump goroutine).
-		decBody = resp.Body
+	decBody, err := decodeResponseBody(resp)
+	if err != nil {
+		_ = resp.Body.Close()
+		return nil, err
 	}
+	streamCtx, cancel := context.WithCancelCause(ctx)
 	s := &stream{
 		raw:     bufio.NewReaderSize(decBody, 64<<10),
 		body:    resp.Body,
 		decoder: spec.Decoder,
 		idle:    e.idleTimeout,
-		ctx:     ctx,
-		out:     make(chan chunk, 8),
-		closed:  make(chan struct{}),
-		release: func() { <-e.globalSem; <-b.sem },
+		ctx:     streamCtx,
+		cancel:  cancel,
+		out:     make(chan []byte, 8),
+		release: release,
 	}
+	release = nil
 	s.lastEvent = time.Now()
 	go s.pump()
 	go s.watchdog()

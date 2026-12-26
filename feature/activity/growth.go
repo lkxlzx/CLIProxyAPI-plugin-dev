@@ -9,9 +9,13 @@ package activity
 // the global engine `eng` and resolves accounts via hostAuth.
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/maphash"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -172,15 +176,54 @@ const growthSpecTimeout = 8 * time.Second
 // past the browser's fetch timeout.
 const growthActionTimeout = 20 * time.Second
 
+var errActivityTransport = errors.New("activity transport failure")
+
+// Activity workers own a cancellable parent; internal.GrowthDo instead
+// creates a background context. Keep the same envelope and timeout semantics.
+func growthRaw(ctx context.Context, spec *engine.RequestSpec) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if spec == nil {
+		return nil, errors.New("missing activity request")
+	}
+	d := spec.Timeout
+	if d <= 0 {
+		d = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	out, status, err := internal.Eng.Do(ctx, *spec)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errActivityTransport, err)
+	}
+	if status < 200 || status >= 300 {
+		var env wb_cn.GrowthAPIEnvelope
+		if json.Unmarshal(out, &env) == nil && env.Code != 0 && env.Msg != "" {
+			return nil, fmt.Errorf("http %d: %s", status, shared.Truncate(shared.RedactSecrets(env.Msg), 120))
+		}
+		return nil, fmt.Errorf("http %d: %s", status, shared.Truncate(shared.RedactSecrets(string(out)), 120))
+	}
+	return out, nil
+}
+
+func growthDo(ctx context.Context, spec *engine.RequestSpec) (json.RawMessage, error) {
+	out, err := growthRaw(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	return wb_cn.UnwrapGrowthData(out)
+}
+
 // growthDoBounded runs GrowthDo with spec.Timeout clamped to max.
-func growthDoBounded(spec *engine.RequestSpec, max time.Duration) (json.RawMessage, error) {
+func growthDoBounded(ctx context.Context, spec *engine.RequestSpec, max time.Duration) (json.RawMessage, error) {
 	if spec == nil {
 		return nil, fmt.Errorf("nil spec")
 	}
 	if spec.Timeout <= 0 || spec.Timeout > max {
 		spec.Timeout = max
 	}
-	return internal.GrowthDo(spec)
+	return growthDo(ctx, spec)
 }
 
 func buildGrowthResponse(authIndex string) internal.ManagementResponse {
@@ -234,7 +277,7 @@ func buildGrowthResponse(authIndex string) internal.ManagementResponse {
 	}()
 	go func() {
 		defer wg.Done()
-		res.lottery, res.lotteryK = fetchLotteryChances(acc)
+		res.lottery, res.lotteryK = fetchLotteryChances(context.Background(), acc)
 	}()
 	go func() {
 		defer wg.Done()
@@ -248,7 +291,7 @@ func buildGrowthResponse(authIndex string) internal.ManagementResponse {
 	}()
 	go func() {
 		defer wg.Done()
-		res.buddyAff, res.buddyCst, res.buddyMax, res.buddyErr = fetchBuddyQuota(acc)
+		res.buddyAff, res.buddyCst, res.buddyMax, res.buddyErr = fetchBuddyQuota(context.Background(), acc)
 	}()
 	wg.Wait()
 
@@ -415,7 +458,7 @@ func sumWelfarePackages(pkgs []core.CreditPackage, forDate string) float64 {
 	return internal.RoundCredit(total)
 }
 
-func fetchLotteryChances(acc *core.Account) (int, bool) {
+func fetchLotteryChances(ctx context.Context, acc *core.Account) (int, bool) {
 	c := wb_cn.Core{}
 	do := func(spec *engine.RequestSpec, e error) (json.RawMessage, error) {
 		if e != nil {
@@ -424,7 +467,7 @@ func fetchLotteryChances(acc *core.Account) (int, bool) {
 		if spec.Timeout <= 0 || spec.Timeout > growthSpecTimeout {
 			spec.Timeout = growthSpecTimeout
 		}
-		return internal.GrowthDo(spec)
+		return growthDo(ctx, spec)
 	}
 	// /activity/growth/lottery/summary is the endpoint the web growth center
 	// actually calls (verified in the 2026-12-08 capture); /lottery/chances is
@@ -451,7 +494,7 @@ func fetchLotteryChances(acc *core.Account) (int, bool) {
 	return 0, false
 }
 
-func fetchBuddyQuota(acc *core.Account) (affordable, cost, maxOpen int, err error) {
+func fetchBuddyQuota(ctx context.Context, acc *core.Account) (affordable, cost, maxOpen int, err error) {
 	spec, err := (wb_cn.Core{}).GrowthBuddyQuotaSpec(acc)
 	if err != nil {
 		return 0, 0, 0, err
@@ -459,7 +502,7 @@ func fetchBuddyQuota(acc *core.Account) (affordable, cost, maxOpen int, err erro
 	if spec.Timeout <= 0 || spec.Timeout > growthSpecTimeout {
 		spec.Timeout = growthSpecTimeout
 	}
-	data, err := internal.GrowthDo(spec)
+	data, err := growthDo(ctx, spec)
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -580,24 +623,49 @@ type growthTaskRunResult struct {
 
 func (r *growthTaskRunResult) addLog(msg string) { r.Logs = append(r.Logs, msg) }
 
+// Keep task locks separate from refresh stripes: a credential refresh inside
+// the task chain must never reacquire the stripe the task is holding.
+var taskSeed = maphash.MakeSeed()
+var taskLocks = func() [256]chan struct{} {
+	var locks [256]chan struct{}
+	for i := range locks {
+		locks[i] = make(chan struct{}, 1)
+	}
+	return locks
+}()
+
+func lockTask(ctx context.Context, uid string) (func(), error) {
+	lock := taskLocks[maphash.String(taskSeed, uid)%uint64(len(taskLocks))]
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case lock <- struct{}{}:
+		return func() { <-lock }, nil
+	}
+}
+
 // runGrowthTaskAutomation: accept pending, claim completed rewards.
-func runGrowthTaskAutomation(acc *core.Account, claim bool) (int64, []string, error) {
-	res := runGrowthTaskAutomationDetailed(acc, claim)
+func runGrowthTaskAutomation(ctx context.Context, acc *core.Account, claim bool) (int64, []string, error) {
+	res := runGrowthTaskAutomationDetailed(ctx, acc, claim)
 	if res.Failed > 0 {
 		return res.Earned, res.Logs, fmt.Errorf("%d growth task step(s) failed", res.Failed)
 	}
 	return res.Earned, res.Logs, nil
 }
 
-func runGrowthTaskAutomationDetailed(acc *core.Account, claim bool) *growthTaskRunResult {
+func runGrowthTaskAutomationDetailed(ctx context.Context, acc *core.Account, claim bool) *growthTaskRunResult {
 	res := &growthTaskRunResult{Logs: []string{}, Results: []map[string]any{}}
 	// Per-account serialisation: the front-end manual run and the background
 	// auto-claim ticker can both drive the same account's accept/claim chain.
 	// Serialise per account so they don't race (double accept / claim calls).
 	if acc != nil && acc.UID != "" {
-		lk := internal.AuthRefreshLock("growth:" + acc.UID)
-		lk.Lock()
-		defer lk.Unlock()
+		release, err := lockTask(ctx, acc.UID)
+		if err != nil {
+			res.Failed++
+			res.addLog(err.Error())
+			return res
+		}
+		defer release()
 	}
 	c := wb_cn.Core{}
 	listSpec, err := c.GrowthListTasksSpec(acc)
@@ -606,7 +674,7 @@ func runGrowthTaskAutomationDetailed(acc *core.Account, claim bool) *growthTaskR
 		res.addLog("任务列表失败: " + shared.Truncate(err.Error(), 160))
 		return res
 	}
-	data, err := internal.GrowthDo(listSpec)
+	data, err := growthDo(ctx, listSpec)
 	if err != nil {
 		res.Failed++
 		res.addLog("任务列表失败: " + shared.Truncate(err.Error(), 160))
@@ -617,7 +685,7 @@ func runGrowthTaskAutomationDetailed(acc *core.Account, claim bool) *growthTaskR
 	codes := growthAcceptCandidateCodes(tasks)
 	if len(codes) > 0 {
 		aspec, _ := c.GrowthAcceptTasksSpec(acc, codes)
-		if adata, aerr := internal.GrowthDo(aspec); aerr != nil {
+		if adata, aerr := growthDo(ctx, aspec); aerr != nil {
 			res.Failed++
 			res.addLog("接取失败: " + shared.Truncate(aerr.Error(), 160))
 		} else {
@@ -637,7 +705,7 @@ func runGrowthTaskAutomationDetailed(acc *core.Account, claim bool) *growthTaskR
 			res.Accepted = count
 			res.addLog(fmt.Sprintf("已接取任务: %d", count))
 		}
-		if reData, rerr := internal.GrowthDo(listSpec); rerr == nil {
+		if reData, rerr := growthDo(ctx, listSpec); rerr == nil {
 			tasks = wb_cn.ParseGrowthTasks(reData)
 		}
 	}
@@ -664,7 +732,7 @@ func runGrowthTaskAutomationDetailed(acc *core.Account, claim bool) *growthTaskR
 				continue
 			}
 			cspec, _ := c.GrowthClaimSpec(acc, t.TaskCode)
-			cdata, cerr := internal.GrowthDo(cspec)
+			cdata, cerr := growthDo(ctx, cspec)
 			if cerr != nil {
 				res.Failed++
 				res.addLog("领取 " + t.TaskCode + " 失败: " + shared.Truncate(cerr.Error(), 120))
@@ -738,8 +806,8 @@ func (j *growthRunJob) snapshot() map[string]any {
 	defer j.mu.Unlock()
 	out := map[string]any{
 		"run_id": j.runID, "running": j.running, "started_at": j.startedAt.Format(time.RFC3339),
-		"earned": j.earned, "logs": append([]string(nil), j.logs...), "finished_at": "",
-		"results": append([]map[string]any(nil), j.results...), "partial": j.partial, "failed": j.failed,
+		"earned": j.earned, "logs": append([]string{}, j.logs...), "finished_at": "",
+		"results": append([]map[string]any{}, j.results...), "partial": j.partial, "failed": j.failed,
 	}
 	if !j.finishedAt.IsZero() {
 		out["finished_at"] = j.finishedAt.Format(time.RFC3339)
@@ -751,6 +819,55 @@ func (j *growthRunJob) snapshot() map[string]any {
 }
 
 var growthRunJobs sync.Map
+
+// Running jobs have no eviction deadline. Bound only retained terminal
+// snapshots, and never delete a replacement installed under the same auth key.
+const growthJobTTL = time.Hour
+const growthJobCap = 256
+
+func pruneGrowthJobs(jobs *sync.Map, now time.Time, ttl time.Duration, limit int) {
+	type terminal struct {
+		key string
+		job any
+		at  time.Time
+	}
+	var finished []terminal
+	jobs.Range(func(key, value any) bool {
+		var at time.Time
+		var running bool
+		switch j := value.(type) {
+		case *growthRunJob:
+			j.mu.Lock()
+			running, at = j.running, j.finishedAt
+			j.mu.Unlock()
+		case *growthBatchJob:
+			j.mu.Lock()
+			running, at = j.running, j.finishedAt
+			j.mu.Unlock()
+		}
+		if running || at.IsZero() {
+			return true
+		}
+		if now.Sub(at) >= ttl {
+			jobs.CompareAndDelete(key, value)
+		} else {
+			finished = append(finished, terminal{key.(string), value, at})
+		}
+		return true
+	})
+	if len(finished) <= limit {
+		return
+	}
+	sort.Slice(finished, func(i, j int) bool {
+		if finished[i].at.Equal(finished[j].at) {
+			return finished[i].key < finished[j].key
+		}
+		return finished[i].at.Before(finished[j].at)
+	})
+	for _, v := range finished[:len(finished)-limit] {
+		jobs.CompareAndDelete(v.key, v.job)
+	}
+}
 
 // --- batch jobs (async, queryable) -----------------------------------------
 
@@ -768,6 +885,8 @@ type growthBatchJob struct {
 	logs       []string
 	okCount    int
 	failCount  int
+	skipped    int
+	total      int
 	partial    bool
 	err        string
 }
@@ -776,12 +895,14 @@ func (j *growthBatchJob) addResult(row map[string]any, ok bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.results = append(j.results, row)
-	if ok {
+	if row["skipped"] == true || row["status"] == "skipped" {
+		j.skipped++
+	} else if ok {
 		j.okCount++
 	} else {
 		j.failCount++
 	}
-	j.partial = j.failCount > 0 && j.okCount > 0
+	j.partial = j.partial || row["partial"] == true || (j.failCount > 0 && j.okCount > 0)
 	label := shared.Str(row["nickname"])
 	if label == "" {
 		label = shared.Str(row["auth_index"])
@@ -796,7 +917,9 @@ func (j *growthBatchJob) addResult(row map[string]any, ok bool) {
 		}
 	}
 	prefix := "✓"
-	if !ok {
+	if row["skipped"] == true || row["status"] == "skipped" {
+		prefix = "-"
+	} else if !ok {
 		prefix = "✗"
 	}
 	j.logs = append(j.logs, prefix+" "+label+"："+detail)
@@ -808,6 +931,12 @@ func (j *growthBatchJob) finish(errMsg string) {
 	j.running = false
 	j.finishedAt = time.Now()
 	j.err = errMsg
+	if errMsg != "" && j.okCount > 0 {
+		j.partial = true
+	}
+	if errMsg == "" && len(j.results) == 0 {
+		j.err = "no accounts selected"
+	}
 }
 
 func (j *growthBatchJob) snapshot() map[string]any {
@@ -816,9 +945,9 @@ func (j *growthBatchJob) snapshot() map[string]any {
 	out := map[string]any{
 		"batch_id": j.batchID, "kind": j.kind, "running": j.running,
 		"started_at": j.startedAt.Format(time.RFC3339), "finished_at": "",
-		"results":  append([]map[string]any(nil), j.results...),
-		"logs":     append([]string(nil), j.logs...),
-		"ok_count": j.okCount, "failed": j.failCount, "partial": j.partial,
+		"results": append([]map[string]any{}, j.results...),
+		"logs":    append([]string{}, j.logs...),
+		"total":   j.total, "skipped": j.skipped, "ok_count": j.okCount, "failed": j.failCount, "partial": j.partial,
 	}
 	if !j.finishedAt.IsZero() {
 		out["finished_at"] = j.finishedAt.Format(time.RFC3339)
@@ -833,39 +962,56 @@ var growthBatchJobs sync.Map
 
 // startGrowthBatchJob launches a multi-account manual batch in the background.
 // work runs for each entry and returns the per-account result row + success.
-func startGrowthBatchJob(kind string, entries []hostauth.HostAuthEntry, work func(e hostauth.HostAuthEntry) (map[string]any, bool)) *growthBatchJob {
-	job := &growthBatchJob{
-		batchID:   fmt.Sprintf("growth-batch-%s-%d", kind, time.Now().UnixNano()),
-		kind:      kind,
-		running:   true,
-		startedAt: time.Now(),
-		results:   []map[string]any{},
-		logs:      []string{},
-	}
+func startGrowthBatchJob(kind string, entries []hostauth.HostAuthEntry, work func(context.Context, hostauth.HostAuthEntry, *core.Account) (map[string]any, bool)) *growthBatchJob {
+	job := &growthBatchJob{batchID: "growth-batch-" + kind + "-" + wb_cn.GrowthClientToken(), kind: kind, running: true, startedAt: time.Now(), total: len(entries)}
 	growthBatchJobs.Store(job.batchID, job)
-	go func() {
+	if !workers.launch(func(ctx context.Context) {
+		var failure string
 		defer func() {
 			if r := recover(); r != nil {
-				job.finish(fmt.Sprintf("panic: %v", r))
+				failure = fmt.Sprintf("panic: %v", r)
 			}
+			job.finish(failure)
+			pruneGrowthJobs(&growthBatchJobs, time.Now(), growthJobTTL, growthJobCap)
 		}()
 		for _, e := range entries {
-			acc, aerr := internal.AccountFromEntry(e)
-			if aerr != nil || acc == nil || acc.Provider != core.ProviderWBCN {
+			if ctx.Err() != nil {
+				failure = ctx.Err().Error()
+				return
+			}
+			acc, err := internal.AccountFromEntry(e)
+			if errors.Is(err, internal.ErrNoProvider) || (err == nil && acc != nil && acc.Provider != core.ProviderWBCN) {
+				job.addResult(map[string]any{"auth_index": e.AuthIndex, "ok": false, "status": "skipped", "skipped": true, "msg": "非国区账号，已跳过"}, false)
 				continue
 			}
-			if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
-				acc = fresh
+			if err != nil || acc == nil {
+				job.addResult(map[string]any{"auth_index": e.AuthIndex, "ok": false, "error": "account unavailable"}, false)
+				continue
 			}
-			row, ok := work(e)
+			acc = internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex)
+			if ctx.Err() != nil {
+				failure = ctx.Err().Error()
+				return
+			}
+			row, ok := work(ctx, e, acc)
 			if row == nil {
 				row = map[string]any{"auth_index": e.AuthIndex, "ok": false, "error": "no result"}
+				ok = false
 			}
 			job.addResult(row, ok)
 		}
-		job.finish("")
-	}()
+	}) {
+		growthBatchJobs.CompareAndDelete(job.batchID, job)
+		return nil
+	}
 	return job
+}
+
+func batchStarted(job *growthBatchJob) internal.ManagementResponse {
+	if job == nil {
+		return internal.JSONResp(http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "activity workers stopped"})
+	}
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "async": true, "batch_id": job.batchID, "run_state": "running", "total": job.total, "results": []map[string]any{}})
 }
 
 // HandleGrowthBatchStatus implements GET /plugins/growth/batch/status.
@@ -874,6 +1020,7 @@ func HandleGrowthBatchStatus(batchID string) internal.ManagementResponse {
 	if batchID == "" {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"error": "batch_id is required"})
 	}
+	pruneGrowthJobs(&growthBatchJobs, time.Now(), growthJobTTL, growthJobCap)
 	value, ok := growthBatchJobs.Load(batchID)
 	if !ok {
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "running": false, "found": false, "run_state": "unknown"})
@@ -883,10 +1030,14 @@ func HandleGrowthBatchStatus(batchID string) internal.ManagementResponse {
 	snap["found"] = true
 	if snap["running"] == true {
 		snap["run_state"] = "running"
-	} else if snap["error"] != nil {
-		snap["run_state"] = "failed"
 	} else if snap["partial"] == true {
 		snap["run_state"] = "partial"
+	} else if snap["error"] != nil || snap["failed"].(int) > 0 {
+		snap["run_state"] = "failed"
+	} else if snap["ok_count"] == 0 && snap["skipped"].(int) > 0 {
+		snap["run_state"] = "skipped"
+	} else if snap["ok_count"] == 0 {
+		snap["run_state"] = "failed"
 	} else {
 		snap["run_state"] = "succeeded"
 	}
@@ -910,7 +1061,7 @@ func HandleGrowthTaskRun(body []byte) internal.ManagementResponse {
 		if err != nil {
 			return internal.JSONResp(http.StatusNotFound, map[string]any{"error": err.Error()})
 		}
-		job := &growthRunJob{running: true, startedAt: time.Now(), runID: fmt.Sprintf("growth-%d", time.Now().UnixNano())}
+		job := &growthRunJob{running: true, startedAt: time.Now(), runID: "growth-" + wb_cn.GrowthClientToken()}
 		for {
 			existing, loaded := growthRunJobs.LoadOrStore(e.AuthIndex, job)
 			if !loaded {
@@ -924,16 +1075,26 @@ func HandleGrowthTaskRun(body []byte) internal.ManagementResponse {
 				break
 			}
 		}
-		go func() {
-			res := runGrowthTaskAutomationDetailed(acc, claim)
+		if !workers.launch(func(ctx context.Context) {
+			res := &growthTaskRunResult{}
 			var errRun error
+			defer func() {
+				if r := recover(); r != nil {
+					errRun = fmt.Errorf("panic: %v", r)
+				}
+				job.finish(res, errRun)
+				pruneGrowthJobs(&growthRunJobs, time.Now(), growthJobTTL, growthJobCap)
+			}()
+			res = runGrowthTaskAutomationDetailed(ctx, acc, claim)
 			if res.Failed > 0 {
 				errRun = fmt.Errorf("%d growth task step(s) failed", res.Failed)
 			}
-			job.finish(res, errRun)
 			internal.Info.Invalidate(acc)
 			invalidateGrowthCache(e.AuthIndex)
-		}()
+		}) {
+			growthRunJobs.CompareAndDelete(e.AuthIndex, job)
+			return internal.JSONResp(http.StatusServiceUnavailable, map[string]any{"error": "activity workers stopped"})
+		}
 		return internal.JSONResp(http.StatusOK, map[string]any{
 			"ok": true, "async": true, "run_id": job.runID, "run_state": "running",
 			"results": []map[string]any{{"auth_index": e.AuthIndex, "ok": true, "logs": []string{"已触发，后台执行中"}}},
@@ -945,15 +1106,8 @@ func HandleGrowthTaskRun(body []byte) internal.ManagementResponse {
 			return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": lerr.Error()})
 		}
 		entries := manualGrowthEntries(files, req.AuthIndex)
-		job := startGrowthBatchJob("tasks", entries, func(e hostauth.HostAuthEntry) (map[string]any, bool) {
-			acc, aerr := internal.AccountFromEntry(e)
-			if aerr != nil || acc == nil || acc.Provider != core.ProviderWBCN {
-				return map[string]any{"auth_index": e.AuthIndex, "ok": false, "error": "not a CN account"}, false
-			}
-			if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
-				acc = fresh
-			}
-			res := runGrowthTaskAutomationDetailed(acc, claim)
+		job := startGrowthBatchJob("tasks", entries, func(ctx context.Context, e hostauth.HostAuthEntry, acc *core.Account) (map[string]any, bool) {
+			res := runGrowthTaskAutomationDetailed(ctx, acc, claim)
 			ok := res.Failed == 0
 			row := map[string]any{
 				"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": ok,
@@ -966,10 +1120,7 @@ func HandleGrowthTaskRun(body []byte) internal.ManagementResponse {
 			invalidateGrowthCache(e.AuthIndex)
 			return row, ok
 		})
-		return internal.JSONResp(http.StatusOK, map[string]any{
-			"ok": true, "async": true, "batch_id": job.batchID, "run_state": "running",
-			"results": []map[string]any{},
-		})
+		return batchStarted(job)
 	}
 	files, err := hostauth.ListAuthFiles()
 	if err != nil {
@@ -985,7 +1136,7 @@ func HandleGrowthTaskRun(body []byte) internal.ManagementResponse {
 		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
 			acc = fresh
 		}
-		res := runGrowthTaskAutomationDetailed(acc, claim)
+		res := runGrowthTaskAutomationDetailed(context.Background(), acc, claim)
 		row := map[string]any{
 			"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": res.Failed == 0,
 			"logs": res.Logs, "credit_added": res.Earned, "partial": res.Partial, "failed": res.Failed,
@@ -1018,6 +1169,7 @@ func HandleGrowthTaskRunStatusWithRunID(authIndex, wantRunID string) internal.Ma
 	if authIndex == "" {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"error": "auth_index is required"})
 	}
+	pruneGrowthJobs(&growthRunJobs, time.Now(), growthJobTTL, growthJobCap)
 	value, ok := growthRunJobs.Load(authIndex)
 	if !ok {
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "running": false, "run_state": "unknown", "found": false})
@@ -1031,7 +1183,9 @@ func HandleGrowthTaskRunStatusWithRunID(authIndex, wantRunID string) internal.Ma
 	snap["auth_index"] = authIndex
 	if snap["running"] == true {
 		snap["run_state"] = "running"
-	} else if snap["error"] != nil {
+	} else if snap["partial"] == true {
+		snap["run_state"] = "partial"
+	} else if snap["error"] != nil || snap["failed"].(int) > 0 {
 		snap["run_state"] = "failed"
 	} else {
 		snap["run_state"] = "succeeded"
@@ -1053,12 +1207,14 @@ func HandleGrowthTaskClaim(body []byte) internal.ManagementResponse {
 	if err != nil {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"error": err.Error()})
 	}
+	release, _ := lockTask(context.Background(), acc.UID)
+	defer release()
 	taskCode := strings.TrimSpace(req.TaskCode)
 	// Pre-check the current task state before spending a claim call. This is a
 	// best-effort guard: if the list call fails we still attempt the claim so a
 	// transient list error cannot block a valid reward.
 	if listSpec, lerr := (wb_cn.Core{}).GrowthListTasksSpec(acc); lerr == nil {
-		if listData, lerr2 := growthDoBounded(listSpec, growthActionTimeout); lerr2 == nil {
+		if listData, lerr2 := growthDoBounded(context.Background(), listSpec, growthActionTimeout); lerr2 == nil {
 			for _, t := range wb_cn.ParseGrowthTasks(listData) {
 				if t.TaskCode != taskCode {
 					continue
@@ -1075,7 +1231,7 @@ func HandleGrowthTaskClaim(body []byte) internal.ManagementResponse {
 		}
 	}
 	spec, _ := (wb_cn.Core{}).GrowthClaimSpec(acc, taskCode)
-	data, cerr := growthDoBounded(spec, growthActionTimeout)
+	data, cerr := growthDoBounded(context.Background(), spec, growthActionTimeout)
 	if cerr != nil {
 		return internal.JSONResp(http.StatusBadGateway, map[string]any{"error": shared.Truncate(cerr.Error(), 200)})
 	}
@@ -1126,15 +1282,8 @@ func HandleGrowthTravel(body []byte) internal.ManagementResponse {
 	}
 	if req.Async {
 		entries := manualGrowthEntries(files, req.AuthIndex)
-		job := startGrowthBatchJob("travel", entries, func(e hostauth.HostAuthEntry) (map[string]any, bool) {
-			acc, aerr := internal.AccountFromEntry(e)
-			if aerr != nil || acc == nil || acc.Provider != core.ProviderWBCN {
-				return map[string]any{"auth_index": e.AuthIndex, "ok": false, "error": "not a CN account"}, false
-			}
-			if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
-				acc = fresh
-			}
-			msg, errRun := runAutoTravel(acc, e.AuthIndex)
+		job := startGrowthBatchJob("travel", entries, func(ctx context.Context, e hostauth.HostAuthEntry, acc *core.Account) (map[string]any, bool) {
+			msg, errRun := runAutoTravel(ctx, acc, e.AuthIndex)
 			row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "msg": msg}
 			if errRun != nil {
 				row["error"] = shared.Truncate(errRun.Error(), 160)
@@ -1144,7 +1293,7 @@ func HandleGrowthTravel(body []byte) internal.ManagementResponse {
 			}
 			return row, errRun == nil
 		})
-		return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "async": true, "batch_id": job.batchID, "run_state": "running", "results": []map[string]any{}})
+		return batchStarted(job)
 	}
 	results := []map[string]any{}
 	for _, e := range manualGrowthEntries(files, req.AuthIndex) {
@@ -1155,7 +1304,7 @@ func HandleGrowthTravel(body []byte) internal.ManagementResponse {
 		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
 			acc = fresh
 		}
-		msg, errRun := runAutoTravel(acc, e.AuthIndex)
+		msg, errRun := runAutoTravel(context.Background(), acc, e.AuthIndex)
 		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "msg": msg}
 		if errRun != nil {
 			row["error"] = shared.Truncate(errRun.Error(), 160)
@@ -1172,10 +1321,10 @@ func HandleGrowthTravel(body []byte) internal.ManagementResponse {
 // authIndex is the cache key used by runTravelAutoTick to re-resolve the account
 // (FindAccountEntry expects an auth_index, NOT a uid — a key mismatch here would
 // silently break the auto-travel loop).
-func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
+func runAutoTravel(ctx context.Context, acc *core.Account, authIndex string) (string, error) {
 	c := wb_cn.Core{}
 	spec, _ := c.GrowthTravelStatusSpec(acc)
-	data, err := growthDoBounded(spec, growthActionTimeout)
+	data, err := growthDoBounded(ctx, spec, growthActionTimeout)
 	if err != nil {
 		return "", err
 	}
@@ -1191,7 +1340,7 @@ func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
 	switch {
 	case st.State == "idle" && !st.DailyLimitReached:
 		dspec, _ := c.GrowthTravelDepartSpec(acc, 4)
-		ddata, derr := growthDoBounded(dspec, growthActionTimeout)
+		ddata, derr := growthDoBounded(ctx, dspec, growthActionTimeout)
 		if derr != nil {
 			return "", derr
 		}
@@ -1204,7 +1353,7 @@ func runAutoTravel(acc *core.Account, authIndex string) (string, error) {
 		return "猫猫可旅行，已自动出发", nil
 	case st.State == "arrived" && st.RecordID != 0:
 		cspec, _ := c.GrowthTravelClaimSpec(acc, st.RecordID)
-		cdata, cerr := growthDoBounded(cspec, growthActionTimeout)
+		cdata, cerr := growthDoBounded(ctx, cspec, growthActionTimeout)
 		if cerr != nil {
 			return "", cerr
 		}
@@ -1318,7 +1467,7 @@ func loadTravelState(authIndex string) (wb_cn.TravelView, int64, bool) {
 // The clock offset is measured HERE, at response time, and banked into the
 // cached view. Consumers therefore never re-measure it: local_now - server_now
 // stays pinned to the moment the payload arrived.
-func refreshTravelState(acc *core.Account, authIndex string) {
+func refreshTravelState(ctx context.Context, acc *core.Account, authIndex string) {
 	c := wb_cn.Core{}
 	spec, err := c.GrowthTravelStatusSpec(acc)
 	if err != nil {
@@ -1327,7 +1476,7 @@ func refreshTravelState(acc *core.Account, authIndex string) {
 	if spec.Timeout <= 0 || spec.Timeout > growthSpecTimeout {
 		spec.Timeout = growthSpecTimeout
 	}
-	data, err := internal.GrowthDo(spec)
+	data, err := growthDo(ctx, spec)
 	if err != nil {
 		return
 	}
@@ -1353,7 +1502,7 @@ func refreshTravelStateAsync(acc *core.Account, authIndex string) {
 	}
 	travelRefreshInflight[authIndex] = true
 	travelRefreshMu.Unlock()
-	go func() {
+	if !workers.launch(func(ctx context.Context) {
 		defer func() {
 			travelRefreshMu.Lock()
 			delete(travelRefreshInflight, authIndex)
@@ -1362,8 +1511,12 @@ func refreshTravelStateAsync(acc *core.Account, authIndex string) {
 				shared.Log("error", "travel refresh panic", map[string]any{"auth": authIndex, "panic": fmt.Sprintf("%v", r)})
 			}
 		}()
-		refreshTravelState(acc, authIndex)
-	}()
+		refreshTravelState(ctx, acc, authIndex)
+	}) {
+		travelRefreshMu.Lock()
+		delete(travelRefreshInflight, authIndex)
+		travelRefreshMu.Unlock()
+	}
 }
 
 // travelStateCachedAt returns the capture time of the cached travel view.
@@ -1460,15 +1613,8 @@ func HandleGrowthStreak(body []byte) internal.ManagementResponse {
 	}
 	if req.Async {
 		entries := manualGrowthEntries(files, req.AuthIndex)
-		job := startGrowthBatchJob("streak", entries, func(e hostauth.HostAuthEntry) (map[string]any, bool) {
-			acc, aerr := internal.AccountFromEntry(e)
-			if aerr != nil || acc == nil || acc.Provider != core.ProviderWBCN {
-				return map[string]any{"auth_index": e.AuthIndex, "ok": false, "error": "not a CN account"}, false
-			}
-			if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
-				acc = fresh
-			}
-			msg, errRun := runAutoStreakLottery(acc)
+		job := startGrowthBatchJob("streak", entries, func(ctx context.Context, e hostauth.HostAuthEntry, acc *core.Account) (map[string]any, bool) {
+			msg, errRun := runAutoStreakLottery(ctx, acc)
 			row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "msg": msg}
 			if errRun != nil {
 				row["error"] = shared.Truncate(errRun.Error(), 160)
@@ -1478,7 +1624,7 @@ func HandleGrowthStreak(body []byte) internal.ManagementResponse {
 			}
 			return row, errRun == nil
 		})
-		return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "async": true, "batch_id": job.batchID, "run_state": "running", "results": []map[string]any{}})
+		return batchStarted(job)
 	}
 	results := []map[string]any{}
 	for _, e := range manualGrowthEntries(files, req.AuthIndex) {
@@ -1489,7 +1635,7 @@ func HandleGrowthStreak(body []byte) internal.ManagementResponse {
 		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
 			acc = fresh
 		}
-		msg, errRun := runAutoStreakLottery(acc)
+		msg, errRun := runAutoStreakLottery(context.Background(), acc)
 		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "msg": msg}
 		if errRun != nil {
 			row["error"] = shared.Truncate(errRun.Error(), 160)
@@ -1503,13 +1649,13 @@ func HandleGrowthStreak(body []byte) internal.ManagementResponse {
 }
 
 // runAutoStreakLottery: redeem unlocked tiers, then spend lottery chances.
-func runAutoStreakLottery(acc *core.Account) (string, error) {
+func runAutoStreakLottery(ctx context.Context, acc *core.Account) (string, error) {
 	c := wb_cn.Core{}
 	parts := []string{}
 	var firstErr error
 	succeeded := 0
 	sspec, _ := c.GrowthStreakSpec(acc)
-	if data, err := growthDoBounded(sspec, growthActionTimeout); err == nil {
+	if data, err := growthDoBounded(ctx, sspec, growthActionTimeout); err == nil {
 		var s wb_cn.GrowthStreakFull
 		if json.Unmarshal(data, &s) == nil {
 			tiers := []struct{ id, status string }{
@@ -1522,7 +1668,7 @@ func runAutoStreakLottery(acc *core.Account) (string, error) {
 					continue
 				}
 				rspec, _ := c.GrowthRedeemSpec(acc, t.id)
-				if _, rerr := growthDoBounded(rspec, growthActionTimeout); rerr != nil {
+				if _, rerr := growthDoBounded(ctx, rspec, growthActionTimeout); rerr != nil {
 					if strings.Contains(rerr.Error(), "不足") {
 						continue // tier not unlocked — normal skip
 					}
@@ -1541,7 +1687,7 @@ func runAutoStreakLottery(acc *core.Account) (string, error) {
 	}
 	// lottery draws — cap the loop so a bogus/oversized upstream "chances" value
 	// can never spin an unbounded number of draw requests.
-	chances, _ := fetchLotteryChances(acc)
+	chances, _ := fetchLotteryChances(ctx, acc)
 	const maxLotteryDraws = 50
 	if chances > maxLotteryDraws {
 		chances = maxLotteryDraws
@@ -1549,7 +1695,7 @@ func runAutoStreakLottery(acc *core.Account) (string, error) {
 	drawn := 0
 	for i := 0; i < chances; i++ {
 		dspec, _ := c.GrowthLotteryDrawSpec(acc)
-		if _, derr := growthDoBounded(dspec, growthActionTimeout); derr != nil {
+		if _, derr := growthDoBounded(ctx, dspec, growthActionTimeout); derr != nil {
 			if firstErr == nil {
 				firstErr = derr
 			}
@@ -1562,8 +1708,11 @@ func runAutoStreakLottery(acc *core.Account) (string, error) {
 		succeeded++
 		parts = append(parts, fmt.Sprintf("抽奖 %d 次", drawn))
 	}
+	if len(parts) == 0 && firstErr != nil {
+		return "", firstErr
+	}
 	if len(parts) == 0 {
-		return "连登/抽奖无需操作", nil
+		return "连登/抽奖无需操作", ctx.Err()
 	}
 	msg := strings.Join(parts, "；")
 	if firstErr != nil && succeeded == 0 {
@@ -1588,7 +1737,7 @@ func HandleGrowthBuddy(body []byte) internal.ManagementResponse {
 	if err != nil {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"error": err.Error()})
 	}
-	affordable, _, maxOpen, qerr := fetchBuddyQuota(acc)
+	affordable, _, maxOpen, qerr := fetchBuddyQuota(context.Background(), acc)
 	if qerr != nil {
 		return internal.JSONResp(http.StatusBadGateway, map[string]any{"error": shared.Truncate(qerr.Error(), 200)})
 	}
@@ -1600,7 +1749,7 @@ func HandleGrowthBuddy(body []byte) internal.ManagementResponse {
 		count = maxOpen
 	}
 	spec, _ := (wb_cn.Core{}).GrowthBuddyOpenSpec(acc, count)
-	data, oerr := growthDoBounded(spec, growthActionTimeout)
+	data, oerr := growthDoBounded(context.Background(), spec, growthActionTimeout)
 	if oerr != nil {
 		return internal.JSONResp(http.StatusBadGateway, map[string]any{"error": shared.Truncate(oerr.Error(), 200)})
 	}
@@ -1660,9 +1809,6 @@ func HandleDailyBonus(body []byte) internal.ManagementResponse {
 		if aerr != nil || acc == nil {
 			continue
 		}
-		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
-			acc = fresh
-		}
 		if wantRegion != "" && internal.ProviderRegion(acc.Provider) != wantRegion {
 			continue
 		}
@@ -1670,12 +1816,13 @@ func HandleDailyBonus(body []byte) internal.ManagementResponse {
 		if acc.Provider != core.ProviderWBCN {
 			continue
 		}
-		errRun := cnDailyActivity(acc, e.AuthIndex)
-		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "status": "ok"}
+		status, errRun := manualDailyActivity(acc, e.AuthIndex)
+		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "status": status}
 		if errRun != nil {
-			row["status"] = "failed"
 			row["error"] = shared.Truncate(errRun.Error(), 160)
 			failed++
+		} else if status == "already" {
+			already++
 		} else {
 			internal.Info.Invalidate(acc)
 			invalidateGrowthCache(e.AuthIndex)
@@ -1688,45 +1835,20 @@ func HandleDailyBonus(body []byte) internal.ManagementResponse {
 	})
 }
 
-// cnDailyActivity runs the CN daily-activity flow: ONE real model request on
-// the cheapest model (the desktop client's chat carries the growthEvent that
-// lights the consecutive-login streak), followed by the client's /v2/report
-// telemetry. A bare report without a model request does NOT count as activity
-// upstream, which is why accounts whose schedule skipped this action stayed at
-// 0 streak days.
 func cnDailyActivity(acc *core.Account, authIndex string) error {
-	if err := cnDailyActivityChat(acc, authIndex); err != nil {
-		return err
-	}
-	// The chat is the activity evidence; the report mirrors the desktop
-	// telemetry. A report failure after a successful chat is still surfaced so
-	// the operator knows the verification call did not land.
-	if rerr := reportActivity(acc); rerr != nil {
-		return fmt.Errorf("daily report: %w", rerr)
-	}
-	return nil
-}
-
-// cnDailyActivityChat performs ONLY the model chat step of the CN daily
-// activity. It is separated so the auto-claim chain can persist the chat
-// sub-step and retry a failed report without replaying a successful chat.
-func cnDailyActivityChat(acc *core.Account, authIndex string) error {
-	_, err := cnDailyActivityChatOutcome(acc, authIndex)
+	_, err := manualDailyActivity(acc, authIndex)
 	return err
 }
 
 // cnDailyActivityChatOutcome reports whether the chat was definitely not sent
 // or completed, versus sent-but-unknown (timeout, aborted stream, incomplete
 // protocol). The caller must not auto-retry an unknown outcome.
-func cnDailyActivityChatOutcome(acc *core.Account, authIndex string) (unknown bool, err error) {
+func cnDailyActivityChatOutcome(ctx context.Context, acc *core.Account) (unknown bool, err error) {
 	if acc == nil {
 		return false, fmt.Errorf("nil account")
 	}
-	if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, authIndex); fresh != nil {
-		acc = fresh
-	}
 	c := wb_cn.Core{}
-	mctx, mcancel := internal.ReqCtx()
+	mctx, mcancel := context.WithTimeout(ctx, 30*time.Second)
 	models, merr := internal.Info.GetModels(mctx, acc)
 	mcancel()
 	if merr != nil {
@@ -1748,57 +1870,44 @@ func cnDailyActivityChatOutcome(acc *core.Account, authIndex string) (unknown bo
 	if spec.Timeout <= 0 || spec.Timeout < 60*time.Second {
 		spec.Timeout = 60 * time.Second
 	}
-	cctx, ccancel := internal.ReqCtxFor(spec.Timeout)
+	cctx, ccancel := context.WithTimeout(ctx, spec.Timeout)
 	body, status, derr := internal.Eng.Do(cctx, *spec)
 	ccancel()
 	if derr != nil {
-		// A transport timeout/cancel after the request may have reached upstream
-		// is an UNKNOWN outcome; the caller must not auto-resend the chat.
-		if isTimeoutOrCanceled(derr) {
-			return true, fmt.Errorf("daily chat: %w", derr)
-		}
-		return false, fmt.Errorf("daily chat: %w", derr)
+		return true, fmt.Errorf("daily chat: %w", derr)
 	}
-	if status >= 400 {
-		// HTTP 5xx may be a gateway timeout after upstream processed the chat;
-		// 4xx is a definite rejection.
-		if status >= 500 {
-			return true, fmt.Errorf("daily chat http %d", status)
-		}
-		return false, fmt.Errorf("daily chat http %d", status)
+	return dailyChatResponse(body, status)
+}
+
+func dailyChatResponse(body []byte, status int) (bool, error) {
+	if status < 200 || status >= 300 {
+		return status < 400 || status >= 500 || status == 408, fmt.Errorf("daily chat http %d", status)
 	}
 	analysis := internal.AnalyzeChatResponse(body)
 	if err := internal.ChatResponseError(analysis); err != nil {
-		// Truncated/incomplete streams may have already counted as activity.
-		if strings.Contains(err.Error(), "stream") || strings.Contains(err.Error(), "no assistant content") {
-			return true, fmt.Errorf("daily chat: %w", err)
-		}
-		return false, fmt.Errorf("daily chat: %w", err)
+		// A 2xx without a confirmed completion is not proof that the paid
+		// request was rejected (including empty and truncated SSE streams).
+		return true, fmt.Errorf("daily chat: %w", err)
 	}
 	return false, nil
 }
 
-// isTimeoutOrCanceled reports whether an upstream error is an ambiguous
-// transport timeout/cancellation rather than a definite rejection.
-func isTimeoutOrCanceled(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded") ||
-		strings.Contains(msg, "context canceled") || strings.Contains(msg, "canceled") ||
-		strings.Contains(msg, "eof") || strings.Contains(msg, "connection reset")
-}
-
 // reportActivity posts one chat_request_send event to the billing domain.
-func reportActivity(acc *core.Account) error {
-	c := wb_cn.Core{}
-	spec, err := c.ReportActivitySpec(acc)
+func reportActivity(ctx context.Context, acc *core.Account) error {
+	spec, err := (wb_cn.Core{}).ReportActivitySpec(acc)
 	if err != nil {
 		return err
 	}
-	_, err = internal.GrowthDoRaw(spec)
-	return err
+	data, err := growthRaw(ctx, spec)
+	if err != nil {
+		return err
+	}
+	// The report endpoint may return HTTP 204 or a business envelope.
+	var env wb_cn.GrowthAPIEnvelope
+	if json.Unmarshal(data, &env) == nil && env.Code != 0 {
+		return &wb_cn.GrowthBizError{Code: env.Code, Msg: env.Msg}
+	}
+	return nil
 }
 
 // resolveGrowthAccount returns the CN account for authIndex ("all"/"" -> first CN).
