@@ -46,8 +46,10 @@ func loginHeaders() map[string]string {
 }
 
 // StartOAuth posts /v2/plugin/auth/state and returns the authorize URL.
+// platform=workbuddy-ai matches the desktop login flow (INTL capture,
+// 2026-12-26: https://www.workbuddy.ai/login?platform=workbuddy-ai&state=...).
 func (Core) StartOAuth(metadata map[string]any) (*core.OAuthStart, error) {
-	platform := "CLI"
+	platform := "workbuddy-ai"
 	if metadata != nil {
 		if p, ok := metadata["platform"].(string); ok && strings.TrimSpace(p) != "" {
 			platform = p
@@ -179,7 +181,7 @@ func (Core) PollOAuth(state string, metadata map[string]any) (*core.OAuthResult,
 		}
 	}
 	t := credTokens{AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken, ExpiresAt: tok.ExpiresAt,
-		Domain: firstNonEmpty(tok.Domain, realmDomain), Platform: "CLI"}
+		Domain: firstNonEmpty(tok.Domain, realmDomain), Platform: "workbuddy-ai"}
 	doc := map[string]any{"type": "workbuddy", "provider": "workbuddy",
 		"auth": t, "account": map[string]any{"uid": uid, "nickname": nickname}}
 	rawDoc, _ := json.Marshal(doc)
