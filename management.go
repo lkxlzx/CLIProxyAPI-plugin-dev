@@ -51,6 +51,7 @@ func managementRegistrationEnvelope() ([]byte, error) {
 		{Method: http.MethodPost, Path: "/plugins/oauth/start", Description: "Start OAuth login."},
 		{Method: http.MethodPost, Path: "/plugins/oauth/poll", Description: "Poll OAuth login."},
 		{Method: http.MethodGet, Path: "/plugins/accounts", Description: "List accounts."},
+		{Method: http.MethodGet, Path: "/plugins/accounts/changes", Description: "Account membership changes."},
 		{Method: http.MethodGet, Path: "/plugins/accounts/status", Description: "Account status."},
 		{Method: http.MethodGet, Path: "/plugins/accounts/credits", Description: "Account credits."},
 		{Method: http.MethodPost, Path: "/plugins/accounts/product", Description: "Set product."},
@@ -165,6 +166,8 @@ func dispatchManagement(method, path string, req internal.ManagementRequest) int
 		return oauth.HandleOAuthPoll(req.Body)
 	case method == http.MethodGet && path == "/plugins/accounts":
 		return account.HandleAccountsList()
+	case method == http.MethodGet && path == "/plugins/accounts/changes":
+		return account.HandleAccountChanges(req.Query)
 	case method == http.MethodGet && path == "/plugins/accounts/status":
 		return health.HandleAccountsStatus()
 	case method == http.MethodGet && path == "/plugins/accounts/credits":

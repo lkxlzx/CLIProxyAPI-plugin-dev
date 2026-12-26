@@ -439,81 +439,354 @@ const runSyncAudit = async () => {
   }
 };
 
-// 12) OAuth 授权成功（手动提交回调路径）：弹窗内必须立即显示成功状态并自动
-//     关闭，且不能被慢速的 /accounts 或 /models 刷新阻塞（曾经 toast 已弹出
-//     但弹窗仍停在“正在用回调 code 换取凭证...”）。
-const runOAuthSuccessAudit = async () => {
-  const origFetch = vm.runInContext('managementFetch', sandbox);
-  const origHydrate = vm.runInContext('hydrateFromManagement', sandbox);
-  const origHydrateModels = vm.runInContext('hydrateModelCatalog', sandbox);
-  try {
-    sandbox.window.__caOauthState = 'state-1';
-    const cbInput = document.getElementById('callbackUrlInput');
-    cbInput.value = 'http://127.0.0.1:8788/oauth/callback?code=abc&state=state-1';
-    const modalMask = document.getElementById('modalMask');
-    modalMask.classList.add('open');
-    const loginStatus = document.getElementById('oauthLoginStatus');
-    loginStatus.textContent = '正在用回调 code 换取凭证...';
-    // 模拟 /accounts 与 /models 刷新长期不返回：弹窗仍须立即给出成功提示并关闭
-    vm.runInContext('hydrateFromManagement = () => new Promise(() => {}); hydrateModelCatalog = () => new Promise(() => {});', sandbox);
-    vm.runInContext('managementFetch = async () => ({ ok: true, json: async () => ({ status: "success", saved: true }) })', sandbox);
-    await vm.runInContext('submitManualCallback("codearts")', sandbox);
-    const statusText = loginStatus.textContent;
-    if (!String(statusText).includes('登录成功')) { fail('OAuth 成功状态未写入弹窗: ' + statusText); return; }
-    if (modalMask.classList.contains('open')) { fail('OAuth 成功后弹窗未自动关闭'); return; }
-    pass('OAuth 成功提示并自动关闭（不被慢刷新阻塞）');
-  } catch (e) {
-    fail('OAuth 成功关闭回归检查: ' + e.message);
-  } finally {
-    vm.runInContext('managementFetch = __origFetch', Object.assign(sandbox, { __origFetch: origFetch }));
-    vm.runInContext('hydrateFromManagement = __origHydrate', Object.assign(sandbox, { __origHydrate: origHydrate }));
-    vm.runInContext('hydrateModelCatalog = __origHydrateModels', Object.assign(sandbox, { __origHydrateModels: origHydrateModels }));
-  }
-};
-
-// 13) OAuth 成功后的列表确认必须带重试：宿主首次 /accounts 可能仍返回旧集合
-//     （保存/重载竞态），只拉一次会让新凭证一直不显示，直到用户手动点刷新。
-const runOAuthListedAudit = async () => {
-  const origHydrate = vm.runInContext('hydrateFromManagement', sandbox);
-  const origHydrateModels = vm.runInContext('hydrateModelCatalog', sandbox);
-  try {
-    // 首次 hydrate 返回旧列表，第 3 次才带上新凭证；断言会持续重试直到出现。
-    vm.runInContext(`
-      __oauthAudit = { calls: 0 };
-      accounts.splice(0, accounts.length, { id: "old1", region: "cn", credits: { remain: 1, used: 0, size: 1, percent: 100, updated: "", packages: [] }, plan: { name: "免费版" }, checkin: { supported: true }, tokenQuota: {}, modelUsage: [], creditHistory: [], autoClaim: { enabled: false, time: "09:00", intervalSeconds: 1, actions: "" }, ui: {} });
-      hydrateFromManagement = async () => {
-        __oauthAudit.calls += 1;
-        if (__oauthAudit.calls >= 3 && !accounts.some((a) => a.id === "new1")) {
-          accounts.push({ id: "new1", authId: "workbuddy-cn-new.json", region: "cn", credits: { remain: 1, used: 0, size: 1, percent: 100, updated: "", packages: [] }, plan: { name: "免费版" }, checkin: { supported: true }, tokenQuota: {}, modelUsage: [], creditHistory: [], autoClaim: { enabled: false, time: "09:00", intervalSeconds: 1, actions: "" }, ui: {} });
-        }
-        return true;
+// 12) Isolate the real page from earlier tests' renderer stubs. Only the HTTP,
+// DOM and timer boundaries are simulated; no test writes into accounts.
+const assert = require('node:assert/strict');
+const turn = () => new Promise(resolve => setImmediate(resolve));
+function deferred() {
+  let resolve;
+  const promise = new Promise(r => { resolve = r; });
+  return { promise, resolve };
+}
+function panel(handler) {
+  const nodes = new Map(), calls = [];
+  const el = id => {
+    if (!nodes.has(id)) nodes.set(id, mkEl());
+    return nodes.get(id);
+  };
+  const ctx = vm.createContext({ ...sandbox, URL, Date: class extends Date {}, window: { ...window },
+    document: { ...document, getElementById: el },
+    __http: async (url, init) => {
+      const route = url.split('/plugins/')[1].split('/').slice(1).join('/').split('?')[0];
+      calls.push({ route, url, init });
+      const data = await handler(route, url, init);
+      return { ok: true, json: async () => data || {} };
+    }
+  });
+  const run = text => vm.runInContext(text, ctx);
+  run(script.slice(0, script.indexOf('const previewParams =')));
+  run('managementFetch = __http');
+  return { run, el, calls, count: route => calls.filter(c => c.route === route).length };
+}
+const row = (n, region = 'cn') => ({ auth_index: 'idx-' + n, row_key: 'row-' + n,
+  auth_id: n + '.json', name: n + '.json', nickname: '账号-' + n, status: 'active', disabled: false,
+  region, provider: region === 'cn' ? 'workbuddy-cn' : region === 'intl' ? 'workbuddy' : 'codearts' });
+const version = (revision, instance_id = 'runtime-a') => ({ revision, instance_id });
+const saved = (account, revision) => ({ ...version(revision), account, saved: true, status: 'success' });
+async function runOAuthSuccessAudit() {
+  for (const manual of [false, true]) {
+    const gate = deferred(), old = Array.from({ length: 30 }, (_, i) => row(i + 1));
+    const added = row(31, manual ? 'codearts' : 'intl');
+    let slow = false;
+    const { run, el, count } = panel(async route => {
+      if (route === 'oauth/poll') return saved(added, 108);
+      if (slow) await gate.promise;
+      if (route === 'accounts') return { ...version(105), accounts: old, ui_summary: { account_count: 30 } };
+      if (route === 'accounts/status') return { ...version(105), items: old };
+      if (route === 'accounts/credits') return { items: [], ui_summary: { account_count: 30 } };
+      if (route === 'accounts/changes') return { ...version(105), changes: [] };
+    });
+    try {
+      run('state.sort = "default"; hydrateFromManagement()');
+      await turn();
+      assert.equal(run('accounts.length'), 30);
+      slow = true;
+      const pending = run('Promise.all([hydrateFromManagement(),syncAccountStatuses(),syncAccountCredits(),hydrateAutoClaim(),hydrateModelCatalog()])');
+      await turn();
+      for (const route of ['accounts','accounts/status','accounts/credits','growth/auto-claim','models']) assert.ok(count(route), route);
+      const before = count('accounts');
+      const mask = el('modalMask').classList;
+      mask.add('open');
+      const remove = mask.remove.bind(mask);
+      let atClose;
+      mask.remove = name => {
+        if (name === 'open') atClose = [run('accounts.length'), ...['sumAccounts','realmCountAll','accountsTabCount',manual ? 'sumCa' : 'sumIntl'].map(id => Number(el(id).textContent)),
+          ...['accountGrid','accountTableBody'].map(id => el(id).innerHTML.includes('账号-31'))];
+        remove(name);
       };
-      hydrateModelCatalog = async () => true;
-    `, sandbox);
-    await vm.runInContext('confirmOAuthAccountListed({ auth_index: "new1", auth_name: "workbuddy-cn-new.json" })', sandbox);
-    const calls = vm.runInContext('__oauthAudit.calls', sandbox);
-    const listed = vm.runInContext('accounts.some((a) => a.id === "new1")', sandbox);
-    if (!listed) { fail('OAuth 列表确认: 重试后新凭证仍未出现'); return; }
-    if (calls < 3) { fail('OAuth 列表确认: 未重试（calls=' + calls + '）'); return; }
-    // 首次命中时不得额外重试空转。
-    vm.runInContext(`
-      __oauthAudit.calls = 0;
-      accounts.push({ id: "new2", authId: "workbuddy-cn-new2.json", region: "cn", credits: { remain: 1, used: 0, size: 1, percent: 100, updated: "", packages: [] }, plan: { name: "免费版" }, checkin: { supported: true }, tokenQuota: {}, modelUsage: [], creditHistory: [], autoClaim: { enabled: false, time: "09:00", intervalSeconds: 1, actions: "" }, ui: {} });
-      hydrateFromManagement = async () => { __oauthAudit.calls += 1; return true; };
-    `, sandbox);
-    await vm.runInContext('confirmOAuthAccountListed({ auth_index: "new2" })', sandbox);
-    const oneCall = vm.runInContext('__oauthAudit.calls', sandbox);
-    if (oneCall !== 1) { fail('OAuth 列表确认: 已出现仍重复拉取（calls=' + oneCall + '）'); return; }
-    pass('OAuth 成功后新凭证未即时出现会重试拉取');
-  } catch (e) {
-    fail('OAuth 列表确认回归检查: ' + e.message);
-  } finally {
-    vm.runInContext('hydrateFromManagement = __origHydrate', Object.assign(sandbox, { __origHydrate: origHydrate }));
-    vm.runInContext('hydrateModelCatalog = __origHydrateModels', Object.assign(sandbox, { __origHydrateModels: origHydrateModels }));
+      el('callbackUrlInput').value = 'demo-code';
+      run('window.__caOauthState = "demo-state"');
+      const login = run(manual ? 'submitManualCallback("codearts")' : 'pollOAuthState("demo-state",oauthPollToken,"intl")');
+      await turn();
+      assert.equal(count('oauth/poll'), 1);
+      assert.deepEqual(atClose, [31,31,31,31,1,true,true], '关闭时实际状态 ' + JSON.stringify(atClose));
+      assert.match(el('oauthLoginStatus').textContent, /账号已加入/);
+      assert.equal(run('state.page'), 4);
+      assert.equal(count('accounts'), before);
+      gate.resolve();
+      await Promise.all([pending, login]);
+      await turn();
+      assert.equal(run('accounts.length'), 31);
+      assert.equal(Number(el('sumAccounts').textContent), 31);
+      assert.equal(count('accounts'), before);
+      pass('OAuth ' + (manual ? '手动' : '自动') + ' 30→31：慢请求未释放时已渲染，旧响应不回退');
+    } catch (e) { fail('OAuth ' + (manual ? '手动' : '自动') + ' 30→31: ' + e.message); }
+    finally { gate.resolve(); }
   }
-};
+}
 
-Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).then(() => runOAuthSuccessAudit()).then(() => runOAuthListedAudit()).finally(() => {
+// 13) Old servers have no receipt row. Exercise real reconciliation and retries.
+async function runOAuthListedAudit() {
+  let reads = 0;
+  const { run } = panel(route => {
+    if (route === 'accounts/status') return { items: [row(1)] };
+    if (route === 'accounts') return { accounts: ++reads < 3 ? [row(1)] : [row(1), row(2)] };
+  });
+  try {
+    await run('confirmOAuthAccountListed({auth_index:"idx-2"})');
+    assert.equal(reads, 3);
+    assert.equal(run('accounts.length'), 2);
+    await run('confirmOAuthAccountListed({auth_index:"idx-2"})');
+    assert.equal(reads, 4);
+    pass('旧后端 OAuth 有界重试，命中后停止');
+  } catch (e) { fail('OAuth 兼容确认: ' + e.message); }
+}
+
+const upsert = (revision, account) => ({ revision, op: 'upsert', account });
+const remove = (revision, n) => ({ revision, op: 'remove', row_key: 'row-' + n, auth_index: 'idx-' + n, auth_id: n + '.json' });
+const pendingRow = n => ({ ...row(n), auth_index: '', credential_state: 'pending_index' });
+async function check(name, test) {
+  try { await test(); pass(name); }
+  catch (e) { fail(name + ': ' + e.stack); }
+}
+async function runReceiptAudit() {
+  await check('跨版本回执、筛选定位、只读详情、正式索引接管和有序删除', async () => {
+    let changes = [], revision = 105;
+    const { run, el, count, calls } = panel(route => {
+      if (route === 'accounts/status') return { ...version(105), items: [] };
+      if (route === 'accounts') return { ...version(105), accounts: [row(1)] };
+      if (route === 'oauth/poll') return saved(pendingRow(4), 108);
+      if (route === 'accounts/changes') return { ...version(revision), changes };
+    });
+    await run('hydrateFromManagement()');
+    await run('state.search = "unmatched"; state.realm = "intl"; state.sort = "name"; pollOAuthState("s",oauthPollToken,"cn")');
+    assert.equal(run('accountSync.cursor'), 105);
+    assert.equal(run('state.search'), 'unmatched');
+    assert.equal(run('state.realm'), 'intl');
+    assert.equal(el('locateAccountBtn').hidden, false);
+    assert.match(el('locateAccountBtn').textContent, /CN/);
+    assert.match(el('accountListSub').textContent, /0 个/);
+    run('locateAccount()');
+    assert.equal(run('state.sort'), 'name');
+    assert.match(el('accountGrid').innerHTML, /account-highlight/);
+    const table = el('accountTableBody').innerHTML.split('data-id="row-4"')[1].split('</tr>')[0];
+    assert.match(table, /等待正式索引/);
+    assert.doesNotMatch(table, /data-toggle-account|免费版|0[.]00|data-product-switch/);
+    assert.doesNotMatch(el('accountGrid').innerHTML, /今日未签到/);
+    const before = calls.length;
+    await run('openAccountModal("row-4"); state.creditExpanded["row-4"] = true; Promise.all([refreshAccountDetail("row-4"),doTestAccount("row-4"),hydrateAccountUsage("row-4"),hydrateGrowthFor("row-4")])');
+    assert.equal(calls.length, before);
+    assert.match(el('accountModalBody').innerHTML, /4[.]json/);
+    assert.doesNotMatch(el('accountModalBody').innerHTML, /data-am-quota-save/);
+    changes = [upsert(106,row(2)),upsert(107,row(3)),upsert(108,pendingRow(4)),upsert(109,row(4))];
+    revision = 109;
+    await run('syncAccountChanges()');
+    assert.match(calls.find(c => c.route === 'accounts/changes').url, /since=105&instance_id=runtime-a/);
+    assert.equal(run('accounts.map(a=>a.id).sort().join()'), 'idx-1,idx-2,idx-3,idx-4');
+    assert.equal(run('state.accountModalId'), 'idx-4');
+    assert.equal(run('state.creditExpanded["idx-4"]'), true);
+    assert.match(el('accountModalBody').innerHTML, /data-am-quota-save/);
+    assert.ok(calls.some(c => c.url.includes('accounts/detail?auth_index=idx-4')));
+    changes = [remove(110,4), remove(111,2), upsert(112,row(2))];
+    revision = 112;
+    await run('syncAccountChanges()');
+    assert.equal(run('state.accountModalId'), '');
+    assert.equal(el('accountModalMask').classList.contains('open'), false);
+    await run('pollOAuthState("old",oauthPollToken,"cn")');
+    assert.equal(run('accounts.length'), 3);
+    assert.equal(run('accountSync.cursor'), 112);
+    assert.equal(count('accounts'), 1);
+  });
+
+  await check('导入批量回执、按唯一文件接管、跨 Provider 不合并', async () => {
+    const { run, count, el } = panel(route => {
+      if (route === 'accounts') return { ...version(1), accounts: [] };
+      if (route === 'import') return { imported: 3, receipts: [saved(pendingRow(1), 2), saved(row(2), 3),
+        saved({ ...row(3,'intl'), name: '1.json', auth_id: '1.json' }, 4)] };
+      if (route === 'accounts/changes') return { ...version(5), changes: [upsert(2,pendingRow(1)),upsert(3,row(2)),
+        upsert(4,{ ...row(3,'intl'), name: '1.json', auth_id: '1.json' }),upsert(5,{ ...row(1), row_key: 'official' })] };
+    });
+    await run('hydrateFromManagement()');
+    await run('importAccountsRaw("[]")');
+    assert.equal(Number(el('sumAccounts').textContent), 3);
+    await run('syncAccountChanges()');
+    assert.equal(run('accounts.map(a=>a.id).sort().join()'), 'idx-1,idx-2,idx-3');
+    assert.equal(count('accounts'), 1);
+  });
+}
+
+async function runStaleAudit() {
+  await check('重登保留富字段并拒绝旧详情、状态、积分和快照', async () => {
+    const gate = deferred();
+    const rich = { ...row(1), credits: { remain: 73, packages: [{name:'套餐'}] }, plan:{ name:'Pro',paid:true },
+      token_expires_at: 1900000000, priority: 8, note:'备注', credits_floor:5, proxy_url:'demo', ui:{ remain_percent:73 } };
+    let slow = false, details = 0;
+    const { run, el } = panel(async route => {
+      if (route === 'oauth/poll') return saved({ ...row(1), nickname:'重新登录' }, 8);
+      if (route === 'accounts/detail' && ++details > 1) return {};
+      if (slow) await gate.promise;
+      if (route === 'accounts') return { ...version(5), accounts:[rich] };
+      if (route === 'accounts/detail') return { account:{ ...row(1), credits:{ remain:0 } } };
+      if (route === 'accounts/status') return { ...version(5), items:[{...row(1),disabled:true}] };
+      if (route === 'accounts/credits') return { items:[{ auth_index:'idx-1',remain:0 }], ui_summary:{account_count:99,cn_count:99} };
+    });
+    await run('hydrateFromManagement()');
+    slow = true;
+    const pending = run('Promise.all([refreshAccountDetail("idx-1"),syncAccountStatuses(),syncAccountCredits(),hydrateFromManagement()])');
+    await run('pollOAuthState("demo",oauthPollToken,"cn")');
+    gate.resolve();
+    await pending;
+    await run('hydrateFromManagement()'); // even a later request can read a stale snapshot
+    const a = run('accounts[0]');
+    assert.equal(a.nickname,'重新登录');
+    assert.equal(a.disabled,false);
+    assert.equal(a.credits.remain,73);
+    assert.equal(a.credits.packages.length,1);
+    assert.equal(a.ui.remain_percent,73);
+    assert.equal(a.tokenExpiresAt,1900000000);
+    assert.equal(a.creditsFloor,5);
+    assert.equal(a.note,'备注');
+    assert.equal(a.proxy,'demo');
+    assert.equal(a.priority,8);
+    assert.equal(a.plan.paid,true);
+    await run('syncAccountCredits()');
+    assert.equal(Number(el('sumAccounts').textContent),1);
+    assert.equal(Number(el('sumCn').textContent),1);
+  });
+
+  await check('状态快照空索引不向业务接口发送文件名，pending_verify 正式索引可操作', async () => {
+    const gate = deferred();
+    const base = { ...pendingRow(1), row_key:'1.json' };
+    const formal = { ...base, auth_index:'idx-1', credential_state:'pending_verify' };
+    const { run, calls, el } = panel(async route => {
+      if (route === 'accounts/status') return { ...version(10), items:[base] };
+      if (route === 'accounts') { await gate.promise; return { ...version(10), accounts:[base] }; }
+      if (route === 'accounts/changes') return { ...version(11), changes:[upsert(11,formal)] };
+    });
+    const loading = run('hydrateFromManagement()');
+    await turn();
+    assert.equal(run('accounts[0].pendingIndex'),true);
+    await run('syncAccountStatuses()');
+    await run(`openAccountModal("1.json"); Promise.all([refreshAccountDetail("1.json"),doCheckin("1.json"),
+      doTestAccount("1.json"),doRenewAccount("1.json"),switchProduct("1.json","ide"),hydrateAccountUsage("1.json"),
+      exportAccountUsage("1.json"),hydrateGrowthFor("1.json"),pollGrowthRunStatus("1.json","demo")])`);
+    assert.equal(calls.some(c => c.url.includes('1.json') || String(c.init?.body).includes('1.json')),false);
+    await run('syncAccountChanges()');
+    gate.resolve();
+    await loading;
+    assert.equal(run('accounts.length'),1);
+    assert.equal(run('state.accountModalId'),'idx-1');
+    assert.match(el('accountTableBody').innerHTML,/data-toggle-account="idx-1"/);
+    assert.ok(calls.some(c => c.url.includes('accounts/detail?auth_index=idx-1')));
+  });
+
+  await check('同一文件拆分为多条正式账号，不按非唯一名称迁移临时详情', async () => {
+    let snapshot = { ...version(1), accounts: [pendingRow(1)] };
+    const { run } = panel(route => route === 'accounts' ? snapshot : {});
+    await run('hydrateFromManagement()');
+    run('openAccountModal("row-1")');
+    snapshot = { ...version(4), accounts: [2,3].map(n => ({ ...row(n), name:'1.json', auth_id:'1.json' })) };
+    await run('hydrateFromManagement()');
+    assert.equal(run('accounts.map(a=>a.id).sort().join()'), 'idx-2,idx-3');
+    assert.equal(run('state.accountModalId'), '');
+  });
+
+  await check('冷启动状态在途时先入列，无版本回执只在短期内保留', async () => {
+    const gate = deferred();
+    const { run, el, count } = panel(async route => {
+      if (route === 'accounts/status') { await gate.promise; return { items: [row(1)] }; }
+      if (route === 'oauth/poll') return { status:'success', saved:true, account:pendingRow(2) };
+      if (route === 'accounts') return { accounts: [row(1)] };
+    });
+    const initial = run('hydrateFromManagement()');
+    await run('pollOAuthState("demo",oauthPollToken,"cn")');
+    assert.equal(count('accounts'),0);
+    assert.match(el('accountGrid').innerHTML,/账号-2/);
+    gate.resolve();
+    await initial;
+    assert.equal(run('accounts.length'),2);
+    run('const now = Date.now(); Date.now = () => now + 11000');
+    await run('hydrateFromManagement()');
+    assert.equal(run('accounts.length'),1);
+    assert.equal(run('accountSync.pending.size'),0);
+  });
+
+  await check('同一实例更新全量快照后，旧详情不回写', async () => {
+    const gate = deferred();
+    let snapshot = { ...version(1), accounts:[row(1)] };
+    const { run } = panel(async route => {
+      if (route === 'accounts') return snapshot;
+      if (route === 'accounts/detail') { await gate.promise; return { account:row(1) }; }
+    });
+    await run('hydrateFromManagement()');
+    const slow = run('refreshAccountDetail("idx-1")');
+    snapshot = { ...version(2), accounts:[{...row(1), nickname:'新版'}] };
+    await run('hydrateFromManagement()');
+    gate.resolve();
+    await slow;
+    assert.equal(run('accounts[0].nickname'),'新版');
+  });
+
+  await check('增量历史断档、跨实例重置与旧实例迟到响应', async () => {
+    let snapshot = { ...version(5), accounts:[row(1)] };
+    let delta = { ...version(7), changes:[upsert(7,row(7))] };
+    let receipt = saved(row(3), 9);
+    const gate = deferred();
+    const { run, count } = panel(async route => {
+      if (route === 'accounts') return snapshot;
+      if (route === 'accounts/changes') return delta;
+      if (route === 'accounts/detail') { await gate.promise; return { account:row(1) }; }
+      if (route === 'oauth/poll') return receipt;
+    });
+    await run('hydrateFromManagement()');
+    snapshot = { ...version(8), accounts:[row(1),row(2)] };
+    await run('syncAccountChanges()');
+    assert.equal(run('accountSync.cursor'),8);
+    const old = run('refreshAccountDetail("idx-1")');
+    delta = { ...version(1,'runtime-b'), reset_required:true };
+    snapshot = { ...version(1,'runtime-b'), accounts:[{...row(1), nickname:'新实例'}] };
+    await run('syncAccountChanges()');
+    gate.resolve();
+    await old;
+    await run('pollOAuthState("demo",oauthPollToken,"cn")');
+    assert.equal(run('accountSync.instance'),'runtime-b');
+    assert.equal(run('accounts[0].nickname'),'新实例');
+    assert.equal(run('accounts.length'),1);
+    assert.equal(count('accounts'),3);
+  });
+
+  await check('自动领取挂起不占用快照单飞，未保存不入列，失效回调不关闭新弹窗', async () => {
+    const gate = deferred();
+    const { run, el, count } = panel(async route => {
+      if (route === 'growth/auto-claim') await gate.promise;
+      if (route === 'accounts/status') return { ...version(0), items:[row(1)] };
+      if (route === 'accounts') return { ...version(1), accounts:[row(1)] };
+      if (route === 'oauth/poll') {
+        if (count(route) === 1) return { ...saved(row(2),2), saved:false };
+        await gate.promise;
+        return saved(row(2),2);
+      }
+    });
+    let finished = false;
+    run('hydrateFromManagement()').then(() => { finished = true; });
+    await turn();
+    assert.equal(finished,true);
+    assert.equal(count('growth/auto-claim'),2);
+    await run('pollOAuthState("demo",oauthPollToken,"cn")');
+    assert.equal(run('accounts.length'),1);
+    el('callbackUrlInput').value = 'demo';
+    const manual = run('window.__caOauthState="demo";submitManualCallback("codearts")');
+    run('openConfirm("新弹窗","",null)');
+    gate.resolve();
+    await manual;
+    assert.ok(el('modalMask').classList.contains('open'));
+    assert.doesNotMatch(el('oauthLoginStatus').textContent,/已加入/);
+  });
+}
+
+// A silently unresolved Promise must fail CI rather than let Node exit 0.
+setTimeout(() => { fail('前端回归超时'); process.exit(1); }, 15000);
+Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).then(() => runOAuthSuccessAudit()).then(() => runOAuthListedAudit()).then(runReceiptAudit).then(runStaleAudit).catch(e => fail(e.stack)).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });

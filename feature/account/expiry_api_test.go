@@ -59,7 +59,7 @@ func TestBuildAccountViewTokenExpiry(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := hostEntry("idx-" + tc.name)
-			v := buildAccountView(e, tc.acc, tc.acc.Provider, "intl", false)
+			v := buildAccountView(e, tc.acc, tc.acc.Provider, "intl")
 			got, ok := v["token_expires_at"].(int64)
 			if !ok || got != tc.want {
 				t.Fatalf("token_expires_at=%v (%T), want %d", v["token_expires_at"], v["token_expires_at"], tc.want)
@@ -76,7 +76,7 @@ func TestExpirySerializedInView(t *testing.T) {
 		Fields:   map[string]any{"auth_meta": map[string]any{}},
 		Opaque:   map[string]any{"expiresAt": float64(1860000000)},
 	}
-	v := buildAccountView(hostEntry("idx-json"), acc, core.ProviderWBIntl, "intl", false)
+	v := buildAccountView(hostEntry("idx-json"), acc, core.ProviderWBIntl, "intl")
 	b, err := json.Marshal(v)
 	if err != nil {
 		t.Fatal(err)

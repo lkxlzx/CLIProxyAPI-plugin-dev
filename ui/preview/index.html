@@ -954,6 +954,9 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
 .ca-checkin-row .l{display:flex;align-items:center;gap:10px}
 .ca-dot-ok{width:9px;height:9px;border-radius:50%;background:var(--success-color)}
 .ca-dot-pend{width:9px;height:9px;border-radius:50%;background:var(--warning-color)}
+.account-highlight { animation: account-arrived 3s ease-out; }
+@keyframes account-arrived { from { box-shadow: inset 0 0 0 2px var(--primary-color); } to { box-shadow: none; } }
+#locateAccountBtn[hidden] { display: none; }
 </style>
 </head>
 <body data-active-tab="accounts">
@@ -1062,7 +1065,7 @@ body[data-active-tab="models"] > .app > .toolbar { display: none; }
 
     <div class="section-card accounts-card">
       <div class="section-head">
-        <div><h2 class="section-title">账号列表</h2><div class="section-sub" id="accountListSub">全部账号 · 3 个</div></div>
+        <div><h2 class="section-title">账号列表</h2><div class="section-sub" id="accountListSub">全部账号 · 3 个</div><button type="button" class="btn small" id="locateAccountBtn" hidden>定位账号</button></div>
         <div class="section-tools">
           <div class="tabs tabs-compact view-seg" id="accountViewSeg" role="tablist" aria-label="账号视图">
             <button class="tab active" data-account-view="table">表格</button>
@@ -1398,10 +1401,13 @@ let modelCatalogError = false;
 // the hardcoded model seed was removed, which left `accounts` undeclared and broke
 // every renderer that reads it.
 const accounts = [];
-// Backend-computed dashboard summary (GET /plugins/accounts -> ui_summary).
-// The frontend renders these fields verbatim instead of reducing client-side.
+// Membership always comes from the committed rows, never a separate credits poll.
 let uiSummary = {};
-const backendSummary = () => uiSummary || {};
+function backendSummary() {
+  const sum = { ...uiSummary, account_count: accounts.length, cn_count: 0, intl_count: 0, ca_count: 0 };
+  for (const a of accounts) sum[a.region === "cn" ? "cn_count" : a.region === "codearts" ? "ca_count" : "intl_count"]++;
+  return sum;
+}
 // Apply a backend-computed ui_summary snapshot and re-render every summary
 // surface that reads it. Returns true when the snapshot changed. Keeping this
 // in one place prevents cards vs tab counts from drifting apart.
@@ -1449,8 +1455,8 @@ const providerBadge = (a) => {
 // All status/derived values come from the backend `ui` block; the frontend only
 // maps them to markup. See internal/uiderive.go AccountUI.
 const acctUI = (a) => (a && a.ui) || {};
-const effectiveStatus = (a) => acctUI(a).effective_status || "unknown";
-const statusText = (a) => acctUI(a).status_text || "未知";
+const effectiveStatus = (a) => acctUI(a).effective_status || a.status || "unknown";
+const statusText = (a) => a.pendingIndex ? "索引同步中" : acctUI(a).status_text || (a.status === "active" ? "正常" : "未知");
 const statusBadgeClass = (a) => acctUI(a).status_class || "badge-plan";
 const statusPillClass = (a) => acctUI(a).status_pill || "ok";
 const autoActionLabels = {
@@ -1464,18 +1470,19 @@ const autoActionLabels = {
 const autoActionLabel = (action) => autoActionLabels[String(action || "").trim()] || String(action || "");
 const quotaRisk = (a) => acctUI(a).quota_risk === true;
 const quotaLow = (a) => acctUI(a).quota_low === true;
-const activityAccounts = () => filtered().filter((a) => !a.disabled);
+const activityAccounts = () => filtered().filter((a) => !a.disabled && !a.pendingIndex);
 const filtered = () => accounts.filter((a) => {
   if (state.realm !== "all" && a.region !== state.realm) return false;
   if (state.status === "active" && effectiveStatus(a) !== "active") return false;
   if (state.status === "disabled" && !a.disabled) return false;
   if (state.status === "error" && effectiveStatus(a) !== "error") return false;
   if (state.plan !== "all" && a.plan.name !== state.plan) return false;
+  if (a.creditsPending && state.quota !== "all") return false;
   if (state.quota === "healthy" && (quotaRisk(a) || quotaLow(a))) return false;
   if (state.quota === "low" && !quotaLow(a)) return false;
   if (state.quota === "empty" && !quotaRisk(a)) return false;
   const q = state.search.trim().toLowerCase();
-  if (q && !(`${a.nickname} ${a.uid} ${a.plan.name} ${a.provider}`.toLowerCase().includes(q))) return false;
+  if (q && !(`${a.nickname} ${a.uid} ${a.plan.name} ${a.provider} ${a.note || ""}`.toLowerCase().includes(q))) return false;
   return true;
 }).sort((a, b) => {
   const dir = state.sortDir === "asc" ? 1 : -1;
@@ -1670,11 +1677,43 @@ function renderTokenExpiry(a) {
   return `<div class="tk-cell"><span class="tk-badge ${cls}">${label}</span><span class="tk-abs">${abs}</span></div>`;
 }
 
+function focusAccountRow(row) {
+  const index = filtered().findIndex(a => a.id === row.id);
+  state.locateId = index < 0 ? row.id : "";
+  if (index < 0) return;
+  state.page = 1 + Math.floor(index / state.pageSize);
+  state.highlightId = row.id;
+  state.highlightUntil = Date.now() + 3000;
+}
+
+function locateAccount() {
+  const row = accounts.find(a => a.id === state.locateId);
+  if (!row) return;
+  // Only the explicit locate action clears filters, never the receipt itself.
+  state.search = document.getElementById("searchInput").value = "";
+  state.realm = "all";
+  document.querySelectorAll("#realmFilter button").forEach(btn => btn.classList.toggle("active", btn.dataset.realm === "all"));
+  for (const key of ["status", "plan", "quota"]) {
+    const select = document.getElementById(key + "Filter");
+    state[key] = select.value = "all";
+    syncUpgradedSelect(select);
+  }
+  focusAccountRow(row);
+  renderAccountDataViews();
+}
+document.getElementById("locateAccountBtn").addEventListener("click", locateAccount);
+const highlightClass = a => a.id === state.highlightId && Date.now() < state.highlightUntil ? " account-highlight" : "";
+const creditAmount = (a, key) => a.creditsPending ? "—" : money(a.credits[key]);
+
 function renderAccountTable() {
   const body = document.getElementById("accountTableBody");
   if (!body) return;
   const all = filtered();
   const list = pagedAccounts(all);
+  const locate = document.getElementById("locateAccountBtn");
+  const hidden = accounts.find(a => a.id === state.locateId);
+  locate.hidden = !hidden || list.includes(hidden);
+  if (!locate.hidden) locate.textContent = `${categoryName(hidden.region)} 账号被筛选隐藏 · 定位账号`;
   document.getElementById("accountListSub").textContent = `${state.realm === "all" ? "全部账号" : categoryName(state.realm)} · ${all.length} 个`;
   renderPagination(all, list);
   if (!list.length) {
@@ -1689,24 +1728,24 @@ function renderAccountTable() {
     const progressCls = ui.progress_class || "";
     const product = a.product || "workbuddy";
     // 出口类型：CodeArts 只有一个出口，名字就叫 CodeArts，不给切换按钮。
-    const productButtons = (a.region === "codearts")
+    const productButtons = a.pendingIndex ? "—" : (a.region === "codearts")
       ? `<span class="prov-tag prov-ca">CodeArts</span>`
       : [["workbuddy", "WB"], ["ide", "IDE"]].map(([value, label]) =>
-          `<button class="btn small ${product === value ? "active" : ""}" data-product-switch="${value}" data-id="${a.id}">${label}</button>`).join("");
-    return `<tr class="account-row" data-id="${a.id}">
-      <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : (a.region === "codearts" ? "codearts" : "")}">${initials(a.nickname)}</div><div class="account-cell"><strong>${a.nickname}${providerBadge(a)}</strong><small>${a.provider} · UID ${a.uid}</small></div></div></td>
+          `<button class="btn small ${product === value ? "active" : ""}" data-product-switch="${value}" data-id="${amEscape(a.id)}">${label}</button>`).join("");
+    return `<tr class="account-row${highlightClass(a)}" data-id="${amEscape(a.id)}">
+      <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : (a.region === "codearts" ? "codearts" : "")}">${initials(a.nickname)}</div><div class="account-cell"><strong>${amEscape(a.nickname)}${providerBadge(a)}</strong><small>${amEscape(a.provider)} · UID ${amEscape(a.uid)}</small></div></div></td>
       <td><span class="badge badge-region-${a.region}">${categoryName(a.region)}</span></td>
       <td><div class="product-switch compact">${productButtons}</div></td>
-      <td><div class="row-actions"><span class="switch-state ${a.disabled ? "off" : "on"}">${a.disabled ? "已停用" : "已启用"}</span><label class="switch" title="${a.disabled ? "启用凭证" : "停用凭证"}"><input type="checkbox" data-toggle-account="${a.id}" ${a.disabled ? "" : "checked"}><span class="slider"></span></label><button class="btn small" data-action="test-account" data-id="${a.id}">测试</button><button class="btn small" data-action="renew-account" data-id="${a.id}">续期</button></div></td>
+      <td>${a.pendingIndex ? "等待正式索引" : `<div class="row-actions"><span class="switch-state ${a.disabled ? "off" : "on"}">${a.disabled ? "已停用" : "已启用"}</span><label class="switch" title="${a.disabled ? "启用凭证" : "停用凭证"}"><input type="checkbox" data-toggle-account="${amEscape(a.id)}" ${a.disabled ? "" : "checked"}><span class="slider"></span></label><button class="btn small" data-action="test-account" data-id="${amEscape(a.id)}">测试</button><button class="btn small" data-action="renew-account" data-id="${amEscape(a.id)}">续期</button></div>`}</td>
       <td><span class="badge ${a.plan.trial ? "badge-trial" : "badge-plan"}">${a.plan.name}</span></td>
       <td><span class="badge ${statusBadgeClass(a)}">${statusText(a)}</span></td>
       <td>${renderTokenExpiry(a)}</td>
       <td><span class="muted">${a.lastRequestAt || "—"}</span></td>
-      <td class="right"><span class="num" title="总积分">${money(a.credits.size)}</span></td>
-      <td class="right"><span class="num" title="已用量（历史累计）">${money(a.credits.used)}</span></td>
-      <td class="right"><span class="num" title="剩余量">${money(a.credits.remain)}</span></td>
-      <td><div class="quota-cell"><div class="num">剩余 ${Math.floor(ui.remain_percent || 0)}%</div><div class="mini-bar ${progressCls}"><i style="width:${p}%"></i></div></div></td>
-      <td><button class="btn small" data-action="detail" data-id="${a.id}">详情</button></td>
+      <td class="right"><span class="num" title="总积分">${creditAmount(a, "size")}</span></td>
+      <td class="right"><span class="num" title="已用量（历史累计）">${creditAmount(a, "used")}</span></td>
+      <td class="right"><span class="num" title="剩余量">${creditAmount(a, "remain")}</span></td>
+      <td>${a.creditsPending ? "—" : `<div class="quota-cell"><div class="num">剩余 ${Math.floor(ui.remain_percent || 0)}%</div><div class="mini-bar ${progressCls}"><i style="width:${p}%"></i></div></div>`}</td>
+      <td><button class="btn small" data-action="detail" data-id="${amEscape(a.id)}">详情</button></td>
     </tr>`;
   }).join("");
   body.innerHTML = rows;
@@ -1805,7 +1844,7 @@ function renderScheduling() {
   };
   const sortKey = state.schedSortKey || "priority";
   const sortDir = state.schedSortDir === "asc" ? 1 : -1;
-  const list = accounts.filter(a => !a.disabled).slice().sort((a, b) => {
+  const list = accounts.filter(a => !a.disabled && !a.pendingIndex).slice().sort((a, b) => {
     const va = schedMetric(a, sortKey), vb = schedMetric(b, sortKey);
     const c = (va < vb ? -1 : va > vb ? 1 : 0);
     if (c !== 0) return sortDir * c;
@@ -1864,7 +1903,7 @@ function renderScheduling() {
   const maxReq = Math.max(1, ...reqs.map(r => r.n));
   const dist = document.getElementById("schedDist");
   if (dist) dist.innerHTML = reqs.length
-    ? reqs.map(({ a, n }) => `<div class="dist-row"><span class="dist-name" title="${a.nickname}">${a.nickname}</span><div class="dist-track"><i style="width:${Math.round(n / maxReq * 100)}%;background:${schedBand(schedPriorityFor(a)).color}"></i></div><span class="dist-val">${n.toLocaleString("en-US")}</span></div>`).join("")
+    ? reqs.map(({ a, n }) => `<div class="dist-row"><span class="dist-name" title="${amEscape(a.nickname)}">${amEscape(a.nickname)}</span><div class="dist-track"><i style="width:${Math.round(n / maxReq * 100)}%;background:${schedBand(schedPriorityFor(a)).color}"></i></div><span class="dist-val">${n.toLocaleString("en-US")}</span></div>`).join("")
     : '<div class="empty-state"><strong>暂无数据</strong></div>';
 
   // 调度状态表
@@ -1895,11 +1934,11 @@ function renderScheduling() {
     const disabled = a.disabled ? "badge-disabled" : (effectiveStatus(a) === "error" ? "badge-error" : "badge-active");
     const basis = ui.priority_basis_text || "";
     return `<tr>
-      <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : (a.region === "codearts" ? "codearts" : "")}">${initials(a.nickname)}</div><div class="account-cell"><strong>${a.nickname}${providerBadge(a)}</strong><small>${a.provider || "workbuddy"} · ${categoryName(a.region)}</small></div></div></td>
+      <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : (a.region === "codearts" ? "codearts" : "")}">${initials(a.nickname)}</div><div class="account-cell"><strong>${amEscape(a.nickname)}${providerBadge(a)}</strong><small>${a.provider || "workbuddy"} · ${categoryName(a.region)}</small></div></div></td>
       <td><span class="badge ${disabled}">${statusText(a)}</span></td>
       <td><div class="quota-cell"><div class="num" style="font-weight:700">${pri}</div><div class="muted" style="font-size:11px">${expiryLabel}</div></div></td>
       <td><div class="quota-cell"><div class="num">${wt}</div><div class="mini-bar"><i style="width:${ui.weight_bar_width || 0}%"></i></div></div></td>
-      <td><span class="num">${money(a.credits.remain)}</span></td>
+      <td><span class="num">${creditAmount(a, "remain")}</span></td>
       <td>${dl.cls === "muted" ? `<span class="muted">${dl.text}</span>` : `<span class="badge ${dl.cls}">${dl.text}</span>`}</td>
       <td>${exp.total > 0 ? `<div class="quota-cell"><div class="num" style="font-weight:600">${money(exp.total)}</div><div class="muted" style="font-size:11px">${exp.tightest ? ("≤" + exp.tightest + "天 " + money(exp.amount)) : ""}</div></div>` : '<span class="muted">—</span>'}</td>
       <td><span class="num" style="font-weight:600">${reqN.toLocaleString("en-US")}</span></td>
@@ -1978,14 +2017,14 @@ function renderHealth() {
       : latest === "failed" ? "最近请求失败" : latest === "error" ? "最近上游错误"
       : latest === "ok" || latest === "success" ? "最近请求正常" : "";
     const errLine = lastErr ? `<div class="muted" style="font-size:11px">${amEscape(lastErr)}</div>` : "";
-    return `<tr class="account-row" data-id="${a.id}">
-      <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div class="account-cell"><strong>${a.nickname}</strong><small>UID ${a.uid}</small></div></div></td>
+    return `<tr class="account-row${highlightClass(a)}" data-id="${amEscape(a.id)}">
+      <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div class="account-cell"><strong>${amEscape(a.nickname)}</strong><small>UID ${amEscape(a.uid)}</small></div></div></td>
       <td><span class="badge badge-region-${a.region}">${categoryName(a.region)}</span></td>
       <td><span class="badge ${a.disabled ? "badge-disabled" : (effectiveStatus(a) === "error" ? "badge-error" : "badge-active")}">${statusText(a)}</span></td>
-      <td><span class="num">${money(a.credits.remain)}</span> <span class="muted">/ ${money(a.credits.size)}</span></td>
+      <td><span class="num">${creditAmount(a, "remain")}</span> <span class="muted">/ ${creditAmount(a, "size")}</span></td>
       <td><span class="muted">${a.lastRequestAt || "—"}</span>${a.lastCheckAt ? `<div class="muted" style="font-size:11px">检查 ${amEscape(a.lastCheckAt)}</div>` : ""}</td>
       <td><span class="health-result ${resultClass}">${resultText}</span>${latestLabel ? `<div class="muted" style="font-size:11px">${latestLabel}</div>` : ""}${errLine}</td>
-      <td><button class="btn small" data-action="detail" data-id="${a.id}">详情</button></td>
+      <td><button class="btn small" data-action="detail" data-id="${amEscape(a.id)}">详情</button></td>
     </tr>`;
   }).join("");
 }
@@ -2005,18 +2044,20 @@ function renderAccounts() {
     const p = Number(ui.remain_percent || 0);
     const progressCls = ui.progress_class || "";
     let checkinLine;
-    if (a.checkin.supported) {
+    if (a.checkinPending) {
+      checkinLine = '<span class="muted">签到状态加载中</span>';
+    } else if (a.checkin.supported) {
       checkinLine = `<span class="dot ${a.checkin.done ? "ok" : "warn"}"></span>${a.checkin.done ? "今日已签到" : "今日未签到"} · 已连签 ${a.checkin.streak} 天`;
     } else {
       checkinLine = '<span class="dot"></span><span class="muted">每日任务未知</span>';
     }
     return `
-    <article class="account-card ${a.disabled ? "disabled" : ""}" data-id="${a.id}">
+    <article class="account-card ${a.disabled ? "disabled" : ""}${highlightClass(a)}" data-id="${amEscape(a.id)}">
       <div class="account-head">
         <div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div>
         <div class="account-title">
-          <div class="account-name" title="${a.nickname}">${a.nickname}</div>
-          <div class="account-uid">UID ${a.uid}</div>
+          <div class="account-name" title="${amEscape(a.nickname)}">${amEscape(a.nickname)}</div>
+          <div class="account-uid">UID ${amEscape(a.uid)}</div>
         </div>
         <div class="account-badges">
           <span class="badge badge-region-${a.region}">${categoryName(a.region)}</span>
@@ -2030,17 +2071,17 @@ function renderAccounts() {
       </div>
       <div class="credit-box">
         <div class="credit-line">
-          <div><div class="credit-remain">${money(a.credits.remain)}</div><div class="credit-label">可用积分</div></div>
-          <div class="credit-detail">已用 <strong>${money(a.credits.used)}</strong><br>总积分 <strong>${money(a.credits.size)}</strong></div>
+          <div><div class="credit-remain">${creditAmount(a, "remain")}</div><div class="credit-label">可用积分</div></div>
+          <div class="credit-detail">已用 <strong>${creditAmount(a, "used")}</strong><br>总积分 <strong>${creditAmount(a, "size")}</strong></div>
         </div>
         <div class="bar ${progressCls}"><i style="width:${p}%"></i></div>
-        <div class="bar-meta"><span>可用率 ${p.toFixed(1)}%</span><span>更新 ${normalizeTimeShort(a.credits.updated)}</span></div>
+        <div class="bar-meta"><span>可用率 ${a.creditsPending ? "—" : p.toFixed(1) + "%"}</span><span>更新 ${normalizeTimeShort(a.credits.updated)}</span></div>
       </div>
       <div class="checkin-line">${checkinLine}</div>
       <div class="account-actions">
-        <button class="btn small" data-action="refresh" data-id="${a.id}">刷新</button>
-        ${a.checkin.supported ? `<button class="btn small ${a.checkin.done ? "" : "primary"}" data-action="checkin" data-id="${a.id}" ${a.checkin.done ? "disabled" : ""}>${a.checkin.done ? "已签到" : "签到"}</button>` : ""}
-        <button class="btn small grow" data-action="detail" data-id="${a.id}">详情</button>
+        ${a.pendingIndex ? "" : `<button class="btn small" data-action="refresh" data-id="${amEscape(a.id)}">刷新</button>`}
+        ${!a.pendingIndex && !a.checkinPending && a.checkin.supported ? `<button class="btn small ${a.checkin.done ? "" : "primary"}" data-action="checkin" data-id="${amEscape(a.id)}" ${a.checkin.done ? "disabled" : ""}>${a.checkin.done ? "已签到" : "签到"}</button>` : ""}
+        <button class="btn small grow" data-action="detail" data-id="${amEscape(a.id)}">详情</button>
       </div>
     </article>`;
   }).join("");
@@ -2063,12 +2104,12 @@ function renderCredits() {
         <td class="muted">${pkgCycleText(p)}</td>
       </tr>`).join("") : "";
     return `
-    <tr class="credit-account-row ${expanded ? "expanded" : ""}" data-credit-account="${a.id}">
-      <td><div class="acct-cell"><span class="credit-chevron">${expanded ? "▾" : "▸"}</span><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div><strong>${a.nickname}</strong><small>UID ${a.uid} · ${a.credits.packages.length} 个积分包</small></div></div></td>
+    <tr class="credit-account-row ${expanded ? "expanded" : ""}" data-credit-account="${amEscape(a.id)}">
+      <td><div class="acct-cell"><span class="credit-chevron">${expanded ? "▾" : "▸"}</span><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div><strong>${amEscape(a.nickname)}</strong><small>UID ${amEscape(a.uid)} · ${a.credits.packages.length} 个积分包</small></div></div></td>
       <td><span class="badge badge-region-${a.region}">${categoryName(a.region)}</span></td>
-      <td class="num right">${money(a.credits.remain)}</td>
-      <td class="num right">${money(a.credits.used)}</td>
-      <td class="num right">${money(a.credits.size)}</td>
+      <td class="num right">${creditAmount(a, "remain")}</td>
+      <td class="num right">${creditAmount(a, "used")}</td>
+      <td class="num right">${creditAmount(a, "size")}</td>
       <td><div>剩余 ${Math.floor(acctUI(a).remain_percent || 0)}%</div><div class="mini-bar ${acctUI(a).progress_class || ""}"><i style="width:${acctUI(a).progress_width || 0}%"></i></div></td>
       <td>${normalizeTimeShort(a.credits.updated)}</td>
     </tr>
@@ -2108,14 +2149,14 @@ function renderCheckin() {
       ? recent.map((ok, i) => `<span class="day-dot ${ok ? "ok" : "miss"}" title="${i === recent.length - 1 ? "今天" : "第 " + (i + 1) + " 天"}">${ok ? "✓" : "·"}</span>`).join("")
       : '<span class="muted">暂无数据</span>';
     const action = supported
-      ? `<button class="btn small ${done ? "" : "primary"}" data-action="checkin" data-id="${a.id}" ${done ? "disabled" : ""}>${done ? "已签到" : "立即签到"}</button>`
+      ? `<button class="btn small ${done ? "" : "primary"}" data-action="checkin" data-id="${amEscape(a.id)}" ${done ? "disabled" : ""}>${done ? "已签到" : "立即签到"}</button>`
       : '<span class="muted">不支持签到</span>';
     const todayText = done ? "已签到" : (supported ? "未签到" : "—");
     const streak = supported ? a.checkin.streak : 0;
     const rewardValue = supported ? a.checkin.today : "--";
     return `
       <div class="checkin-row">
-        <div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div><strong>${a.nickname}</strong><small>${categoryName(a.region)} · 签到 · UID ${a.uid}</small></div></div>
+        <div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div><strong>${amEscape(a.nickname)}</strong><small>${categoryName(a.region)} · 签到 · UID ${amEscape(a.uid)}</small></div></div>
         <div class="checkin-days">${days}</div>
         <div class="checkin-metrics">
           <div class="metric"><div class="k">今日状态</div><div class="v" style="color:${done ? "var(--success-color)" : "var(--app-text-muted)"}">${todayText}</div></div>
@@ -2320,7 +2361,7 @@ function renderGrowth() {
   // otherwise hide valid CN accounts here). Accounts disabled for pool routing
   // are still shown so they can be inspected/operated one by one; batch actions
   // on "all" (below) intentionally skip disabled accounts on the backend.
-  const allCnAccounts = accounts.filter((a) => a.region === "cn");
+  const allCnAccounts = accounts.filter((a) => !a.pendingIndex && a.region === "cn");
   const select = document.getElementById("growthAccountSelect");
   const validIds = new Set(allCnAccounts.map((a) => a.id));
   let currentId = state.growthAccountId;
@@ -2330,7 +2371,7 @@ function renderGrowth() {
   const allSelected = currentId === "all";
   select.innerHTML =
     `<option value="all" ${allSelected ? "selected" : ""}>${allLabel}</option>` +
-    allCnAccounts.map((a) => `<option value="${a.id}" ${a.id === currentId ? "selected" : ""}>${a.nickname}${a.disabled ? "（已禁用）" : ""} · ${a.uid}</option>`).join("");
+    allCnAccounts.map((a) => `<option value="${amEscape(a.id)}" ${a.id === currentId ? "selected" : ""}>${amEscape(a.nickname)}${a.disabled ? "（已禁用）" : ""} · ${amEscape(a.uid)}</option>`).join("");
   // Rebuild the custom dropdown so its options match the current account list.
   upgradeNativeSelect(select);
   if (currentId && currentId !== "all" && !state.growthHydrated[currentId]) {
@@ -2484,15 +2525,15 @@ function renderAutoClaim() {
   body.innerHTML = pageData.list.map((a) => {
     const ac = a.autoClaim || { enabled: false, time: "09:00", intervalSeconds: 1, actions: "—", next: "未启用", last: "—" };
     return `<tr>
-      <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div><strong>${a.nickname}</strong><small>UID ${a.uid}</small></div></div></td>
+      <td><div class="acct-cell"><div class="avatar ${a.region === "intl" ? "intl" : ""}">${initials(a.nickname)}</div><div><strong>${amEscape(a.nickname)}</strong><small>UID ${amEscape(a.uid)}</small></div></div></td>
       <td><span class="badge badge-region-${a.region}">${categoryName(a.region)}</span></td>
-      <td><label class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px"><input type="checkbox" data-auto-toggle="${a.id}" ${ac.enabled ? "checked" : ""}> ${ac.enabled ? "开启" : "关闭"}</label></td>
-      <td><input class="input" style="width:108px;min-height:30px" type="text" inputmode="numeric" maxlength="5" placeholder="HH:MM" autocomplete="off" value="${ac.time}" data-auto-time="${a.id}"></td>
-      <td><input class="input" style="width:92px;min-height:30px" type="number" min="1" max="300" step="1" value="${ac.intervalSeconds || 1}" data-auto-interval="${a.id}" title="同账号相邻任务执行间隔（秒）"></td>
+      <td><label class="muted" style="font-size:12px;display:flex;align-items:center;gap:6px"><input type="checkbox" data-auto-toggle="${amEscape(a.id)}" ${ac.enabled ? "checked" : ""}> ${ac.enabled ? "开启" : "关闭"}</label></td>
+      <td><input class="input" style="width:108px;min-height:30px" type="text" inputmode="numeric" maxlength="5" placeholder="HH:MM" autocomplete="off" value="${ac.time}" data-auto-time="${amEscape(a.id)}"></td>
+      <td><input class="input" style="width:92px;min-height:30px" type="number" min="1" max="300" step="1" value="${ac.intervalSeconds || 1}" data-auto-interval="${amEscape(a.id)}" title="同账号相邻任务执行间隔（秒）"></td>
       <td><span class="muted" style="font-size:11.5px">${ac.actions}</span></td>
       <td><span class="muted" style="font-size:11.5px">${ac.next}</span></td>
       <td><span class="muted" style="font-size:11.5px">${ac.last}</span>${ac.migrationWarning ? `<div style="font-size:11px;color:var(--warning-color);margin-top:2px">${amEscape(ac.migrationWarning)}</div>` : ""}</td>
-      <td><div style="display:flex;gap:6px"><button class="btn small primary" data-auto-run="${a.id}">立即执行</button></div></td>
+      <td><div style="display:flex;gap:6px"><button class="btn small primary" data-auto-run="${amEscape(a.id)}">立即执行</button></div></td>
     </tr>`;
   }).join("");
   renderActivityPager("auto", pageData);
@@ -2683,19 +2724,19 @@ function renderPlans() {
   grid.innerHTML = list.map((a) => `
     <article class="plan-card">
       <div class="head">
-        <div><div class="name">${a.plan.name}</div><div class="muted" style="font-size:11.5px;margin-top:2px">${a.nickname} · ${categoryName(a.region)}</div></div>
+        <div><div class="name">${a.plan.name}</div><div class="muted" style="font-size:11.5px;margin-top:2px">${amEscape(a.nickname)} · ${categoryName(a.region)}</div></div>
         <span class="badge ${a.plan.trial ? "badge-trial" : "badge-plan"}">${a.plan.trial ? "试用" : (a.plan.paid ? "付费" : "免费")}</span>
       </div>
       <div class="plan-meta">
         <div><div class="k">到期时间</div><div class="v">${a.plan.expires}</div></div>
         <div><div class="k">积分包</div><div class="v">${a.credits.packages.length} 个</div></div>
-        <div><div class="k">可用积分</div><div class="v">${money(a.credits.remain)}</div></div>
+        <div><div class="k">可用积分</div><div class="v">${creditAmount(a, "remain")}</div></div>
         <div><div class="k">保护价格</div><div class="v">${a.plan.protectedPrice ? "是" : "否"}</div></div>
       </div>
       <ul class="plan-features">
         <li>${a.region === "codearts" ? "支持每日签到" : "支持每日签到"}</li>
         <li>${a.plan.paid ? "完整模型目录" : "基础模型目录"}</li>
-        <li>积分池 ${money(a.credits.size)}</li>
+        <li>积分池 ${creditAmount(a, "size")}</li>
       </ul>
     </article>`).join("");
   if (!list.length) grid.innerHTML = '<div class="section-card empty-state" style="grid-column:1/-1"><strong>没有匹配的账号</strong></div>';
@@ -2736,11 +2777,11 @@ function amLiveHtml(kind, a) {
       const totalRequests = Number(a.success || 0) + Number(a.failed || 0);
       const successRate = totalRequests ? (Number(a.success || 0) / totalRequests * 100) : 0;
       return `
-      <div class="am-summary-card green" data-am-goto="floor" style="cursor:pointer"><div class="am-summary-label"><span>积分余额</span><span>可用</span></div><div class="am-summary-value">${money(a.credits.remain)} <small>积分</small></div><div class="am-summary-sub">总额 ${money(a.credits.size)} · 已用 ${money(a.credits.used)}${a.creditsFloor > 0 ? ` · 保底 ${amInt(a.creditsFloor)}` : ""}</div></div>
+      <div class="am-summary-card green" data-am-goto="floor" style="cursor:pointer"><div class="am-summary-label"><span>积分余额</span><span>可用</span></div><div class="am-summary-value">${creditAmount(a, "remain")} <small>积分</small></div><div class="am-summary-sub">总额 ${creditAmount(a, "size")} · 已用 ${creditAmount(a, "used")}${a.creditsFloor > 0 ? ` · 保底 ${amInt(a.creditsFloor)}` : ""}</div></div>
       <div class="am-summary-card"><div class="am-summary-label"><span>Token 已用</span><span>${amEscape(q.period)}</span></div><div class="am-summary-value">${(q.used > 0 || q.enabled) ? amInt(q.used) : "—"} <small>tokens</small></div><div class="am-summary-sub">${q.limit > 0 ? `额度 ${amQuotaLimitText(q.limit)} · 剩余 ${amInt(Math.max(0, q.limit - q.used))}` : (q.used > 0 ? `${amPeriodLabel(q.period)}用量 · 未配置限额` : "尚未配置限额")}</div></div>
       <div class="am-summary-card violet"><div class="am-summary-label"><span>请求数</span><span>累计</span></div><div class="am-summary-value">${amInt(totalRequests)} <small>次</small></div><div class="am-summary-sub"><span class="${successRate >= 95 ? "ok" : "warn"}">成功率 ${successRate.toFixed(1)}%</span></div></div>
       <div class="am-summary-card amber"><div class="am-summary-label"><span>最近请求</span><span>状态</span></div><div class="am-summary-value" style="font-size:16px">${amEscape(a.lastRequestAt || "—")}</div><div class="am-summary-sub">${amEscape(a.latestRequestStatus || a.statusMessage || "暂无请求")}</div></div>
-      <div class="am-summary-card"><div class="am-summary-label"><span>可用模型</span><span>当前套餐</span></div><div class="am-summary-value">${amModelCount(a)} <small>个</small></div><div class="am-summary-sub">${amEscape(a.plan.name)} · ${a.plan.paid ? "付费" : "免费"}</div></div>`;
+      <div class="am-summary-card"><div class="am-summary-label"><span>可用模型</span><span>当前套餐</span></div><div class="am-summary-value">${amModelCount(a)} <small>个</small></div><div class="am-summary-sub">${amEscape(a.plan.name)} · ${a.planPending ? "加载中" : a.plan.paid ? "付费" : "免费"}</div></div>`;
     }
     case "credit-summary": return amCreditSummaryCard(a);
     case "token-overview": return amTokenOverview(a);
@@ -2771,6 +2812,10 @@ function refreshOpenAccountModalIfSafe() {
   const body = document.getElementById("accountModalBody");
   const account = accounts.find((item) => item.id === state.accountModalId);
   if (!body || !account) return;
+  if (account.pendingIndex || mask.dataset.accountId !== account.id || mask.dataset.pendingIndex === "true") {
+    openAccountModal(account.id);
+    return;
+  }
   // Keep the modal header/footer consistent with the latest account state
   // (disabled/status/title) even when the body is patched in place.
   const titleEl = document.getElementById("accountModalTitle");
@@ -2857,6 +2902,7 @@ function productLabelOf(value) {
 }
 
 async function switchProduct(id, product, button) {
+  if (!hasAccountIndex(id)) return;
   const account = accounts.find((item) => item.id === id);
   if (!account || account.product === product) return;
   if (button) busy(button, true);
@@ -3126,8 +3172,9 @@ function amExpirySummary(a) {
 }
 
 function amCreditSummaryCard(a, showExpiry = true) {
+  if (a.creditsPending) return '<div class="am-card"><div class="am-empty">积分加载中</div></div>';
   const badge = a.checkin && a.checkin.done ? "今日已签到" : "每日任务";
-  return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">积分账户</h3><div class="am-card-sub">${a.region === "codearts" ? "CodeArts credits" : "WorkBuddy credits"}</div></div><span class="badge badge-plan">${badge}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">${money(a.credits.remain)}<small>积分</small></div><div class="am-credit-total">总额 ${money(a.credits.size)}<br>已用 ${money(a.credits.used)}</div></div><div class="am-progress green"><i style="width:${acctUI(a).progress_width || 0}%"></i></div><div class="am-progress-meta"><span>可用 ${Number(acctUI(a).remain_percent || 0).toFixed(1)}%</span><span>更新 ${amEscape(normalizeTimeShort(a.credits.updated))}</span></div>${showExpiry ? amExpirySummary(a) : ""}</div></div>`;
+  return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">积分账户</h3><div class="am-card-sub">${a.region === "codearts" ? "CodeArts credits" : "WorkBuddy credits"}</div></div><span class="badge badge-plan">${badge}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">${creditAmount(a, "remain")}<small>积分</small></div><div class="am-credit-total">总额 ${creditAmount(a, "size")}<br>已用 ${creditAmount(a, "used")}</div></div><div class="am-progress green"><i style="width:${acctUI(a).progress_width || 0}%"></i></div><div class="am-progress-meta"><span>可用 ${Number(acctUI(a).remain_percent || 0).toFixed(1)}%</span><span>更新 ${amEscape(normalizeTimeShort(a.credits.updated))}</span></div>${showExpiry ? amExpirySummary(a) : ""}</div></div>`;
 }
 
 function amPackageTable(a) {
@@ -3228,6 +3275,7 @@ function amRerenderAccountModal(id, full) {
 let usageFlowReqSeq = 0;
 let usageFlowReloadPending = false;
 async function hydrateAccountUsage(id, range, opts) {
+  if (!hasAccountIndex(id)) return;
   const flow = state.usageFlow;
   const nextRange = range || flow.range || "7d";
   const force = !!(opts && opts.force);
@@ -3316,6 +3364,7 @@ async function hydrateAccountUsage(id, range, opts) {
 }
 
 async function exportAccountUsage(id) {
+  if (!hasAccountIndex(id)) return;
   const flow = state.usageFlow || {};
   const range = flow.accountId === id && flow.range ? flow.range : "7d";
   try {
@@ -3358,6 +3407,7 @@ async function exportAccountUsage(id) {
 }
 
 function amDailyCard(a) {
+  if (a.checkinPending) return '<div class="am-card"><div class="am-empty">签到状态加载中</div></div>';
   if (a.checkin && a.checkin.supported) {
     const recent = a.checkin.recent || [];
     const title = a.region === "intl" ? "WorkBuddy 国际版签到" : "WorkBuddy/CodeBuddy CN 签到";
@@ -3454,11 +3504,11 @@ function renderAccountModalPanels(a) {
   return `
   <section class="am-panel active" data-am-panel="overview">
     <div class="am-summary-grid" data-am-live="summary">
-      <div class="am-summary-card green" data-am-goto="floor" style="cursor:pointer"><div class="am-summary-label"><span>积分余额</span><span>可用</span></div><div class="am-summary-value">${money(a.credits.remain)} <small>积分</small></div><div class="am-summary-sub">总额 ${money(a.credits.size)} · 已用 ${money(a.credits.used)}${a.creditsFloor > 0 ? ` · 保底 ${amInt(a.creditsFloor)}` : ""}</div></div>
+      <div class="am-summary-card green" data-am-goto="floor" style="cursor:pointer"><div class="am-summary-label"><span>积分余额</span><span>可用</span></div><div class="am-summary-value">${creditAmount(a, "remain")} <small>积分</small></div><div class="am-summary-sub">总额 ${creditAmount(a, "size")} · 已用 ${creditAmount(a, "used")}${a.creditsFloor > 0 ? ` · 保底 ${amInt(a.creditsFloor)}` : ""}</div></div>
       <div class="am-summary-card"><div class="am-summary-label"><span>Token 已用</span><span>${amEscape(q.period)}</span></div><div class="am-summary-value">${(q.used > 0 || q.enabled) ? amInt(q.used) : "—"} <small>tokens</small></div><div class="am-summary-sub">${q.limit > 0 ? `额度 ${amQuotaLimitText(q.limit)} · 剩余 ${amInt(Math.max(0, q.limit - q.used))}` : (q.used > 0 ? `${amPeriodLabel(q.period)}用量 · 未配置限额` : "尚未配置限额")}</div></div>
       <div class="am-summary-card violet"><div class="am-summary-label"><span>请求数</span><span>累计</span></div><div class="am-summary-value">${amInt(totalRequests)} <small>次</small></div><div class="am-summary-sub"><span class="${successRate >= 95 ? "ok" : "warn"}">成功率 ${successRate.toFixed(1)}%</span></div></div>
       <div class="am-summary-card amber"><div class="am-summary-label"><span>最近请求</span><span>状态</span></div><div class="am-summary-value" style="font-size:16px">${amEscape(a.lastRequestAt || "—")}</div><div class="am-summary-sub">${amEscape(a.latestRequestStatus || a.statusMessage || "暂无请求")}</div></div>
-      <div class="am-summary-card"><div class="am-summary-label"><span>可用模型</span><span>当前套餐</span></div><div class="am-summary-value">${amModelCount(a)} <small>个</small></div><div class="am-summary-sub">${amEscape(a.plan.name)} · ${a.plan.paid ? "付费" : "免费"}</div></div>
+      <div class="am-summary-card"><div class="am-summary-label"><span>可用模型</span><span>当前套餐</span></div><div class="am-summary-value">${amModelCount(a)} <small>个</small></div><div class="am-summary-sub">${amEscape(a.plan.name)} · ${a.planPending ? "加载中" : a.plan.paid ? "付费" : "免费"}</div></div>
     </div>
     <div class="am-grid-2">
       <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">账号信息</h3><div class="am-card-sub">凭证与运行状态</div></div><span class="badge ${amStatusClass(a)}">${amEscape(statusText(a))}</span></div><div class="am-card-body"><div class="am-detail-grid">
@@ -3494,7 +3544,7 @@ function renderAccountModalPanels(a) {
     </div>
   </section>
   <section class="am-panel" data-am-panel="floor">
-    <div class="am-card" style="margin-bottom:14px"><div class="am-card-head"><div><h3 class="am-card-title">保底积分</h3><div class="am-card-sub">触底自动换号</div></div><span class="badge ${acctUI(a).floor_triggered ? "badge-error" : (acctUI(a).floor_active ? "badge-active" : "badge-plan")}">${acctUI(a).floor_active ? (acctUI(a).floor_triggered ? "已触底" : "保护中") : "未启用"}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>保底积分（credit）</label><input data-am-floor value="${a.creditsFloor || 0}"><span class="hint">剩余积分 ≤ 此值时，执行器返回 429 让 CPA 换号；0 表示不保护。当前剩余 ${amInt(a.credits.remain)}</span></div></div><div class="am-quota-note" style="margin-top:14px">保底只是“停放”：账号不会被禁用，充值后把保底改回 0 或提高保底即可恢复派单。</div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-floor-save>保存保底</button></div></div></div>
+    <div class="am-card" style="margin-bottom:14px"><div class="am-card-head"><div><h3 class="am-card-title">保底积分</h3><div class="am-card-sub">触底自动换号</div></div><span class="badge ${acctUI(a).floor_triggered ? "badge-error" : (acctUI(a).floor_active ? "badge-active" : "badge-plan")}">${acctUI(a).floor_active ? (acctUI(a).floor_triggered ? "已触底" : "保护中") : "未启用"}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>保底积分（credit）</label><input data-am-floor value="${a.creditsFloor || 0}"><span class="hint">剩余积分 ≤ 此值时，执行器返回 429 让 CPA 换号；0 表示不保护。当前剩余 ${a.creditsPending ? "—" : amInt(a.credits.remain)}</span></div></div><div class="am-quota-note" style="margin-top:14px">保底只是“停放”：账号不会被禁用，充值后把保底改回 0 或提高保底即可恢复派单。</div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-floor-save>保存保底</button></div></div></div>
   </section>
   <section class="am-panel" data-am-panel="proxy">
     <div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">代理设置</h3><div class="am-card-sub">该账号出网代理，留空保存不修改；清空请用「清空并直连」</div></div><span class="badge ${a.proxy ? "badge-active" : "badge-plan"}">${a.proxy ? "已配置" : "直连"}</span></div><div class="am-card-body"><div class="am-form-grid"><div class="am-field"><label>代理地址</label><input data-am-proxy value="${amEscape(a.proxy || "")}" placeholder="http:// 或 socks5:// 主机:端口"><span class="hint">支持 http / https / socks5 / socks5h；导出文件展开的账号同样可保存。留空点击保存不会清除代理；如需恢复直连请点击「清空并直连」。</span></div></div><div style="display:flex;gap:8px;margin-top:16px"><button class="btn small primary" type="button" data-am-proxy-save>保存代理</button><button class="btn small" type="button" data-am-proxy-save data-am-proxy-clear>清空并直连</button></div></div></div>
@@ -3532,6 +3582,29 @@ function openAccountModal(id) {
   document.getElementById("accountModalStatus").className = `badge ${amStatusClass(a)}`;
   document.getElementById("accountModalStatus").textContent = statusText(a);
   document.getElementById("accountModalUid").textContent = `UID ${a.uid} · ${categoryName(a.region)} · ${a.plan.name}`;
+  modal.dataset.accountId = id;
+  modal.dataset.pendingIndex = String(!!a.pendingIndex);
+  document.getElementById("accountModalTabs").hidden = !!a.pendingIndex;
+  modal.querySelectorAll(".am-foot-actions button:not(#accountModalDoneBtn), [data-am-tab]").forEach(button => {
+    button.disabled = !!a.pendingIndex;
+  });
+  if (a.pendingIndex) {
+    const message = "凭证已保存，等待 CPA 分配正式索引";
+    document.getElementById("accountModalBadges").innerHTML = providerBadge(a);
+    document.getElementById("accountModalTabNote").textContent = "基础信息";
+    document.getElementById("accountModalRefresh").textContent = "同步中";
+    document.getElementById("accountModalFootStatus").textContent = message;
+    document.getElementById("accountModalBody").innerHTML = `<div class="am-card"><div class="am-card-head"><h3 class="am-card-title">账号信息</h3></div>
+      <div class="am-card-body"><div class="am-detail-grid">
+        <div><div class="am-k">Provider</div><div class="am-v">${amEscape(a.provider)}</div></div>
+        <div><div class="am-k">UID</div><div class="am-v">${amEscape(a.uid)}</div></div>
+        <div><div class="am-k">凭证有效期</div>${renderTokenExpiry(a)}</div>
+        <div><div class="am-k">Auth ID</div><div class="am-v mono">${amEscape(a.authId || "—")}</div></div>
+      </div></div></div>`;
+    modal.classList.add("open");
+    modal.setAttribute("aria-hidden", "false");
+    return;
+  }
   document.getElementById("accountModalBadges").innerHTML = [
     `<span class="badge badge-region-${a.region}">${categoryName(a.region)}</span>`,
     `<span class="badge badge-plan">${amEscape(a.plan.name)}</span>`,
@@ -3594,6 +3667,7 @@ let modalAutoClose = true;
 let oauthPollToken = 0;
 
 function resetModal() {
+  oauthPollToken++;
   const modal = document.querySelector(".modal");
   if (modal) modal.classList.remove("wide");
   document.getElementById("modalConfirm").textContent = "确认";
@@ -3633,17 +3707,13 @@ async function importAccountsRaw(raw) {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "导入失败");
+    const receipts = Array.isArray(data.receipts) ? data.receipts : [];
+    const added = applyAccountReceipts(receipts);
     toast("导入完成", `已导入 ${data.imported || 0} 个账号`);
-    // The host auth manager registers the new file synchronously, but on some
-    // hosts the first post-import list read can race a watcher reload and come
-    // back empty. Retry a couple of times so newly imported accounts always
-    // appear without the user having to toggle the plugin again.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const ok = await hydrateFromManagement(true);
-      if (ok) break;
-      await new Promise((resolve) => setTimeout(resolve, 400));
-    }
-    await hydrateModelCatalog();
+    if (!added || receipts.length < data.imported) {
+      // Compatibility only: old import replies contain no per-account rows.
+      void confirmOAuthAccountListed({});
+    } else void hydrateModelCatalog();
     return true;
   } catch (err) {
     toast("导入失败", String(err && err.message ? err.message : err), "err");
@@ -3719,58 +3789,60 @@ function oauthStepsReady(data, realm) {
   if (submitBtn) submitBtn.addEventListener("click", () => submitManualCallback(realm));
 }
 
-// finishOAuthSuccess gives in-dialog success feedback, kicks the account-list
-// and model-catalog refresh off in the background, then auto-closes the dialog
-// briefly after. Previously both the auto-poll and manual-callback paths awaited
-// hydrateFromManagement + hydrateModelCatalog before closeConfirm: when
-// /accounts or /models was slow the dialog stayed open with the stale
-// "正在用回调 code 换取凭证..." status long after the account was already saved.
 let oauthCloseTimer = null;
 function finishOAuthSuccess(realm, statusEl, saved) {
-  const isCA = realm === "codearts";
+  if (saved?.saved !== true) return;
+  const row = applyAccountReceipts([saved]);
   const status = statusEl || document.getElementById("oauthLoginStatus");
-  if (status) {
-    status.textContent = "登录成功，账号已加入";
-    status.classList.add("ok");
-    status.style.color = "var(--success-color)";
-  }
-  toast("OAuth 登录成功", isCA ? "CodeArts 账号已加入" : "账号已加入 WorkBuddy");
-  // Fire-and-forget: the dialog must never block on slow list/model reads.
-  confirmOAuthAccountListed(saved);
   const closeToken = oauthPollToken;
-  if (oauthCloseTimer) clearTimeout(oauthCloseTimer);
-  oauthCloseTimer = setTimeout(() => {
-    oauthCloseTimer = null;
-    if (oauthPollToken !== closeToken) return; // user restarted the flow
-    try { closeConfirm(); } catch (_) {}
-  }, 800);
+  const showSuccess = account => {
+    if (closeToken !== oauthPollToken) return;
+    if (status) {
+      status.textContent = "登录成功，账号已加入";
+      status.classList.add("ok");
+      status.style.color = "var(--success-color)";
+    }
+    toast("OAuth 登录成功", categoryName(account.region || realm) + " 账号已加入");
+    if (oauthCloseTimer) clearTimeout(oauthCloseTimer);
+    oauthCloseTimer = setTimeout(() => {
+      oauthCloseTimer = null;
+      if (oauthPollToken === closeToken) closeConfirm();
+    }, 800);
+  };
+  if (row) {
+    showSuccess(row);
+    void hydrateModelCatalog();
+    return;
+  }
+  if (status) status.textContent = "凭证已保存，正在同步账号";
+  if (saved.account || versioned(saved)) {
+    if (!accountSync.reset && !accountSync.retired.has(saved.instance_id)) void syncAccountChanges(true);
+    return;
+  }
+  // Old backends send only a file name/index. Do not promise membership until
+  // a bounded re-read has actually returned that account.
+  void confirmOAuthAccountListed(saved).then(account => {
+    if (closeToken !== oauthPollToken) return;
+    if (account) { focusAccountRow(account); renderAccountDataViews(); showSuccess(account); }
+    else if (status) status.textContent = "凭证已保存，账号尚未同步，请稍后刷新";
+  });
 }
 
-// confirmOAuthAccountListed makes sure the freshly authorized credential is
-// actually rendered in the account list. A single post-login list read races the
-// host's save/reload path (same race the import flow retries for), and when the
-// first read returns the old set the 2.5s status poll cannot recover on its own
-// if both endpoints are served from the same lagging snapshot — the new row then
-// only appeared after a manual refresh. Retry a few times, keyed on the auth id
-// returned by /oauth/poll when the host provided one.
 const oauthListedRetryMs = 500;
 const oauthListedMaxAttempts = 6;
 async function confirmOAuthAccountListed(saved) {
-  const wantId = saved && saved.auth_index ? String(saved.auth_index) : "";
-  const wantName = saved && saved.auth_name ? String(saved.auth_name).toLowerCase() : "";
-  const baseline = accounts.length;
-  for (let attempt = 0; attempt < oauthListedMaxAttempts; attempt += 1) {
-    try { await hydrateFromManagement(true); } catch (_) { /* keep retrying */ }
-    const listed = accounts.some((a) => (
-      (wantId && a.id === wantId) ||
-      (wantName && String(a.authId || "").toLowerCase() === wantName)
-    ));
-    if (listed || (!wantId && !wantName && accounts.length > baseline)) break;
-    if (attempt + 1 < oauthListedMaxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, oauthListedRetryMs));
+  const wantId = saved.auth_index;
+  const wantName = String(saved.auth_name || "").toLowerCase();
+  const baseline = new Set(accounts.map(a => a.id));
+  for (let attempt = 0; attempt < oauthListedMaxAttempts; attempt++) {
+    if (await hydrateFromManagement(true)) {
+      const listed = accounts.find(a => (wantId && a.id === wantId) ||
+        (wantName && [a.authId, a.fileName].some(name => String(name || "").toLowerCase() === wantName)) ||
+        (!wantId && !wantName && !baseline.has(a.id)));
+      if (listed) { void hydrateModelCatalog(); return listed; }
     }
+    if (attempt + 1 < oauthListedMaxAttempts) await new Promise(resolve => setTimeout(resolve, oauthListedRetryMs));
   }
-  try { hydrateModelCatalog().catch(() => {}); } catch (_) {}
 }
 
 // submitManualCallback parses a pasted callback URL and completes the CodeArts
@@ -3802,15 +3874,16 @@ async function submitManualCallback(realm) {
     : "/v0/management/plugins/workbuddy/oauth/poll";
   const status = document.getElementById("oauthLoginStatus");
   if (status) status.textContent = "正在用回调 code 换取凭证...";
+  const token = ++oauthPollToken; // stop the background poll
   try {
-    // Stop the background auto-poll so it doesn't race.
-    oauthPollToken += 1;
     const response = await managementFetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ state, provider: isCA ? "codearts" : (realm === "cn" ? "workbuddy-cn" : "workbuddy"), Metadata: { code } })
     });
     const data = await response.json().catch(() => ({}));
+    if (token !== oauthPollToken) return;
+    if (!response.ok) throw new Error(data.error || "换取失败");
     const st = data.status || data.Status;
     const msg = data.message || data.Message;
     if (st === "success") {
@@ -3825,6 +3898,7 @@ async function submitManualCallback(realm) {
     if (status) status.textContent = msg || "换取失败，请检查 code 是否已使用/过期";
     toast("换取失败", msg || "请重新授权获取新的 code", "err");
   } catch (err) {
+    if (token !== oauthPollToken) return;
     if (status) status.textContent = "换取失败：" + (err && err.message ? err.message : err);
     toast("换取失败", String(err && err.message ? err.message : err), "err");
   }
@@ -3909,6 +3983,7 @@ async function pollOAuthState(state, token, realm) {
       });
       const data = await response.json().catch(() => ({}));
       if (token !== oauthPollToken) return;
+      if (!response.ok) throw new Error(data.error || "授权失败");
       // CodeArts poll returns {Status: success|pending, Message, Auth}; WB returns {status}
       const st = data.status || data.Status;
       const msg = data.message || data.Message;
@@ -4138,57 +4213,54 @@ document.getElementById("activityRefreshBtn").addEventListener("click", async (e
   }
 });
 async function refreshStatusOnly() {
+  const epoch = accountSync.epoch;
+  const seq = beginRegionRequest("status");
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/accounts/status", { credentials: "same-origin" });
     if (!response.ok) return false;
     const data = await response.json();
-    const items = Array.isArray(data.items) ? data.items : [];
-    // Reconcile against the authoritative status ID set: a changed or empty
-    // set means credentials were added/removed in host credential management,
-    // so run the full /accounts refresh (which drops deleted rows and pulls
-    // the rich fields for new ones) instead of patching only existing rows.
-    const statusIds = new Set(items.map((item) => item.auth_index || item.auth_id || item.name));
-    const accountIds = new Set(accounts.map((a) => a.id));
-    const sameSet = statusIds.size === accountIds.size && [...statusIds].every((id) => accountIds.has(id));
-    if (!sameSet) return await hydrateFromManagement(true);
-    if (!items.length) return true;
-    const byId = new Map(items.map((item) => [item.auth_index || item.auth_id, item]));
-    let changed = false;
-    accounts.forEach((account) => {
+    if (epoch !== accountSync.epoch || !isCurrentRegionRequest("status", seq) || !Array.isArray(data.items)) return false;
+    if (accountSync.retired.has(data.instance_id)) return false;
+    if (versioned(data)) {
+      if (data.instance_id !== accountSync.instance || accountSync.cursor == null) return resetAccountSnapshot();
+      if (data.revision > accountSync.cursor) { void syncAccountChanges(); return true; }
+      if (staleAccountVersion(data)) return false;
+    } else if (accountSync.cursor != null) return false;
+    const byId = new Map(data.items.map(item => [accountRowId(item), item]));
+    if (byId.size !== accounts.length || accounts.some(a => !byId.has(a.id))) {
+      // Legacy host membership changes and equal-version inconsistencies need
+      // a rich snapshot. Do not queue repeated reads behind a slow snapshot.
+      return hydrateFromManagement();
+    }
+    let changed = false, schedChanged = false;
+    for (const account of accounts) {
       const item = byId.get(account.id);
-      if (!item) return;
-      const disabled = !!item.disabled;
-      const status = item.status || "unknown";
-      const statusMessage = item.status_message || "";
-      const unavailable = !!item.unavailable;
-      const latestStatus = item.latest_request_status || item.last_status || account.latestRequestStatus || "";
-      const lastRequestAt = item.last_request_at ? normalizeTimeShort(item.last_request_at) : (account.lastRequestAt || "");
-      const lastCheckAt = item.last_check_at ? normalizeTimeShort(item.last_check_at) : (account.lastCheckAt || "");
-      if (account.disabled !== disabled || account.status !== status || account.statusMessage !== statusMessage ||
-          account.unavailable !== unavailable || account.latestRequestStatus !== latestStatus || account.lastRequestAt !== lastRequestAt || account.lastCheckAt !== lastCheckAt) {
-        account.disabled = disabled;
-        account.status = status;
-        account.statusMessage = statusMessage;
-        account.unavailable = unavailable;
-        account.latestRequestStatus = latestStatus;
-        account.lastRequestAt = lastRequestAt;
-        account.lastCheckAt = lastCheckAt;
+      const patch = {
+        disabled: !!item.disabled, status: item.status || "unknown", statusMessage: item.status_message || "",
+        unavailable: !!item.unavailable, latestRequestStatus: item.latest_request_status || item.last_status || account.latestRequestStatus,
+        lastRequestAt: item.last_request_at ? normalizeTimeShort(item.last_request_at) : account.lastRequestAt,
+        lastCheckAt: item.last_check_at ? normalizeTimeShort(item.last_check_at) : account.lastCheckAt,
+        priority: item.priority == null ? account.priority : Number(item.priority) || 0,
+        weight: item.weight == null ? account.weight : Number(item.weight) || 0
+      };
+      if (patch.priority !== account.priority || patch.weight !== account.weight) schedChanged = true;
+      if (Object.keys(patch).some(key => account[key] !== patch[key])) {
+        Object.assign(account, patch);
         changed = true;
       }
-      if (item.ui && typeof item.ui === "object") {
-        account.ui = Object.assign({}, account.ui || {}, item.ui);
+      if (item.ui && Object.keys(item.ui).some(key => account.ui?.[key] !== item.ui[key])) {
+        account.ui = { ...account.ui, ...item.ui };
         changed = true;
       }
-    });
+    }
     if (changed) {
       renderAccountDataViews();
       refreshOpenAccountModalIfSafe();
       saveAccountCache();
     }
+    if (schedChanged) renderScheduling();
     return true;
-  } catch (_) {
-    return false;
-  }
+  } catch (_) { return false; }
 }
 document.getElementById("healthRefreshBtn").addEventListener("click", async (e) => {
   const btn = e.currentTarget;
@@ -4367,6 +4439,7 @@ document.getElementById("creditsRefreshBtn").addEventListener("click", async (e)
 });
 
 async function doCheckin(id, force = false) {
+  if (!hasAccountIndex(id)) return;
   const a = accounts.find((x) => x.id === id);
   if (!a || !a.checkin.supported || (a.checkin.done && !force)) return;
   const isCA = a.region === "codearts";
@@ -4440,6 +4513,7 @@ async function doToggleAccount(input) {
 }
 
 async function doTestAccount(id, button) {
+  if (!hasAccountIndex(id)) return;
   const a = accounts.find((item) => item.id === id);
   if (!a) return;
   if (button && button.dataset.testBusy === "1") return;
@@ -4481,6 +4555,7 @@ async function doTestAccount(id, button) {
 }
 
 async function doRenewAccount(id, button) {
+  if (!hasAccountIndex(id)) return;
   const a = accounts.find((item) => item.id === id);
   if (!a) return;
   if (button) busy(button, true);
@@ -4559,7 +4634,7 @@ function bindCheckinBatch(btnId, region, label, emptyText) {
   const btn = document.getElementById(btnId);
   if (!btn) return;
   btn.addEventListener("click", () => {
-    const pending = accounts.filter((a) => a.region === region && a.checkin.supported && !a.checkin.done);
+    const pending = accounts.filter((a) => !a.pendingIndex && a.region === region && a.checkin.supported && !a.checkin.done);
     if (!pending.length) { toast("无需签到", emptyText); return; }
     openConfirm(label, `将为 ${pending.length} 个 ${label.replace("一键签到 ", "")} 账号签到，是否继续？`, () => {
       runBatchActivity(region, btnId, label).catch((err) => toast(`${label}失败`, err.message || String(err)));
@@ -4959,7 +5034,7 @@ async function runGrowthBatch(endpoint, button, logLabel, title) {
   growthBatchInFlight = true;
   if (button) busy(button, true);
   if (log && logLabel) log.textContent = logLabel;
-  const batchTimeout = Math.max(150000, (accounts.filter((a) => a.region === "cn").length + 2) * 25000);
+  const batchTimeout = Math.max(150000, (accounts.filter((a) => !a.pendingIndex && a.region === "cn").length + 2) * 25000);
   try {
     const data = await postManagementJSON(endpoint, { auth_index: "all", async: true }, batchTimeout);
     if (data.async === true && data.batch_id) {
@@ -5093,8 +5168,9 @@ document.getElementById("growthOpenBtn").addEventListener("click", async (e) => 
 async function pollGrowthRunStatus(id, runId) {
   const log = document.getElementById("growthLog");
   for (let i = 0; i < 100; i++) {
-    if (!accounts.some((entry) => entry.id === id)) return;
+    if (!hasAccountIndex(id)) return;
     await new Promise((resolve) => setTimeout(resolve, 3000));
+    if (!hasAccountIndex(id)) return;
     try {
       const query = `/v0/management/plugins/workbuddy/growth/tasks/run/status?auth_index=${encodeURIComponent(id)}${runId ? `&run_id=${encodeURIComponent(runId)}` : ""}`;
       const response = await managementFetch(query, { credentials: "same-origin" });
@@ -5143,7 +5219,7 @@ document.getElementById("growthNightBtn").addEventListener("click", async (e) =>
     const log = document.getElementById("growthLog");
     if (btn) busy(btn, true);
     if (log) log.textContent = "接取并领取任务（全部国内账号）执行中，请稍候...";
-    const batchTimeout = Math.max(150000, (accounts.filter((a) => a.region === "cn").length + 2) * 25000);
+    const batchTimeout = Math.max(150000, (accounts.filter((a) => !a.pendingIndex && a.region === "cn").length + 2) * 25000);
     try {
       const data = await postManagementJSON("/v0/management/plugins/workbuddy/growth/tasks/run", { auth_index: "all", async: true }, batchTimeout);
       if (data.async === true && data.batch_id) {
@@ -5710,6 +5786,8 @@ class ManagementError extends Error {
 }
 
 async function postManagementJSON(url, payload, timeoutMs) {
+  const idx = payload?.auth_index;
+  if (idx && idx !== "all" && !hasAccountIndex(idx)) throw new Error("账号索引尚未就绪");
   let response;
   try {
     response = await managementFetch(url, {
@@ -5860,10 +5938,17 @@ function mapAccountItem(item, prev) {
   // Preserve codearts region explicitly — otherwise it falls through to "intl"
   // and CodeArts accounts get mislabeled as WorkBuddy international.
   const region = item.region === "codearts" ? "codearts" : (item.region === "cn" ? "cn" : "intl");
-  const id = item.auth_index || item.auth_id || item.name;
+  const id = accountRowId(item);
   const displayUI = (item && item.ui) || {};
   return {
     id,
+    rowKey: item.row_key || prev?.rowKey || "",
+    fileName: item.name || prev?.fileName || "",
+    pendingIndex: !item.auth_index,
+    credentialState: item.credential_state || prev?.credentialState || "",
+    creditsPending: !item.credits || !!item.credits.error,
+    planPending: !item.plan || !plan.name,
+    checkinPending: !item.checkin || !!item.checkin.error,
     nickname: item.nickname || item.label || item.name || "WorkBuddy",
     uid: item.uid_masked || "***",
     region,
@@ -5879,7 +5964,7 @@ function mapAccountItem(item, prev) {
     success: Number(item.success) || 0,
     failed: Number(item.failed) || 0,
     disabled: !!item.disabled,
-    authId: item.auth_id || id,
+    authId: item.auth_id || prev?.authId || item.name || "",
     domain: item.domain || "",
     platform: item.platform || "",
     chatEndpoint: item.chat_endpoint || "",
@@ -5896,7 +5981,7 @@ function mapAccountItem(item, prev) {
     plan: {
       // Plan version from the backend (tier.package). Never fall back to the
       // long note text; that stretched the table into a horizontal scroll.
-      name: planVersionLabel(plan.name, region, plan),
+      name: plan.name ? planVersionLabel(plan.name, region, plan) : "—",
       type: plan.trial ? "trial" : (plan.paid ? "paid" : "free"),
       paid: !!plan.paid,
       trial: !!plan.trial,
@@ -5980,7 +6065,7 @@ function mapAccountItem(item, prev) {
 // a newer refresh or a re-opened modal. Older requests are NOT aborted: a
 // canceled browser fetch cancels the host request context, which the host logs
 // as "management handler ... context canceled".
-const accountRequestSeq = {};
+const accountRequestSeq = Object.create(null);
 function nextAccountRequestSeq(id) {
   accountRequestSeq[id] = (accountRequestSeq[id] || 0) + 1;
   return { seq: accountRequestSeq[id], controller: null };
@@ -5998,67 +6083,56 @@ function invalidateAccountUsage(id) {
   }
 }
 
-function applyAccountDetail(rawItem) {
-  const mapped = mapAccountItem(rawItem);
-  const index = accounts.findIndex((entry) => entry.id === mapped.id);
-  if (index >= 0) {
-    const existing = accounts[index];
-    // MERGE, never wholesale-replace. The detail endpoint is a SUBSET of the
-    // list view: fields it did not carry (disabled/priority/weight/tokenQuota/
-    // modelUsage/todayConsumed + rich sections whose upstream refresh failed)
-    // must survive. Presence is judged on the RAW detail payload, not on the
-    // defaulted mapped object (mapped always has credits/priority/weight=0).
-    const has = (k) => Object.prototype.hasOwnProperty.call(rawItem, k) && rawItem[k] !== undefined && rawItem[k] !== null;
-    const merged = Object.assign({}, existing, mapped);
-    // Restore preserved sections when the detail payload did not supply them.
-    if (!has("credits")) {
-      merged.credits = existing.credits;
-    } else {
-      // Field-level credits merge: a detail snapshot that omits packages (or
-      // carries an empty one after an upstream refresh failure) must not wipe
-      // the already-rendered breakdown.
-      merged.credits = Object.assign({}, existing.credits, mapped.credits);
-      if (!Array.isArray(rawItem.credits.packages) || rawItem.credits.packages.length === 0) {
-        merged.credits.packages = existing.credits.packages || [];
-      }
-    }
-    if (!has("plan")) merged.plan = existing.plan;
-    if (!has("checkin")) merged.checkin = existing.checkin;
-    if (!has("priority")) merged.priority = existing.priority;
-    if (!has("weight")) merged.weight = existing.weight;
-    if (!has("disabled")) merged.disabled = existing.disabled;
-    if (!has("note")) merged.note = existing.note;
-    if (!has("token_quota") && !has("tokenQuota")) merged.tokenQuota = existing.tokenQuota;
-    if (!has("model_usage") && !has("modelUsage")) merged.modelUsage = existing.modelUsage;
-    if (!has("today_consumed") && !has("todayConsumed")) merged.todayConsumed = existing.todayConsumed;
-    if (!has("credit_history") && !has("creditHistory")) merged.creditHistory = existing.creditHistory;
-    // Credential validity: the detail endpoint is a subset and older hosts may
-    // omit token_expires_at; never let a missing/zero value wipe the date the
-    // account list already rendered (the column flickered to "—" after a
-    // detail refresh or an event-driven hit).
-    if (!has("token_expires_at") && !has("tokenExpiresAt")) {
-      merged.tokenExpiresAt = existing.tokenExpiresAt;
-    } else if (!(Number(merged.tokenExpiresAt) > 0) && Number(existing.tokenExpiresAt) > 0) {
-      merged.tokenExpiresAt = existing.tokenExpiresAt;
-    }
-    merged.autoClaim = existing.autoClaim;
-    merged.growth = existing.growth;
-    merged.models = existing.models || mapped.models;
-    merged._ord = existing._ord;
-    accounts[index] = merged;
-  } else {
-    accounts.push(mapped);
+// Basic receipts, status rows, full snapshots and detail have different field
+// sets. Only fields actually supplied by the server may replace existing data.
+function mergeAccountRow(item, prev) {
+  const next = mapAccountItem(item, prev);
+  if (!prev) return next;
+  const fields = {
+    nickname: ["nickname"], uid: ["uid_masked"], region: ["region"], provider: ["provider"],
+    product: ["product"], productLabel: ["product_label", "product"], status: ["status"],
+    disabled: ["disabled"], unavailable: ["unavailable"], statusMessage: ["status_message", "status"],
+    latestRequestStatus: ["latest_request_status", "latest_request"], lastRequestAt: ["last_request_at", "latest_request"],
+    lastCheckAt: ["last_check_at"], success: ["success"], failed: ["failed"], note: ["note"],
+    priority: ["priority"], weight: ["weight"], domain: ["domain"], platform: ["platform"],
+    chatEndpoint: ["chat_endpoint"], proxy: ["proxy_url", "proxy"], createdAt: ["created_at"],
+    tokenQuota: ["token_quota", "tokenQuota"], modelUsage: ["model_usage", "modelUsage"],
+    creditsFloor: ["credits_floor", "creditsFloor"], todayConsumed: ["today_consumed"],
+    creditHistory: ["credit_history", "creditHistory"]
+  };
+  for (const [key, aliases] of Object.entries(fields)) {
+    if (!aliases.some(k => item[k] != null) && prev[key] !== undefined) next[key] = prev[key];
   }
-  invalidateAccountUsage(mapped.id);
-  // Only redraw the views that depend on account data; the old renderAll()
-  // rebuilt all 12 renderers (including scheduling/models/health) on every
-  // detail refresh and made the modal feel sluggish.
+  for (const key of ["plan", "credits", "checkin"]) {
+    if (next[key + "Pending"] && prev[key]) {
+      next[key] = prev[key];
+      next[key + "Pending"] = prev[key + "Pending"];
+    }
+  }
+  if (item.credits && !item.credits.error && prev.credits && !item.credits.packages?.length) {
+    next.credits.packages = prev.credits.packages || [];
+  }
+  if (!next.tokenExpiresAt) next.tokenExpiresAt = prev.tokenExpiresAt;
+  next.ui = { ...prev.ui, ...next.ui };
+  next.growth = prev.growth;
+  next.models = prev.models || [];
+  next._ord = prev._ord;
+  return { ...prev, ...next };
+}
+
+function applyAccountDetail(rawItem) {
+  const index = accounts.findIndex(a => a.id === rawItem.auth_index && !a.pendingIndex);
+  if (index < 0) return false; // details never establish membership
+  const row = accounts[index] = mergeAccountRow(rawItem, accounts[index]);
+  invalidateAccountUsage(row.id);
   renderAccountDataViews();
-  if (state.tab === "activity" || state.tab === "accounts") renderActivitySummary();
   refreshOpenAccountModalIfSafe();
+  saveAccountCache();
+  return true;
 }
 
 async function refreshAccountDetail(id) {
+  if (!hasAccountIndex(id)) return false;
   const { seq } = nextAccountRequestSeq(id);
   try {
     const init = { credentials: "same-origin" };
@@ -6071,9 +6145,8 @@ async function refreshAccountDetail(id) {
     // pass the account object to mapAccountItem (passing the wrapper made every
     // field undefined and reset credits/status to zero).
     const item = body.account && typeof body.account === "object" ? body.account : body;
-    if (!item || item.error) return false;
-    applyAccountDetail(item);
-    return true;
+    if (!item || item.error || item.auth_index !== id || staleAccountVersion(body)) return false;
+    return applyAccountDetail(item);
   } catch (_) {
     return false;
   }
@@ -6104,7 +6177,11 @@ function restoreAccountCache() {
 
 function saveAccountCache() {
   try {
-    if (!accounts.length) return;
+    if (!accounts.length) {
+      localStorage.removeItem(ACCOUNT_CACHE_KEY);
+      sessionStorage.removeItem(ACCOUNT_CACHE_KEY);
+      return;
+    }
     // Drop large per-model ledgers from the cache; the live endpoints reload
     // them. Keeping only the account shell keeps localStorage well under quota.
     const cachedAccounts = accounts.map((item) => ({
@@ -6118,80 +6195,265 @@ function saveAccountCache() {
   } catch (_) { /* storage may be unavailable or full */ }
 }
 
-// The status endpoint only reads local host credential metadata. Populate the
-// account list from it before the richer /accounts request so a slow WorkBuddy
-// upstream can never leave the panel blank.
-let accountListFastSeq = 0;
+// cursor covers a complete prefix of the log. Receipts ahead of it protect
+// only their own row; they never consume intervening changes.
+const accountSync = {
+  instance: "", cursor: null, epoch: 0, pending: new Map(), retired: new Set(),
+  reading: false, retryAt: 0, backoff: 0, reset: false
+};
+const accountRowId = item => item.auth_index || item.row_key || item.auth_id || item.name;
+const hasAccountIndex = id => accounts.some(a => a.id === id && !a.pendingIndex);
+const versioned = data => !!data.instance_id && Number.isSafeInteger(data.revision) && data.revision >= 0;
+function staleAccountVersion(data) {
+  if (data.instance_id && accountSync.instance && data.instance_id !== accountSync.instance) return true;
+  if (!versioned(data)) return false;
+  if (data.revision < accountSync.cursor) return true;
+  for (const pending of accountSync.pending.values()) if (pending.revision > data.revision) return true;
+  return false;
+}
+
+function findAccountRow(item, rows = accounts) {
+  const direct = item.auth_index && rows.find(a => !a.pendingIndex && a.id === item.auth_index);
+  if (direct) return direct;
+  const stable = item.row_key && rows.find(a => a.rowKey === item.row_key);
+  if (stable) return stable;
+  // A file can back several virtual accounts. Never collapse two formal
+  // indices or guess among ambiguous matches, even if the UID is the same.
+  const names = [item.auth_id, item.name].filter(Boolean);
+  if (!names.length) return;
+  const matches = rows.filter(a => (!item.provider || a.provider === item.provider) &&
+    (names.includes(a.authId) || names.includes(a.fileName)));
+  if (matches.length !== 1) return;
+  const match = matches[0];
+  if ((!item.auth_index && !item.row_key) || match.pendingIndex || (!item.auth_index && !match.rowKey)) return match;
+}
+
+function invalidateAccountReads(id) {
+  nextAccountRequestSeq(id);
+  if (state.usageFlow?.accountId === id) {
+    usageFlowReqSeq++;
+    state.usageFlow.loading = false;
+    invalidateAccountUsage(id);
+  }
+}
+
+function migrateAccountRow(prev, next) {
+  if (!prev || prev.id === next.id) return;
+  invalidateAccountReads(prev.id);
+  if (state.accountModalId === prev.id) state.accountModalId = next.id;
+  if (state.growthAccountId === prev.id) state.growthAccountId = next.id;
+  if (state.usageFlow?.accountId === prev.id) state.usageFlow.accountId = next.id;
+  if (state.highlightId === prev.id) state.highlightId = next.id;
+  if (state.locateId === prev.id) state.locateId = next.id;
+  for (const cache of [state.creditExpanded, state.growthHydrated]) {
+    if (Object.hasOwn(cache, prev.id)) {
+      cache[next.id] = cache[prev.id];
+      delete cache[prev.id];
+    }
+  }
+  accountSync.pending.delete(prev.id);
+}
+
+function publishAccountRows() {
+  const current = state.growthAccountId;
+  if (current !== "all" && !hasAccountIndex(current)) {
+    state.growthAccountId = accounts.find(a => !a.pendingIndex && a.region === "cn")?.id || "";
+  }
+  renderAccountDataViews();
+  refreshOpenAccountModalIfSafe();
+  if (state.tab === "sched") renderScheduling();
+  if (state.tab === "health") renderHealth();
+  if (state.tab === "activity") { renderAutoClaim(); renderGrowth(); }
+  saveAccountCache();
+}
+
+function advanceAccountCursor(revision) {
+  accountSync.cursor = revision;
+  for (const [id, pending] of accountSync.pending) {
+    if ((pending.revision != null && pending.revision <= revision) || pending.until <= Date.now()) accountSync.pending.delete(id);
+  }
+}
+
+function commitAccountSnapshot(data, epoch, fast = false) {
+  const items = fast ? data.items : data.accounts;
+  if (!Array.isArray(items) || items.some(item => !item || !accountRowId(item))) return false;
+  const tagged = versioned(data);
+  const switched = tagged && accountSync.instance && data.instance_id !== accountSync.instance;
+  if (accountSync.retired.has(data.instance_id) || (switched && fast)) return false;
+  if (epoch !== accountSync.epoch && (!tagged || switched || accountSync.cursor !== null)) return false;
+  if (switched) {
+    accountSync.retired.add(accountSync.instance);
+    accountSync.pending.clear();
+    accountSync.cursor = null;
+    accounts.forEach(a => invalidateAccountReads(a.id));
+  } else if ((tagged && data.revision < accountSync.cursor) || (!tagged && accountSync.cursor !== null)) return false;
+  if (tagged) accountSync.instance = data.instance_id;
+  const byId = new Map(accounts.map(a => [a.id, a]));
+  const byKey = new Map(accounts.filter(a => a.rowKey).map(a => [a.rowKey, a]));
+  // File fallback must be unique on BOTH sides. Several new virtual rows can
+  // otherwise all claim the same temporary row and lose a formal account.
+  const matches = new Map();
+  const candidates = items.map(item => {
+    const exact = byId.get(accountRowId(item)) || (item.row_key && byKey.get(item.row_key));
+    const prev = exact || findAccountRow(item);
+    if (prev) matches.set(prev, (matches.get(prev) || 0) + 1);
+    return { item, prev, exact };
+  });
+  const mapped = [], consumed = new Set();
+  const protectedRow = prev => {
+    const pending = accountSync.pending.get(prev.id);
+    return pending && (pending.revision == null ? pending.until > Date.now() : !tagged || pending.revision > data.revision);
+  };
+  for (const { item, prev: candidate, exact } of candidates) {
+    const prev = exact || (matches.get(candidate) === 1 ? candidate : undefined);
+    if (prev && consumed.has(prev)) continue;
+    if (prev) consumed.add(prev);
+    const keep = prev && protectedRow(prev) && (accountSync.pending.get(prev.id).revision != null || !item.auth_index);
+    const row = keep ? prev : mergeAccountRow(item, prev);
+    if (!keep && prev) {
+      accountSync.pending.delete(prev.id);
+      // An unversioned detail started before this snapshot is no longer current.
+      if (accountRequestSeq[prev.id]) nextAccountRequestSeq(prev.id);
+    }
+    migrateAccountRow(prev, row);
+    mapped.push(row);
+  }
+  for (const prev of accounts) {
+    if (consumed.has(prev)) continue;
+    if (protectedRow(prev)) mapped.push(prev);
+    else cleanupRemovedAccount(prev.id);
+  }
+  mapped.forEach((row, i) => row._ord = i);
+  accounts.splice(0, accounts.length, ...mapped);
+  accountSync.epoch++;
+  if (tagged) advanceAccountCursor(data.revision);
+  if (!fast) accountSync.reset = false;
+  if (data.ui_summary) uiSummary = data.ui_summary;
+  publishAccountRows();
+  if (state.tab !== "sched") renderScheduling();
+  renderModels();
+  // Schedule decoration is independent of membership and the full-read lock.
+  void hydrateAutoClaim();
+  return true;
+}
+
+function applyAccountUpsert(item, prev) {
+  const row = mergeAccountRow(item, prev);
+  migrateAccountRow(prev, row);
+  invalidateAccountReads(row.id);
+  if (prev) accounts[accounts.indexOf(prev)] = row;
+  else accounts.push(row);
+  return row;
+}
+
+function applyAccountRemoval(row) {
+  cleanupRemovedAccount(row.id);
+  accounts.splice(accounts.indexOf(row), 1);
+}
+
+function publishAccountChanges(changed, locate) {
+  if (!changed.size) return;
+  accountSync.epoch++;
+  if (locate) focusAccountRow(locate);
+  publishAccountRows();
+  // Enrich only affected, still-present formal identities, after committing the views.
+  for (const id of changed) if (hasAccountIndex(id)) void refreshAccountDetail(id);
+  // The previous schedule read belongs to the old epoch. Refresh once per batch.
+  if (accounts.some(a => !a.pendingIndex)) void hydrateAutoClaim();
+}
+
+function applyAccountReceipts(receipts) {
+  let last;
+  const changed = new Set();
+  for (const receipt of receipts) {
+    const item = receipt?.account;
+    if (!item || item.error || !accountRowId(item) || !(item.provider || item.region)) continue;
+    const tagged = versioned(receipt);
+    if (accountSync.retired.has(receipt.instance_id)) continue;
+    if (tagged && accountSync.instance && receipt.instance_id !== accountSync.instance) {
+      void resetAccountSnapshot();
+      continue;
+    }
+    if (tagged) accountSync.instance = receipt.instance_id;
+    const prev = findAccountRow(item);
+    const pending = prev && accountSync.pending.get(prev.id);
+    if (tagged && (receipt.revision <= (accountSync.cursor ?? -1) || receipt.revision <= pending?.revision)) {
+      if (prev) last = prev;
+      continue;
+    }
+    last = applyAccountUpsert(item, prev);
+    accountSync.pending.set(last.id, tagged ? { revision: receipt.revision } : { until: Date.now() + 10000 });
+    changed.add(last.id);
+  }
+  if (last && !changed.size) { focusAccountRow(last); renderAccountDataViews(); }
+  publishAccountChanges(changed, last);
+  if (changed.size && accountSync.cursor == null && !accountsHydrateInFlight) void hydrateFromManagement();
+  return last;
+}
+
+function applyAccountChanges(data, since) {
+  // Validate the entire batch before mutating anything. Never consume a gap
+  // or replay a superseded update over a newer direct receipt.
+  const changes = data.changes;
+  if (data.reset_required || !versioned(data) || data.instance_id !== accountSync.instance ||
+      (data.from_revision != null && data.from_revision !== since) || !Array.isArray(changes) ||
+      data.revision !== since + changes.length || changes.some((c, i) => !c || c.revision !== since + i + 1 ||
+        !(c.op === "upsert" ? c.account && accountRowId(c.account) : c.op === "remove" && accountRowId(c)))) return false;
+  const changed = new Set();
+  for (const change of changes) {
+    const item = change.op === "remove" ? change : change.account;
+    const prev = findAccountRow(item);
+    if (prev && accountSync.pending.get(prev.id)?.revision >= change.revision) continue;
+    if (change.op === "remove") {
+      if (prev) { applyAccountRemoval(prev); changed.add(prev.id); }
+    } else {
+      changed.add(applyAccountUpsert(item, prev).id);
+    }
+  }
+  advanceAccountCursor(data.revision);
+  publishAccountChanges(changed);
+  return true;
+}
+
+function resetAccountSnapshot() {
+  if (accountSync.reset && accountsHydrateInFlight) return accountsHydrateInFlight;
+  accountSync.reset = true;
+  accountSync.epoch++;
+  return hydrateFromManagement(true);
+}
+
+async function syncAccountChanges(immediate = false) {
+  const { instance, cursor } = accountSync;
+  if (document.hidden || accountSync.reading || !instance || (!immediate && accountSync.retryAt > Date.now())) return;
+  accountSync.reading = true;
+  try {
+    if (accountSync.reset || cursor == null) {
+      if (!await hydrateFromManagement()) throw new Error("snapshot unavailable");
+    } else {
+      const query = new URLSearchParams({ since: String(cursor), instance_id: instance });
+      const response = await managementFetch("/v0/management/plugins/workbuddy/accounts/changes?" + query, { credentials: "same-origin" });
+      if (!response.ok) throw new Error("changes unavailable");
+      const data = await response.json();
+      if (instance !== accountSync.instance || cursor !== accountSync.cursor || accountSync.reset) return;
+      if (!applyAccountChanges(data, cursor) && !await resetAccountSnapshot()) throw new Error("reset unavailable");
+    }
+    accountSync.backoff = 0;
+    accountSync.retryAt = Date.now() + (state.tab === "accounts" ? 0 : 5000);
+  } catch (_) {
+    accountSync.backoff = Math.min(30000, accountSync.backoff * 2 || 2000);
+    accountSync.retryAt = Date.now() + accountSync.backoff;
+  } finally { accountSync.reading = false; }
+}
+
 async function hydrateAccountListFast() {
-  const seq = ++accountListFastSeq;
+  const epoch = accountSync.epoch;
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/accounts/status", { credentials: "same-origin" });
     if (!response.ok) return false;
     const data = await response.json();
-    if (seq !== accountListFastSeq) return false;
-    const items = Array.isArray(data.items) ? data.items : [];
-    if (!items.length) return false;
-    // The status endpoint includes every provider (CodeArts included) from the
-    // same host auth list as /accounts, so its ID set is authoritative: rows it
-    // omits were deleted in host credential management and must NOT be carried
-    // over as ghosts (preserving them kept deleted accounts on screen and made
-    // the id-set comparison below never converge).
-    // The status endpoint lacks credits/plan/checkin/daily/nickname. Build
-    // placeholder rows but merge any richer data already cached for the same
-    // account so we don't flash 0 credits / unknown plan / *** uid. Crucially, do
-    // NOT saveAccountCache() here: persisting the partial skeleton would corrupt
-    // the on-disk cache that the full /accounts hydration relies on.
-    const existingById = new Map(accounts.map((a) => [a.id, a]));
-    const mapped = items.map((item) => {
-      const itemId = item.auth_index || item.auth_id || item.name;
-      const prev = existingById.get(itemId);
-      // Pass prev so mapAccountItem carries the hydrated autoClaim over; passing
-      // it only AFTER construction already reset the row to 09:00.
-      const placeholder = mapAccountItem(item, prev);
-      if (!prev) return placeholder;
-      return Object.assign(placeholder, {
-        // This branch merges a status placeholder over an existing hydrated row:
-        // keep the rich data from the previous full sync. Fresh status/disabled
-        // values live on the placeholder, so they must be copied back explicitly
-        // or Object.assign would leave the stale prev values in place.
-        status: placeholder.status,
-        statusMessage: placeholder.statusMessage,
-        unavailable: placeholder.unavailable,
-        disabled: placeholder.disabled,
-        latestRequestStatus: placeholder.latestRequestStatus || prev.latestRequestStatus,
-        lastRequestAt: placeholder.lastRequestAt || prev.lastRequestAt,
-        // region: the status endpoint infers cn/intl from the provider name, but
-        // /accounts infers it from the auth domain (authoritative). Prefer the
-        // previously hydrated region over the weaker status guess.
-        region: prev.region || placeholder.region,
-        credits: prev.credits || placeholder.credits,
-        plan: prev.plan || placeholder.plan,
-        checkin: prev.checkin || placeholder.checkin,
-        nickname: placeholder.nickname && placeholder.nickname !== "WorkBuddy" ? placeholder.nickname : (prev.nickname || placeholder.nickname),
-        creditHistory: prev.creditHistory || placeholder.creditHistory,
-        todayConsumed: prev.todayConsumed !== undefined ? prev.todayConsumed : placeholder.todayConsumed,
-        tokenExpiresAt: (Number(placeholder.tokenExpiresAt) > 0 ? placeholder.tokenExpiresAt : (Number(prev.tokenExpiresAt) || 0)),
-        tokenQuota: prev.tokenQuota || placeholder.tokenQuota,
-        modelUsage: prev.modelUsage || placeholder.modelUsage,
-        autoClaim: prev.autoClaim || placeholder.autoClaim,
-        // status-only placeholder carries just the 4 status ui fields; keep the
-        // previously computed rich ui block (quota/scheduling/expiry) so cards
-        // and columns don't flash to zeros during the fast path.
-        ui: Object.assign({}, prev.ui || {}, placeholder.ui || {})
-      });
-    });
-    accounts.splice(0, accounts.length, ...mapped);
-    state.growthAccountId = (mapped.find((item) => item.region === "cn") || mapped[0] || {}).id || state.growthAccountId;
-    // Re-hydrate the schedule before painting: the fast path rebuilds rows from
-    // the status endpoint, which does not carry auto-claim state.
-    await hydrateAutoClaim();
-    renderAccountDataViews();
-    renderScheduling();
-    renderModels();
-    return true;
-  } catch (_) {
-    return false;
-  }
+    if (!data.items?.length || epoch !== accountSync.epoch) return false;
+    return commitAccountSnapshot(data, epoch, true);
+  } catch (_) { return false; }
 }
 
 let accountsHydrateSeq = 0;
@@ -6229,44 +6491,15 @@ async function hydrateFromManagement(force = false) {
 async function hydrateFromManagementRun(force) {
   const seq = ++accountsHydrateSeq;
   try {
-    if (!accounts.length) await hydrateAccountListFast();
+    if (!accounts.length && !accountSync.reset && !accountSync.instance) await hydrateAccountListFast();
+    const epoch = accountSync.epoch;
     const suffix = force ? "?fresh=1" : "";
     const response = await managementFetch("/v0/management/plugins/workbuddy/accounts" + suffix, { credentials: "same-origin" });
     if (!response.ok) return false;
-    const data = await response.json().catch(() => null);
-    // A successful response with accounts:[] is a LEGAL empty list (all auth
-    // files removed); only a missing/corrupt accounts field is a failure.
-    if (!data || !Array.isArray(data.accounts)) return false;
-    if (seq !== accountsHydrateSeq) return false;
-    if (data.ui_summary && typeof data.ui_summary === "object") uiSummary = data.ui_summary;
-    const existingById = new Map(accounts.map((a) => [a.id, a]));
-    const mapped = data.accounts.map((item) => mapAccountItem(item, existingById.get(item.auth_index || item.auth_id || item.name)));
-    // Stable-ID set merge: replace in place, drop removed IDs and clean their
-    // per-account UI state (selection, modal, cached flow, growth hydration).
-    const nextIds = new Set(mapped.map((item) => item.id));
-    accounts.forEach((old) => {
-      if (!nextIds.has(old.id)) cleanupRemovedAccount(old.id);
-    });
-    accounts.splice(0, accounts.length, ...mapped);
-    if (force) {
-      // Explicit refresh retries failed/previous growth aggregate loads.
-      state.growthHydrated = {};
-    }
-    const keepGid = state.growthAccountId;
-    const gidStillValid = keepGid === "all" || mapped.some((item) => item.id === keepGid);
-    state.growthAccountId = gidStillValid ? keepGid : ((mapped.find((item) => item.region === "cn") || mapped[0] || {}).id || "");
-    // Paint the freshly fetched rows BEFORE awaiting auto-claim state: that read
-    // only decorates the scheduling/activity sections, and a slow or stuck one
-    // kept a newly added account off-screen even though the list already held it.
-    // Targeted re-render instead of renderAll: account data views plus the
-    // scheduling/model surfaces that consume account summaries. This preserves
-    // scroll/focus and avoids rebuilding unrelated editors on every poll.
-    renderAccountDataViews();
-    renderScheduling();
-    renderModels();
-    await hydrateAutoClaim();
-    saveAccountCache();
-    return true;
+    const data = await response.json();
+    if (!data || seq !== accountsHydrateSeq) return false;
+    if (force) state.growthHydrated = {};
+    return commitAccountSnapshot(data, epoch);
   } catch (_) {
     // Static preview (file://) or a non-CPA host: leave the account list empty.
     return false;
@@ -6277,6 +6510,10 @@ async function hydrateFromManagementRun(force) {
 // that disappeared from the authoritative full list.
 function cleanupRemovedAccount(id) {
   if (!id) return;
+  invalidateAccountReads(id);
+  accountSync.pending.delete(id);
+  if (state.locateId === id) state.locateId = "";
+  if (state.highlightId === id) state.highlightId = "";
   delete state.growthHydrated[id];
   delete state.creditExpanded[id];
   if (state.growthAccountId === id) state.growthAccountId = "";
@@ -6298,91 +6535,8 @@ let statusSyncInFlight = false;
 async function syncAccountStatuses() {
   if (statusSyncInFlight || document.hidden) return;
   statusSyncInFlight = true;
-  const seq = beginRegionRequest("status");
-  try {
-    const response = await managementFetch("/v0/management/plugins/workbuddy/accounts/status", { credentials: "same-origin" });
-    if (!response.ok) return;
-    const data = await response.json();
-    if (!isCurrentRegionRequest("status", seq)) return;
-    const items = Array.isArray(data.items) ? data.items : [];
-    // Compare stable ID SETS, not counts: an equal-length A→B replacement
-    // (same count, different auth_index) must trigger a full refresh and drop
-    // the removed account. An empty list is a legal authoritative answer (all
-    // credentials removed) and must clear the table rather than leave ghosts.
-    // A partial poll that omits rows does not clear.
-    const statusIds = new Set(items.map((item) => item.auth_index || item.auth_id || item.name));
-    const accountIds = new Set(accounts.map((a) => a.id));
-    const sameSet = statusIds.size === accountIds.size && [...statusIds].every((id) => accountIds.has(id));
-    if (!sameSet) {
-      // Credential added/removed elsewhere: refresh the rich account view in
-      // the background (the full list is authoritative for deletions).
-      hydrateFromManagement(true);
-      return;
-    }
-    if (!items.length) return;
-    const byId = new Map(items.map((item) => [item.auth_index || item.auth_id, item]));
-    let changed = false;
-    accounts.forEach((account) => {
-      const item = byId.get(account.id);
-      if (!item) return;
-      const disabled = !!item.disabled;
-      const status = item.status || "unknown";
-      const statusMessage = item.status_message || "";
-      const unavailable = !!item.unavailable;
-      const latestStatus = item.latest_request_status || item.last_status || account.latestRequestStatus || "";
-      // Normalize here too: the status poll may return an ISO timestamp while
-      // a legacy cached row held a bucket label; both become one point-in-time
-      // "MM-DD HH:mm" string before comparison/storage.
-      const lastRequestAt = item.last_request_at
-        ? normalizeTimeShort(item.last_request_at)
-        : (account.lastRequestAt || "");
-      const lastCheckAt = item.last_check_at ? normalizeTimeShort(item.last_check_at) : (account.lastCheckAt || "");
-      // Schedule priority/weight: the smart scheduler writes these into the auth
-      // doc; the status endpoint now carries them so the 调度中心 reflects the
-      // new values within the 2.5s poll instead of waiting ~1 minute for a full
-      // /accounts reload. Only apply when the field is present (accounts with no
-      // schedule value keep their current/default).
-      const hasPriority = item.priority !== undefined && item.priority !== null;
-      const hasWeight = item.weight !== undefined && item.weight !== null;
-      const nextPriority = hasPriority ? (Number(item.priority) || 0) : account.priority;
-      const nextWeight = hasWeight ? (Number(item.weight) || 0) : account.weight;
-      let schedChanged = false;
-      if (account.disabled !== disabled || account.status !== status || account.statusMessage !== statusMessage || account.unavailable !== unavailable
-          || account.latestRequestStatus !== latestStatus || account.lastRequestAt !== lastRequestAt || account.lastCheckAt !== lastCheckAt) {
-        account.disabled = disabled;
-        account.status = status;
-        account.statusMessage = statusMessage;
-        account.unavailable = unavailable;
-        account.latestRequestStatus = latestStatus;
-        account.lastRequestAt = lastRequestAt;
-        account.lastCheckAt = lastCheckAt;
-        changed = true;
-      }
-      // Status-derived ui fields from health.StatusUI (pure mapping).
-      if (item.ui && typeof item.ui === "object") {
-        account.ui = Object.assign({}, account.ui || {}, item.ui);
-        changed = true;
-      }
-      if (nextPriority !== account.priority || nextWeight !== account.weight) {
-        account.priority = nextPriority;
-        account.weight = nextWeight;
-        schedChanged = true;
-      }
-    });
-    if (changed) {
-      renderAccountDataViews();
-      refreshOpenAccountModalIfSafe();
-      saveAccountCache();
-    }
-    if (schedChanged) {
-      // Redraw the 调度中心 so priority/weight bars reflect the write immediately.
-      renderScheduling();
-    }
-  } catch (_) {
-    // Preview mode or transient host error.
-  } finally {
-    if (isCurrentRegionRequest("status", seq)) statusSyncInFlight = false;
-  }
+  try { return await refreshStatusOnly(); }
+  finally { statusSyncInFlight = false; }
 }
 
 let tokenSyncInFlight = false;
@@ -6390,15 +6544,16 @@ async function syncTokenQuota() {
   if (tokenSyncInFlight || document.hidden) return;
   tokenSyncInFlight = true;
   const seq = beginRegionRequest("tokenQuota");
+  const epoch = accountSync.epoch;
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/token-quota", { credentials: "same-origin" });
     if (!response.ok) return;
     const data = await response.json();
-    if (!isCurrentRegionRequest("tokenQuota", seq)) return;
+    if (epoch !== accountSync.epoch || staleAccountVersion(data) || !isCurrentRegionRequest("tokenQuota", seq)) return;
     const items = Array.isArray(data.items) ? data.items : (Array.isArray(data.accounts) ? data.accounts : []);
     let changed = false;
     items.forEach((item) => {
-      const account = accounts.find((entry) => entry.id === item.auth_index);
+      const account = accounts.find((entry) => !entry.pendingIndex && entry.id === item.auth_index);
       if (!account) return;
       const previous = amTokenQuota(account);
       const previousUsage = JSON.stringify(account.modelUsage || []);
@@ -6423,18 +6578,19 @@ async function syncAccountCredits() {
   if (creditSyncInFlight || document.hidden) return;
   creditSyncInFlight = true;
   const seq = beginRegionRequest("credits");
+  const epoch = accountSync.epoch;
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/accounts/credits", { credentials: "same-origin" });
     if (!response.ok) return;
     const data = await response.json();
-    if (!isCurrentRegionRequest("credits", seq)) return;
+    if (epoch !== accountSync.epoch || staleAccountVersion(data) || !isCurrentRegionRequest("credits", seq)) return;
     const items = Array.isArray(data.items) ? data.items : [];
     // Track the host's calendar day so the "today consumed" bucket matches the
     // timezone credit_history timestamps are written in.
     if (data.server_date) state.serverDate = String(data.server_date);
     let changed = false;
     items.forEach((item) => {
-      const account = accounts.find((entry) => entry.id === item.auth_index);
+      const account = accounts.find((entry) => !entry.pendingIndex && entry.id === item.auth_index);
       if (!account) return;
       // Server-computed today's consumption rides in the same response as the
       // balance, so the consumed card and balance card always agree.
@@ -6462,6 +6618,7 @@ async function syncAccountCredits() {
         }
       }
       if (item.remain !== undefined || item.used !== undefined || item.size !== undefined) {
+        if (account.creditsPending) { account.creditsPending = false; changed = true; }
         const remain = Number(item.remain) || 0;
         const used = Number(item.used) || 0;
         const size = Number(item.size) || 0;
@@ -6493,7 +6650,8 @@ async function syncAccountCredits() {
         account.ui = Object.assign({}, account.ui || {}, item.ui);
         changed = true;
       }
-      if (item.plan) {
+      if (item.plan?.name) {
+        account.planPending = false;
         const nextPlan = {
           name: item.plan.name || account.plan.name,
           type: item.plan.trial ? "trial" : (item.plan.paid ? "paid" : "free"),
@@ -6530,6 +6688,7 @@ async function syncAccountCredits() {
       // object without real today_checked_in/lit values, and merging it would
       // overwrite a correct "done/lit" state with false/0.
       if (item.checkin && !item.checkin.error) {
+        if (account.checkinPending) { account.checkinPending = false; changed = true; }
         const nextCheckin = {
           supported: item.checkin.supported !== false,
           done: !!item.checkin.today_checked_in,
@@ -6571,10 +6730,11 @@ async function syncAccountCredits() {
         }
       }
     });
-    // The credits poll carries a fresh backend ui_summary (computed from the
-    // same freshly-fetched balances/status). Apply it so every card and tab
-    // count stays in lockstep instead of sticking at the page-load snapshot.
-    if (data.ui_summary && typeof data.ui_summary === "object") applyUiSummary(data.ui_summary);
+    // Credits are decoration, not a membership snapshot.
+    if (data.ui_summary && typeof data.ui_summary === "object") {
+      const { account_count, cn_count, intl_count, ca_count, ...summary } = data.ui_summary;
+      applyUiSummary(summary);
+    }
     // Always redraw the summary cards on every credit poll so the "today
     // consumed" cards refresh in lockstep with the available-balance cards
     // (both are computed from the same account snapshot here). Tying this to
@@ -6617,16 +6777,17 @@ async function syncAccountCredits() {
 let autoClaimHydrateSeq = 0;
 async function hydrateAutoClaim() {
   const seq = ++autoClaimHydrateSeq;
+  const epoch = accountSync.epoch;
   try {
     const response = await managementFetch("/v0/management/plugins/workbuddy/growth/auto-claim", { credentials: "same-origin" });
-    if (seq !== autoClaimHydrateSeq) return false;
+    if (seq !== autoClaimHydrateSeq || epoch !== accountSync.epoch) return false;
     if (!response.ok) return false;
     const data = await response.json();
-    if (seq !== autoClaimHydrateSeq) return false;
+    if (seq !== autoClaimHydrateSeq || epoch !== accountSync.epoch) return false;
     const items = Array.isArray(data.items) ? data.items : [];
     if (!items.length) return false;   // empty/error must NOT wipe a visible schedule
     items.forEach((item) => {
-      const account = accounts.find((entry) => entry.id === item.auth_index);
+      const account = accounts.find((entry) => !entry.pendingIndex && entry.id === item.auth_index);
       if (!account) return;
       // The backend marks rows it has never seen configured as `configured:false`.
       // Do not let such a default overwrite a non-default schedule we already show
@@ -6670,6 +6831,7 @@ function reportGrowthFocus(authIndex) {
 
 const growthHydrateSeq = {};
 async function hydrateGrowthFor(authIndex) {
+  if (!hasAccountIndex(authIndex)) return;
   const seq = (growthHydrateSeq[authIndex] || 0) + 1;
   growthHydrateSeq[authIndex] = seq;
   try {
@@ -6853,7 +7015,7 @@ if (previewActivityTab) {
   if (cid) setTimeout(() => { try { state.creditExpanded[cid] = true; renderCredits(); } catch(_){} }, 800);
 })();
 hydrateFromManagement().then(() => {
-  const cn = accounts.find((item) => item.region === "cn");
+  const cn = accounts.find((item) => !item.pendingIndex && item.region === "cn");
   if (cn) hydrateGrowthFor(cn.id);
   // Give the background enrichment a moment, then pull cached credit/plan
   // data without blocking the initial account render.
@@ -6861,6 +7023,7 @@ hydrateFromManagement().then(() => {
 });
 hydrateModelCatalog();
 upgradeNativeSelects();
+setInterval(() => { syncAccountChanges(); }, 1000);
 setInterval(() => { syncAccountStatuses(); }, 2500);
 setInterval(() => { syncTokenQuota(); }, 2500);
 setInterval(() => { syncAccountCredits(); }, 2500);
@@ -6893,7 +7056,8 @@ document.addEventListener("visibilitychange", () => {
     syncAccountStatuses();
     syncTokenQuota();
     syncAccountCredits();
-    hydrateFromManagement(true).catch(() => {});
+    if (accountSync.instance) void syncAccountChanges(true);
+    else void hydrateFromManagement();
     if (state.accountModalId && state.usageFlow && state.usageFlow.stale) {
       hydrateAccountUsage(state.accountModalId, state.usageFlow.range || "7d");
     }
@@ -6903,7 +7067,8 @@ window.addEventListener("focus", () => {
   syncAccountStatuses();
   syncTokenQuota();
   syncAccountCredits();
-  hydrateFromManagement(true).catch(() => {});
+  if (accountSync.instance) void syncAccountChanges(true);
+  else void hydrateFromManagement();
 });
 </script>
 </body>

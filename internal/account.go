@@ -22,6 +22,10 @@ func AccountFromEntry(e hostauth.HostAuthEntry) (*core.Account, error) {
 	if err != nil {
 		return nil, err
 	}
+	return accountFromDocument(e, raw)
+}
+
+func accountFromDocument(e hostauth.HostAuthEntry, raw []byte) (*core.Account, error) {
 	prov := ProvForAccountEntry(e, raw)
 	if prov == "" {
 		return nil, ErrNoProvider

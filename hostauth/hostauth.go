@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -327,13 +329,9 @@ func GetAuth(authIndex string) (raw []byte, resp HostAuthGetResp, err error) {
 		}
 		forgetDiskOnlyAuth(authIndex)
 	}
-	out, err := shared.HostCall("host.auth.get", shared.MustJSON(map[string]string{"auth_index": authIndex}))
-	if err == nil {
-		if derr := shared.DecodeResult(out, &resp); derr != nil {
-			err = fmt.Errorf("host.auth.get: %w", derr)
-		} else if len(resp.JSON) > 0 {
-			return resp.JSON, resp, nil
-		}
+	resp, err = GetAuthByIndexOnly(authIndex)
+	if err == nil && len(resp.JSON) > 0 {
+		return resp.JSON, resp, nil
 	}
 	// Host RPC failed or returned no document: fall back to scanning the auth
 	// directory (the credential may exist only on disk).
@@ -344,6 +342,22 @@ func GetAuth(authIndex string) (raw []byte, resp HostAuthGetResp, err error) {
 		return nil, resp, err
 	}
 	return resp.JSON, resp, nil
+}
+
+// GetAuthByIndexOnly reads one known host entry without GetAuth's scan fallback.
+func GetAuthByIndexOnly(authIndex string) (HostAuthGetResp, error) {
+	var resp HostAuthGetResp
+	if strings.TrimSpace(authIndex) == "" {
+		return resp, fmt.Errorf("auth_index required")
+	}
+	out, err := shared.HostCall("host.auth.get", shared.MustJSON(map[string]string{"auth_index": authIndex}))
+	if err != nil {
+		return resp, err
+	}
+	if err := shared.DecodeResult(out, &resp); err != nil {
+		return resp, fmt.Errorf("host.auth.get: %w", err)
+	}
+	return resp, nil
 }
 
 func getAuthFromDisk(authIndex string) ([]byte, HostAuthGetResp, bool) {
@@ -388,23 +402,63 @@ var (
 	authDirCached string
 )
 
-func authDirFromEntries(entries []HostAuthEntry) string {
-	for _, e := range entries {
-		if p := strings.TrimSpace(e.Path); p != "" {
-			dir := filepath.Dir(p)
-			if dir != "" && dir != "." {
-				authDirMu.Lock()
-				if authDirCached == "" {
-					authDirCached = dir
-				}
-				authDirMu.Unlock()
-				return dir
-			}
-		}
-	}
+// CachedAuthDir never calls the host. Only the host list and save responses
+// establish trust; passing a path to ReadSavedAuth cannot prime this cache.
+func CachedAuthDir() string {
 	authDirMu.Lock()
 	defer authDirMu.Unlock()
 	return authDirCached
+}
+
+// ResetAuthDir forgets both the directory and file references on host reload.
+func ResetAuthDir() {
+	authDirMu.Lock()
+	authDirCached = ""
+	authDirMu.Unlock()
+	diskOnlyMu.Lock()
+	diskOnlyAuths = map[string]diskAuthRef{}
+	diskOnlyMu.Unlock()
+}
+
+func samePath(a, b string) bool {
+	return a == b || (runtime.GOOS == "windows" && strings.EqualFold(a, b))
+}
+
+// Reject traversal before cleaning, including Windows device/UNC paths.
+func hostFileDir(path string) string {
+	path = filepath.FromSlash(path)
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.HasPrefix(path, `\\`) {
+		return ""
+	}
+	return filepath.Dir(path)
+}
+
+func rememberAuthDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	if cached := CachedAuthDir(); cached != "" {
+		return samePath(dir, cached)
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil || !samePath(dir, resolved) {
+		return false
+	}
+	authDirMu.Lock()
+	defer authDirMu.Unlock()
+	if authDirCached == "" {
+		authDirCached = dir
+	}
+	return samePath(authDirCached, dir)
+}
+
+func authDirFromEntries(entries []HostAuthEntry) string {
+	for _, e := range entries {
+		if dir := hostFileDir(strings.TrimSpace(e.Path)); rememberAuthDir(dir) {
+			return dir
+		}
+	}
+	return CachedAuthDir()
 }
 
 func AuthDir() string {
@@ -418,21 +472,96 @@ func AuthDir() string {
 	return authDirFromEntries(files)
 }
 
-// SaveAuth writes one auth file.
+// SaveReceipt is internal to the plugin. Never forward its physical path to UI.
+type SaveReceipt struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+// ErrSaveUnconfirmed means the host may have written the file before its reply
+// was lost. Callers must verify the target rather than replaying the write.
+var ErrSaveUnconfirmed = errors.New("host auth save not confirmed")
+
+func validAuthName(name string) bool {
+	return filepath.IsLocal(name) && !strings.ContainsAny(name, "/\\:\x00") &&
+		name == strings.TrimSpace(name) && strings.HasSuffix(strings.ToLower(name), ".json") && len(name) > len(".json")
+}
+
+// SaveAuth keeps the old API for callers that do not publish an account.
 func SaveAuth(name string, storageJSON []byte) error {
+	_, err := SaveAuthWithReceipt(name, storageJSON)
+	return err
+}
+
+// SaveAuthWithReceipt treats an OK envelope as the persistence boundary. Older
+// hosts may return no result or only a boolean. An unusable path does not undo
+// a confirmed save: callers can publish the just-saved data pending verification.
+func SaveAuthWithReceipt(name string, storageJSON []byte) (SaveReceipt, error) {
 	name = strings.TrimSpace(name)
-	if name == "" {
-		return fmt.Errorf("auth file name required")
-	}
 	if !strings.HasSuffix(strings.ToLower(name), ".json") {
 		name += ".json"
 	}
+	if !validAuthName(name) || !json.Valid(storageJSON) {
+		return SaveReceipt{}, fmt.Errorf("invalid auth file name or JSON")
+	}
 	out, err := shared.HostCall("host.auth.save", shared.MustJSON(map[string]any{"name": name, "json": json.RawMessage(storageJSON)}))
 	if err != nil {
-		return err
+		return SaveReceipt{}, fmt.Errorf("%w: %w", ErrSaveUnconfirmed, err)
 	}
-	var v any
-	return shared.DecodeResult(out, &v)
+	var env shared.Envelope
+	if json.Unmarshal(out, &env) != nil || (!env.OK && env.Error == nil) {
+		return SaveReceipt{}, ErrSaveUnconfirmed
+	}
+	if !env.OK {
+		return SaveReceipt{}, fmt.Errorf("%s: %s", env.Error.Code, env.Error.Message)
+	}
+	if string(env.Result) == "false" {
+		return SaveReceipt{}, fmt.Errorf("host rejected auth save")
+	}
+	receipt := SaveReceipt{Name: name}
+	var saved SaveReceipt
+	if json.Unmarshal(env.Result, &saved) == nil && (saved.Name == "" || samePath(saved.Name, name)) &&
+		samePath(filepath.Base(saved.Path), name) && rememberAuthDir(hostFileDir(saved.Path)) {
+		receipt.Path = filepath.FromSlash(saved.Path)
+	}
+	return receipt, nil
+}
+
+// ReadSavedAuth reads only the named file in a previously trusted host directory.
+// Root confines the open even if a link replaces the file after Lstat; SameFile
+// also rejects replacement by a different file within that directory.
+func ReadSavedAuth(receipt SaveReceipt) ([]byte, error) {
+	dir := CachedAuthDir()
+	if dir == "" || !validAuthName(receipt.Name) || !samePath(hostFileDir(receipt.Path), dir) ||
+		!samePath(filepath.Base(receipt.Path), receipt.Name) {
+		return nil, fmt.Errorf("invalid auth receipt")
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil || !samePath(dir, resolved) {
+		return nil, fmt.Errorf("invalid auth directory")
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	before, err := root.Lstat(receipt.Name)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular auth file")
+	}
+	file, err := root.Open(receipt.Name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	after, err := file.Stat()
+	if err != nil || !after.Mode().IsRegular() || !os.SameFile(before, after) {
+		return nil, fmt.Errorf("auth file changed during open")
+	}
+	return io.ReadAll(file)
 }
 
 // ProviderOfEntry classifies an auth entry to a core.Provider from the entry's

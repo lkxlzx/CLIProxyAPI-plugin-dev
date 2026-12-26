@@ -17,10 +17,8 @@ import (
 
 // buildAccountView builds the UI-facing view for one account. Shared by the
 // account list and the credits poll (which recomputes ui_summary after fresh
-// balances arrive). recordLedger controls whether the local credit ledger is
-// written; the credits poll already records it, so its summary rebuild skips
-// the duplicate write.
-func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Provider, region string, recordLedger bool) map[string]any {
+// balances arrive). Only the credits poll records balances and schedules writes.
+func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Provider, region string) map[string]any {
 	view := map[string]any{
 		"auth_index": e.AuthIndex,
 		"auth_id":    e.ID,
@@ -120,15 +118,9 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 			}
 		}
 		if cerr == nil && cr != nil {
-			if recordLedger && !e.Disabled {
-				internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
-			}
 			view["credits"] = creditSnapshotView(cr)
 			view["credit_history"] = internal.CreditHistoryFor(acc)
 			view["today_consumed"] = todayConsumedForCached(acc)
-			if !e.Disabled {
-				internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
-			}
 		}
 		if acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderCodeArts {
 			view["welfare_granted"] = internal.RoundCredit(internal.WelfareGrantedFor(acc))
@@ -212,27 +204,19 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 }
 
 func HandleAccountsList() internal.ManagementResponse {
-	files, err := hostauth.ListAuthFiles()
+	snapshot, err := internal.PanelAccounts(false)
 	if err != nil {
 		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error(), "accounts": []any{}, "summary": map[string]any{}})
 	}
-	accounts := make([]map[string]any, 0, len(files))
+	accounts := make([]map[string]any, 0, len(snapshot.Rows))
 	stats := map[string]int{"cn": 0, "intl": 0, "codearts": 0}
 	var totalRemain, totalUsed, totalSize float64
 
-	for _, e := range files {
-		acc, _ := internal.AccountFromEntry(e)
-		prov := core.Provider("")
-		if acc != nil {
-			prov = acc.Provider
-		} else if p := hostauth.ProviderOfEntry(e); p != "" {
-			prov = p
-		}
-		if prov == "" {
-			continue // unknown provider — skip
-		}
-		region := internal.ProviderRegion(prov)
-		view := buildAccountView(e, acc, prov, region, true)
+	for _, row := range snapshot.Rows {
+		e, region := row.Entry, row.Base.Region
+		acc, _ := row.Load()
+		view := buildAccountView(e, acc, row.Base.Provider, region)
+		row.ApplyBase(view)
 		if c, ok := view["credits"].(map[string]any); ok && !e.Disabled {
 			totalRemain += shared.ToFloat(c["remain"])
 			totalUsed += shared.ToFloat(c["used"])
@@ -255,6 +239,7 @@ func HandleAccountsList() internal.ManagementResponse {
 		"fetched_at":    time.Now().Format(time.RFC3339),
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{
+		"instance_id": snapshot.InstanceID, "revision": snapshot.Revision,
 		"summary":    summary,
 		"ui_summary": internal.SumUI(accounts),
 		"accounts":   accounts,
@@ -754,7 +739,7 @@ func HandleRefresh() internal.ManagementResponse {
 }
 
 func HandleAccountsCredits() internal.ManagementResponse {
-	files, err := hostauth.ListAuthFiles()
+	snapshot, err := internal.PanelAccounts(false)
 	if err != nil {
 		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error(), "items": []any{}})
 	}
@@ -771,10 +756,7 @@ func HandleAccountsCredits() internal.ManagementResponse {
 	// daily activity, cached credits) must stay visible and live. Only the
 	// credit fetch differs: disabled accounts use the persisted last-good
 	// snapshot instead of any upstream read.
-	entries := make([]hostauth.HostAuthEntry, 0, len(files))
-	for _, e := range files {
-		entries = append(entries, e)
-	}
+	entries := snapshot.Rows
 	results := make([]map[string]any, len(entries))
 	views := make([]map[string]any, len(entries))
 	const maxConc = 8
@@ -786,15 +768,16 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			e := entries[j]
-			acc, aerr := internal.AccountFromEntry(e)
+			row := entries[j]
+			e := row.Entry
+			acc, aerr := row.Load()
 			if aerr != nil || acc == nil {
 				return
 			}
 			// Piggyback a short-lived STS refresh in the BACKGROUND so CodeArts
 			// never 401s on the read without blocking the poll.
 			acc = internal.EnsureFreshCredentialAsync(core.Dispatch(acc.Provider), acc, e.AuthIndex)
-			it := map[string]any{"auth_index": e.AuthIndex, "auth_id": e.ID, "disabled": e.Disabled}
+			it := map[string]any{"row_key": row.Base.Key, "auth_index": e.AuthIndex, "auth_id": row.Base.ID, "disabled": e.Disabled}
 			// Event-driven flag: set once per request hit (consumed by the
 			// frontend to pull the full account detail), never an always-true
 			// active-window flag that would re-fetch detail on every 2.5s poll.
@@ -841,6 +824,7 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				// from it.
 				if !e.Disabled {
 					internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
+					internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
 				}
 				it["credit_history"] = internal.CreditHistoryFor(acc)
 				it["today_consumed"] = todayConsumedForCached(acc)
@@ -854,7 +838,7 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			it["ui"] = internal.AccountCreditsUI(it)
 			// Build the summary view AFTER the fresh credits fetch above so the
 			// summary reflects the balances just polled (not the previous cache).
-			view := buildAccountView(e, acc, acc.Provider, internal.ProviderRegion(acc.Provider), false)
+			view := buildAccountView(e, acc, acc.Provider, internal.ProviderRegion(acc.Provider))
 			// Carry the account's plan / period token quota in the SAME poll so
 			// an event-driven hit updates every panel field at once, not only
 			// credits (the frontend merges token_quota/model_usage/plan from
@@ -878,38 +862,20 @@ func HandleAccountsCredits() internal.ManagementResponse {
 	wg.Wait()
 
 	items := make([]map[string]any, 0, len(results))
-	viewByIndex := make(map[string]map[string]any, len(entries))
 	for i, r := range results {
 		if r != nil {
 			items = append(items, r)
-			if views[i] != nil {
-				viewByIndex[entries[i].AuthIndex] = views[i]
-			}
 		}
-	}
-	// Summary covers EVERY auth file (including disabled accounts) so the
-	// account-count / realm / disabled counters match the account list.
-	summaryViews := make([]map[string]any, 0, len(files))
-	for _, e := range files {
-		if v, ok := viewByIndex[e.AuthIndex]; ok {
-			summaryViews = append(summaryViews, v)
-			continue
+		// Count display-only and temporarily unreadable rows without another read.
+		if views[i] == nil {
+			views[i] = make(map[string]any)
 		}
-		acc, _ := internal.AccountFromEntry(e)
-		prov := core.Provider("")
-		if acc != nil {
-			prov = acc.Provider
-		} else if p := hostauth.ProviderOfEntry(e); p != "" {
-			prov = p
-		}
-		if prov == "" {
-			continue
-		}
-		summaryViews = append(summaryViews, buildAccountView(e, acc, prov, internal.ProviderRegion(prov), false))
+		entries[i].ApplyBase(views[i])
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{
+		"instance_id": snapshot.InstanceID, "revision": snapshot.Revision,
 		"items":       items,
-		"ui_summary":  internal.SumUI(summaryViews),
+		"ui_summary":  internal.SumUI(views),
 		"server_date": shared.TodayCST(),
 	})
 }

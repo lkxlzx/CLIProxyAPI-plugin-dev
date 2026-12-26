@@ -598,6 +598,18 @@ func clearRefreshFailure(lockKey string) {
 	refreshFailMu.Unlock()
 }
 
+// ClearKnownRefreshFailures invalidates aliases already resolved by a save or
+// an index lookup. Unlike ClearRefreshFailure it never enumerates host auths.
+func ClearKnownRefreshFailures(keys ...string) {
+	refreshFailMu.Lock()
+	defer refreshFailMu.Unlock()
+	for _, key := range keys {
+		if key = strings.TrimSpace(key); key != "" {
+			delete(refreshFails, key)
+		}
+	}
+}
+
 // ClearRefreshFailure drops the failure backoff for an auth after a rotation
 // performed outside refreshCredentialLocked (manual renew, host auth.refresh).
 // Without it the fast-path backoff check would keep answering nil for an
@@ -626,11 +638,12 @@ func ClearRefreshFailure(key string) {
 // again and the upstream eventually rejected the churned refresh_token
 // ("refresh failed" in the host log) while the model centre stayed at 0.
 var credentialFieldKeys = map[string]bool{
-	"accessToken": true, "refreshToken": true, "idToken": true,
+	"accessToken": true, "refreshToken": true, "idToken": true, "deviceToken": true,
 	"access_token": true, "refresh_token": true, "id_token": true,
 	"expires_at": true, "expiresAt": true, "expiry": true,
 	"access_key_id": true, "secret_access_key": true, "cloud_dragon_token": true,
 	"security_token": true, "securitytoken": true, "expiration": true,
+	"access": true, "secret": true,
 	"refresh_expires_at": true, "dpop_private_key": true, "code_verifier": true,
 	"client_id": true, "updated_at": true,
 }
@@ -642,7 +655,7 @@ var credentialFieldKeys = map[string]bool{
 // come from fresh; all other current fields are authoritative.
 func MergePreservingManagedFields(cur, fresh []byte) []byte {
 	var curDoc, freshDoc map[string]json.RawMessage
-	if json.Unmarshal(cur, &curDoc) != nil || json.Unmarshal(fresh, &freshDoc) != nil {
+	if json.Unmarshal(cur, &curDoc) != nil || json.Unmarshal(fresh, &freshDoc) != nil || freshDoc == nil {
 		return fresh // can't merge safely — prefer the rotated credential
 	}
 	// Credential fields that MUST come from the freshly rotated document.
@@ -660,6 +673,20 @@ func MergePreservingManagedFields(cur, fresh []byte) []byte {
 		if k == "auth" {
 			continue
 		}
+		if k == "account" && freshDoc[k] != nil {
+			// Preserve extra account metadata without restoring stale identity
+			// (nickname, enterprise or domain) over a fresh login.
+			var previous, current map[string]json.RawMessage
+			if json.Unmarshal(v, &previous) == nil && json.Unmarshal(freshDoc[k], &current) == nil && current != nil {
+				for field, value := range previous {
+					if _, supplied := current[field]; !supplied && field != "enterpriseId" && field != "domain_id" {
+						current[field] = value
+					}
+				}
+				freshDoc[k], _ = json.Marshal(current)
+			}
+			continue
+		}
 		freshDoc[k] = v
 	}
 	// Preserve the current auth block's non-token metadata (product, domain,
@@ -667,9 +694,9 @@ func MergePreservingManagedFields(cur, fresh []byte) []byte {
 	if curAuth, ok := curDoc["auth"]; ok {
 		if freshAuth, ok2 := freshDoc["auth"]; ok2 {
 			var ca, fa map[string]json.RawMessage
-			if json.Unmarshal(curAuth, &ca) == nil && json.Unmarshal(freshAuth, &fa) == nil {
+			if json.Unmarshal(curAuth, &ca) == nil && json.Unmarshal(freshAuth, &fa) == nil && fa != nil {
 				for k, v := range ca {
-					if credentialFieldKeys[k] || k == "access" || k == "secret" {
+					if credentialFieldKeys[k] {
 						continue
 					}
 					fa[k] = v

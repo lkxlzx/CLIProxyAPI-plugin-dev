@@ -56,8 +56,9 @@ func handleImport(body []byte) internal.ManagementResponse {
 	}
 
 	saved := 0
+	receipts := make([]map[string]any, 0, len(docs))
 	lastName, lastUID, lastProv := "", "", ""
-	for i, raw := range docs {
+	for _, raw := range docs {
 		// A hub `workbuddy-accounts` export entry puts accessToken/refreshToken/
 		// uid/realm at the TOP level; the CPA credential schema the cores parse
 		// expects them under `auth`/`account`. Convert first, and save the
@@ -88,22 +89,23 @@ func handleImport(body []byte) internal.ManagementResponse {
 				name += ".json"
 			}
 		}
-		if err := hostauth.SaveAuth(name, raw); err != nil {
+		receipt, err := hostauth.SaveAuthWithReceipt(name, raw)
+		if err != nil {
 			if len(docs) == 1 {
-				return internal.JSONResp(http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return internal.JSONResp(http.StatusInternalServerError, map[string]any{"ok": false, "error": "save auth failed"})
 			}
 			continue
 		}
 		internal.Info.Invalidate(acc)
 		saved++
-		lastName, lastUID, lastProv = name, acc.UID, string(prov)
-		_ = i
+		lastName, lastUID, lastProv = receipt.Name, acc.UID, string(prov)
+		receipts = append(receipts, internal.PublishSavedAccount(receipt, acc))
 	}
 	if saved == 0 {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "no credential imported"})
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{
-		"ok": true, "imported": saved, "name": lastName, "uid": lastUID, "provider": lastProv,
+		"ok": true, "imported": saved, "name": lastName, "uid": lastUID, "provider": lastProv, "receipts": receipts,
 	})
 }
 

@@ -20,58 +20,20 @@ import (
 // HandleAccountsStatus implements GET /plugins/accounts/status: a cheap,
 // cached account list with the last request outcome per credential.
 func HandleAccountsStatus() internal.ManagementResponse {
-	files, err := hostauth.ListAuthFiles()
+	snapshot, err := internal.PanelAccounts(true)
 	if err != nil {
 		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error(), "items": []any{}})
 	}
-	items := make([]map[string]any, 0, len(files))
-	for _, e := range files {
-		acc, _ := internal.AccountFromEntry(e)
-		prov := core.Provider("")
-		if acc != nil {
-			prov = acc.Provider
-		} else if p := hostauth.ProviderOfEntry(e); p != "" {
-			prov = p
-		}
-		// CodeArts IS included: this endpoint is the UI's fast first paint, and
-		// excluding CA made its tab show 0 until the (slow, upstream-backed)
-		// full account list arrived. Everything below is local credential
-		// metadata: no upstream call, so CA renders as fast as WB.
-		if prov == "" {
-			continue
-		}
-		region := internal.ProviderRegion(prov)
+	items := make([]map[string]any, 0, len(snapshot.Rows))
+	for _, row := range snapshot.Rows {
+		e := row.Entry
 		it := map[string]any{
-			"auth_index": e.AuthIndex, "auth_id": e.ID, "name": e.Name,
-			"label": shared.FirstNonEmpty(e.Label, e.Name), "provider": string(prov),
-			"region": region, "disabled": e.Disabled, "status": internal.AcctStatus(e),
-			"success": e.Success, "failed": e.Failed, "note": e.Note,
+			"label": shared.FirstNonEmpty(e.Label, e.Name), "note": e.Note,
+			"success": e.Success, "failed": e.Failed,
+			"domain": row.Domain, "proxy_url": row.Proxy,
+			"priority": row.Priority, "weight": row.Weight,
 		}
-		if acc != nil {
-			it["nickname"] = shared.FirstNonEmpty(acc.Nickname, acc.UID)
-			it["uid_masked"] = shared.MaskUID(acc.UID)
-			it["domain"] = acc.Domain
-			it["proxy_url"] = acc.ProxyURL
-			// Surface the persisted schedule priority/weight so the 2.5s status
-			// poll can reflect smart-scheduler writes within seconds instead of
-			// waiting for a full /accounts reload (which only happens on explicit
-			// refresh / tab switch — the ~1 minute the panel used to lag). These
-			// live at the auth-doc top level and are already lifted into acc.Fields
-			// by accountFields; emit them only when present so accounts without a
-			// schedule value keep their existing 0/default semantics.
-			if v, ok := acc.Fields["priority"]; ok && v != nil {
-				it["priority"] = v
-			}
-			if v, ok := acc.Fields["weight"]; ok && v != nil {
-				it["weight"] = v
-			}
-			// Local credential metadata only (no upstream call): the fast
-			// first paint/status poll must carry the credential-validity value,
-			// otherwise hydrateAccountListFast resets tokenExpiresAt to 0.
-			if exp := internal.TokenExpiresAt(acc); exp > 0 {
-				it["token_expires_at"] = exp
-			}
-		}
+		row.ApplyBase(it)
 		if rs, ok := internal.LookupRequestStatus(e.AuthIndex, e.ID); ok {
 			it["last_status"] = rs.Status
 			it["last_http_status"] = rs.HTTPStatus
@@ -93,7 +55,9 @@ func HandleAccountsStatus() internal.ManagementResponse {
 		it["ui"] = internal.StatusUI(it)
 		items = append(items, it)
 	}
-	return internal.JSONResp(http.StatusOK, map[string]any{"items": items})
+	return internal.JSONResp(http.StatusOK, map[string]any{
+		"items": items, "instance_id": snapshot.InstanceID, "revision": snapshot.Revision,
+	})
 }
 
 // HandleAccountTest issues ONE real chat request against the cheapest model to

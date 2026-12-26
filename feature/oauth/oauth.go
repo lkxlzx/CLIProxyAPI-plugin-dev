@@ -362,52 +362,27 @@ func HandleOAuthPoll(body []byte) internal.ManagementResponse {
 	} else {
 		providers = []core.Provider{core.ProviderCodeArts, core.ProviderWBCN, core.ProviderWBIntl}
 	}
-	var result *core.OAuthResult
+	if strings.TrimSpace(req.State) == "" {
+		return pollResponse("error", "state required")
+	}
+	var firstError internal.ManagementResponse
 	for _, prov := range providers {
 		oc, ok := core.Dispatch(prov).(core.OAuthCore)
 		if !ok {
 			continue
 		}
-		r, err := oc.PollOAuth(req.State, req.Metadata)
-		if err != nil {
-			continue
+		resp, matched := pollManagementLogin(prov, oc, req.State, req.Metadata)
+		if matched {
+			return resp
 		}
-		if r.Status != "error" || result == nil {
-			result = r
-		}
-		if r.Status == "success" || r.Status == "pending" {
-			break
+		if firstError.StatusCode == 0 {
+			firstError = resp
 		}
 	}
-	if result == nil {
-		return internal.JSONResp(http.StatusOK, map[string]any{"status": "error", "Status": "error", "message": "no oauth provider matched state"})
+	if firstError.StatusCode != 0 {
+		return firstError
 	}
-	resp := map[string]any{"status": result.Status, "Status": result.Status, "message": result.Message, "Message": result.Message}
-	if result.Status == "success" && result.Account != nil {
-		saveName := authNameFor(result.Account)
-		if err := hostauth.SaveAuth(saveName, result.Account.Raw); err == nil {
-			resp["saved"] = true
-			// Identify the credential in the account-list identifier space so the
-			// panel can confirm the new row actually rendered and retry hydration
-			// instead of relying on a single post-login list read.
-			resp["auth_index"] = hostauth.EntryAuthIndexByName(saveName)
-			resp["auth_name"] = saveName
-			resp["uid"] = result.Account.UID
-			resp["provider"] = string(result.Account.Provider)
-			// A fresh login is a NEW credential: drop any failure backoff /
-			// permanent rejection parked for the old one so its first request
-			// is not answered from the stale failure state.
-			internal.ClearRefreshFailure(saveName)
-			internal.ClearRefreshFailure(string(result.Account.Provider) + "|" + result.Account.UID)
-			// Drop any cached credits/info for this account so a re-login of an
-			// existing uid doesn't serve stale data from before this fresh login.
-			internal.Info.Invalidate(result.Account)
-		} else {
-			resp["saved"] = false
-			resp["save_error"] = "save auth failed"
-		}
-	}
-	return internal.JSONResp(http.StatusOK, resp)
+	return pollResponse("error", "no oauth provider matched state")
 }
 
 func authNameFor(acc *core.Account) string {
