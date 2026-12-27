@@ -6,8 +6,7 @@ package codearts
 // reference hub wb_codearts.py fetch_models), each added independently:
 //  1. builtin     GET snapHost/v1/model/builtin            (base models)
 //  2. agent-center GET snapHost/v1/agent-center/...        (the primary agent's models)
-//  3. benefit     GET benefitHost/api/v1/gateway/config    (limited-time free models;
-//                 claim the benefit first so they appear)
+//  3. benefit     GET benefitHost/api/v1/gateway/config    (limited-time free models)
 // A single source failing must not drop the others.
 
 import (
@@ -156,8 +155,8 @@ func (Core) FetchModels(acc *core.Account, do core.ModelDo) ([]core.ModelInfo, e
 		}
 	}
 
-	// 3) benefit: claim then read config models (limited-time free)
-	claimBenefit(acc, t, do)
+	// 3) Read the current benefits. Catalogue discovery also runs on panel
+	// startup and must never claim a benefit on the account's behalf.
 	if body, e := do(getSpec(acc, t, benefitHost+epBenefitConfig, "")); e != nil {
 		note(e)
 	} else {
@@ -227,21 +226,6 @@ func pickAgentID(acc *core.Account, t credTokens, do core.ModelDo) (string, erro
 		}
 	}
 	return fallback, nil
-}
-
-// claimBenefit triggers the benefit claim (best-effort; already-claimed is fine).
-func claimBenefit(acc *core.Account, t credTokens, do core.ModelDo) {
-	spec := &engine.RequestSpec{
-		Method: "POST", URL: benefitHost + epBenefitClaim,
-		Headers: func() http.Header {
-			h := http.Header{}
-			h.Set("Content-Type", "application/json")
-			h.Set("X-Language", "zh-cn")
-			return h
-		}(),
-		Body: []byte("{}"), ProxyURL: acc.ProxyURL, BucketKey: "codearts|" + acc.UID, Signer: signer(t),
-	}
-	_, _ = do(spec)
 }
 
 // creditLabel picks the model's default multiplier from the credit rows

@@ -8,7 +8,9 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -97,8 +99,8 @@ func HandleModelsGet() internal.ManagementResponse {
 	}
 	var pending []pendingWarm
 	for _, e := range files {
-		acc, err := internal.AccountFromEntry(e)
-		if err != nil || acc == nil {
+		acc := activeModelAccount(e)
+		if acc == nil {
 			continue
 		}
 		region := internal.ProviderRegion(acc.Provider)
@@ -176,6 +178,19 @@ func HandleModelsGet() internal.ManagementResponse {
 	return internal.JSONResp(http.StatusOK, map[string]any{"object": "list", "realms": realms})
 }
 
+// Check both the host list and the saved document. They may briefly disagree
+// immediately after disabling an account. Neither case should start a warm.
+func activeModelAccount(e hostauth.HostAuthEntry) *core.Account {
+	if e.Disabled || strings.EqualFold(e.Status, "disabled") {
+		return nil
+	}
+	acc, err := internal.AccountFromEntry(e)
+	if err != nil || acc == nil || acc.Fields["disabled"] == true {
+		return nil
+	}
+	return acc
+}
+
 // credentialUsable reports whether acc can sign an upstream model fetch right
 // now. Only providers with a short-lived credential (CodeArts STS) can be
 // unusable; a credential that still reads as expiring after the refresh
@@ -201,19 +216,9 @@ func realmCounts(models []any) map[string]any {
 			continue
 		}
 		total++
-		cv, _ := m["creditsValue"].(*float64)
-		zeroCredit := cv != nil && *cv == 0
+		cv, freeTier, freePromo := modelPrice(m)
 		proOnly, _ := m["proOnly"].(bool)
-		freeTier, _ := m["freeTier"].(bool)
-		hasFreePromo := false
-		if promos, ok := m["promotions"].([]map[string]any); ok {
-			for _, p := range promos {
-				if f, ok := p["factor"].(float64); ok && f == 0 {
-					hasFreePromo = true
-				}
-			}
-		}
-		if zeroCredit || freeTier || hasFreePromo {
+		if freeTier || freePromo {
 			free++
 		}
 		creditPos := cv != nil && *cv > 0
@@ -234,16 +239,35 @@ func realmCounts(models []any) map[string]any {
 	}
 }
 
+// Keep an unknown multiplier distinct from an explicit zero in both JSON and
+// the precomputed labels. The panel filters on this same nullable number.
+func modelCreditsValue(raw string) *float64 {
+	s := strings.TrimSpace(strings.Trim(strings.ToLower(trimCreditSuffix(raw)), "x×"))
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil
+	}
+	return &v
+}
+
+func modelPrice(view map[string]any) (value *float64, free, promoFree bool) {
+	value, _ = view["creditsValue"].(*float64)
+	free = view["freeTier"] == true || (value != nil && *value == 0)
+	promos, _ := view["promotions"].([]map[string]any)
+	for _, p := range promos {
+		if f, ok := p["factor"].(float64); ok && f == 0 {
+			promoFree = true
+			break
+		}
+	}
+	return
+}
+
 // modelView renders a ModelInfo into the panel's model-card shape.
 func modelView(m core.ModelInfo) map[string]any {
-	var creditsValue *float64
-	if m.Credits != "" {
-		v := internal.ParseCreditsValue(m.Credits)
-		creditsValue = &v
-	}
 	v := map[string]any{
 		"id": m.ID, "name": m.Name, "description": m.Description,
-		"descriptionZh": m.DescZh, "credits": m.Credits, "creditsValue": creditsValue,
+		"descriptionZh": m.DescZh, "credits": m.Credits, "creditsValue": modelCreditsValue(m.Credits),
 		"maxInput": m.ContextLen, "maxOutput": m.MaxOut, "context_length": m.ContextLen, "max_tokens": m.MaxOut,
 		"supportsImages": m.SupportsImg, "supportsToolCall": m.ToolCall,
 		"supportsReasoning": m.Reasoning, "onlyReasoning": m.OnlyReason,
@@ -271,38 +295,32 @@ func modelView(m core.ModelInfo) map[string]any {
 func modelUI(v map[string]any) map[string]any {
 	str := func(k string) string { s, _ := v[k].(string); return s }
 	boolv := func(k string) bool { b, _ := v[k].(bool); return b }
-	creditsValue := 0.0
-	if cv, ok := v["creditsValue"].(*float64); ok && cv != nil {
-		creditsValue = *cv
-	}
+	creditsValue, free, freePromo := modelPrice(v)
 	promos, _ := v["promotions"].([]map[string]any)
 
-	// access: Pro 专属 / 限时免费 / 免费 / 付费
-	freePromo := false
-	for _, p := range promos {
-		if f, ok := p["factor"].(float64); ok && f == 0 {
-			freePromo = true
-		}
-	}
-	accessLabel, accessCls := "付费", "access-paid"
+	accessLabel, accessCls := "价格未知", "access-unknown"
 	if boolv("proOnly") {
 		accessLabel, accessCls = "Pro 专属", "access-pro"
 	} else if freePromo {
 		accessLabel, accessCls = "限时免费", "access-promo"
-	} else if creditsValue == 0 || boolv("freeTier") {
+	} else if free {
 		accessLabel, accessCls = "免费", "access-free"
+	} else if creditsValue != nil {
+		accessLabel, accessCls = "付费", "access-paid"
 	}
 
 	// credit text
 	creditText := "按任务浮动"
-	if creditsValue == 0 {
+	if freePromo {
+		creditText = "限时免费"
+	} else if free {
 		creditText = "免费"
-	} else if credits := str("credits"); credits != "" {
-		base := trimCreditSuffix(credits)
+	} else if creditsValue != nil {
+		base := trimCreditSuffix(str("credits"))
 		creditText = base
 		for _, p := range promos {
 			if f, ok := p["factor"].(float64); ok && f > 0 && f < 1 {
-				creditText = base + " → x" + formatTwo(creditsValue*f)
+				creditText = base + " → x" + formatTwo(*creditsValue*f)
 				break
 			}
 		}
@@ -821,6 +839,7 @@ func HandleModelForAuth(raw []byte) ([]byte, error) {
 		Provider     string `json:"Provider"`
 		AuthProvider string `json:"AuthProvider"`
 		StorageJSON  []byte `json:"StorageJSON"`
+		Disabled     bool   `json:"Disabled"`
 	}
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &req)
@@ -829,8 +848,11 @@ func HandleModelForAuth(raw []byte) ([]byte, error) {
 	if prov == "" {
 		return shared.OK(modelResponse{})
 	}
+	if req.Disabled {
+		return shared.OK(modelResponse{Provider: string(prov)})
+	}
 	acc, err := core.Dispatch(prov).ParseCredential(req.StorageJSON)
-	if err != nil {
+	if err != nil || acc == nil || acc.Fields["disabled"] == true {
 		return shared.OK(modelResponse{Provider: string(prov)})
 	}
 	// Refresh an expiring short-lived credential before the catalogue read:

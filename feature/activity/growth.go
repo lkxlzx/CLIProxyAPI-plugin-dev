@@ -177,6 +177,7 @@ const growthSpecTimeout = 8 * time.Second
 const growthActionTimeout = 20 * time.Second
 
 var errActivityTransport = errors.New("activity transport failure")
+var doActivityRequest = internal.Eng.Do
 
 // Activity workers own a cancellable parent; internal.GrowthDo instead
 // creates a background context. Keep the same envelope and timeout semantics.
@@ -193,7 +194,7 @@ func growthRaw(ctx context.Context, spec *engine.RequestSpec) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
-	out, status, err := internal.Eng.Do(ctx, *spec)
+	out, status, err := doActivityRequest(ctx, *spec)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errActivityTransport, err)
 	}
@@ -460,35 +461,34 @@ func sumWelfarePackages(pkgs []core.CreditPackage, forDate string) float64 {
 
 func fetchLotteryChances(ctx context.Context, acc *core.Account) (int, bool) {
 	c := wb_cn.Core{}
-	do := func(spec *engine.RequestSpec, e error) (json.RawMessage, error) {
-		if e != nil {
-			return nil, e
+	// An explicit zero is meaningful. Missing or malformed fields require a
+	// fallback lookup and must never mark this action complete for the day.
+	for i, build := range []func(*core.Account) (*engine.RequestSpec, error){c.GrowthLotterySummarySpec, c.GrowthLotteryChancesSpec} {
+		spec, err := build(acc)
+		if err != nil {
+			continue
 		}
-		if spec.Timeout <= 0 || spec.Timeout > growthSpecTimeout {
-			spec.Timeout = growthSpecTimeout
+		data, err := growthDoBounded(ctx, spec, growthSpecTimeout)
+		if err != nil {
+			continue
 		}
-		return growthDo(ctx, spec)
-	}
-	// /activity/growth/lottery/summary is the endpoint the web growth center
-	// actually calls (verified in the 2026-12-08 capture); /lottery/chances is
-	// an unverified fallback.
-	if spec, err := c.GrowthLotterySummarySpec(acc); err == nil {
-		if data, e := do(spec, err); e == nil {
-			var r wb_cn.GrowthLotteryChances
-			if json.Unmarshal(data, &r) == nil {
-				return r.Chances, true
-			}
+		var r struct {
+			Chances *int `json:"chances"`
+			Balance *int `json:"balance"`
 		}
-	}
-	if spec, err := c.GrowthLotteryChancesSpec(acc); err == nil {
-		if data, e := do(spec, err); e == nil {
-			var r wb_cn.GrowthLotteryChances
-			if json.Unmarshal(data, &r) == nil {
-				if r.Balance != 0 {
-					return r.Balance, true
-				}
-				return r.Chances, true
-			}
+		if json.Unmarshal(data, &r) != nil {
+			continue
+		}
+		// The fallback /chances endpoint may use balance; /summary's
+		// authoritative field is chances.
+		if i == 1 && r.Balance != nil && *r.Balance > 0 {
+			return *r.Balance, true
+		}
+		if r.Chances != nil && *r.Chances >= 0 {
+			return *r.Chances, true
+		}
+		if i == 1 && r.Balance != nil && *r.Balance == 0 {
+			return 0, true
 		}
 	}
 	return 0, false
@@ -960,6 +960,24 @@ func (j *growthBatchJob) snapshot() map[string]any {
 
 var growthBatchJobs sync.Map
 
+// Determine the target count before returning the asynchronous job. The
+// credential body takes precedence over generic WorkBuddy family labels.
+// Re-read each target in the worker so a later removal or region change is
+// reported against the same batch rather than acting on a stale credential.
+func cnBatchEntries(entries []hostauth.HostAuthEntry) []hostauth.HostAuthEntry {
+	out := make([]hostauth.HostAuthEntry, 0, len(entries))
+	for _, e := range entries {
+		if strings.TrimSpace(e.AuthIndex) == "" {
+			continue
+		}
+		raw, _, _ := hostauth.GetAuth(e.AuthIndex)
+		if internal.ProvForAccountEntry(e, raw) == core.ProviderWBCN {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 // startGrowthBatchJob launches a multi-account manual batch in the background.
 // work runs for each entry and returns the per-account result row + success.
 func startGrowthBatchJob(kind string, entries []hostauth.HostAuthEntry, work func(context.Context, hostauth.HostAuthEntry, *core.Account) (map[string]any, bool)) *growthBatchJob {
@@ -1051,12 +1069,14 @@ func HandleGrowthTaskRun(body []byte) internal.ManagementResponse {
 		Claim     *bool  `json:"claim"`
 		Async     bool   `json:"async"`
 	}
-	_ = json.Unmarshal(body, &req)
+	if err := json.Unmarshal(body, &req); err != nil {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid growth request"})
+	}
 	claim := true
 	if req.Claim != nil {
 		claim = *req.Claim
 	}
-	if req.Async && strings.TrimSpace(req.AuthIndex) != "" && strings.TrimSpace(req.AuthIndex) != "all" {
+	if req.Async && isSingleGrowthTarget(req.AuthIndex) {
 		acc, e, err := resolveGrowthAccount(req.AuthIndex)
 		if err != nil {
 			return internal.JSONResp(http.StatusNotFound, map[string]any{"error": err.Error()})
@@ -1105,7 +1125,7 @@ func HandleGrowthTaskRun(body []byte) internal.ManagementResponse {
 		if lerr != nil {
 			return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": lerr.Error()})
 		}
-		entries := manualGrowthEntries(files, req.AuthIndex)
+		entries := cnBatchEntries(manualGrowthEntries(files, req.AuthIndex))
 		job := startGrowthBatchJob("tasks", entries, func(ctx context.Context, e hostauth.HostAuthEntry, acc *core.Account) (map[string]any, bool) {
 			res := runGrowthTaskAutomationDetailed(ctx, acc, claim)
 			ok := res.Failed == 0
@@ -1151,6 +1171,9 @@ func HandleGrowthTaskRun(body []byte) internal.ManagementResponse {
 		internal.Info.Invalidate(acc)
 		invalidateGrowthCache(e.AuthIndex)
 		results = append(results, row)
+	}
+	if len(results) == 0 && isSingleGrowthTarget(req.AuthIndex) {
+		return missingGrowthAccount()
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "credit_added": total, "results": results})
 }
@@ -1268,35 +1291,47 @@ func manualGrowthEntries(files []hostauth.HostAuthEntry, authIndex string) []hos
 	return out
 }
 
-// --- travel ----------------------------------------------------------------
+func isSingleGrowthTarget(idx string) bool {
+	idx = strings.TrimSpace(idx)
+	return idx != "" && idx != "all"
+}
 
-func HandleGrowthTravel(body []byte) internal.ManagementResponse {
+func missingGrowthAccount() internal.ManagementResponse {
+	return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "未找到对应的国内账号，请刷新账号列表"})
+}
+
+// Travel and streak actions use the same targeting and result contract for
+// direct calls, legacy synchronous batches and asynchronous batches.
+func handleGrowthAction(body []byte, kind string, run func(context.Context, *core.Account, string) (string, error)) internal.ManagementResponse {
 	var req struct {
 		AuthIndex string `json:"auth_index"`
 		Async     bool   `json:"async"`
 	}
-	_ = json.Unmarshal(body, &req)
+	if err := json.Unmarshal(body, &req); err != nil {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid growth request"})
+	}
 	files, err := hostauth.ListAuthFiles()
 	if err != nil {
 		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error()})
 	}
+	entries := manualGrowthEntries(files, req.AuthIndex)
+	work := func(ctx context.Context, e hostauth.HostAuthEntry, acc *core.Account) (map[string]any, bool) {
+		msg, errRun := run(ctx, acc, e.AuthIndex)
+		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "msg": msg}
+		if errRun != nil {
+			row["error"] = shared.Truncate(errRun.Error(), 160)
+		}
+		return row, errRun == nil
+	}
 	if req.Async {
-		entries := manualGrowthEntries(files, req.AuthIndex)
-		job := startGrowthBatchJob("travel", entries, func(ctx context.Context, e hostauth.HostAuthEntry, acc *core.Account) (map[string]any, bool) {
-			msg, errRun := runAutoTravel(ctx, acc, e.AuthIndex)
-			row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "msg": msg}
-			if errRun != nil {
-				row["error"] = shared.Truncate(errRun.Error(), 160)
-			} else {
-				internal.Info.Invalidate(acc)
-				invalidateGrowthCache(e.AuthIndex)
-			}
-			return row, errRun == nil
-		})
-		return batchStarted(job)
+		entries = cnBatchEntries(entries)
+		if isSingleGrowthTarget(req.AuthIndex) && len(entries) == 0 {
+			return missingGrowthAccount()
+		}
+		return batchStarted(startGrowthBatchJob(kind, entries, work))
 	}
 	results := []map[string]any{}
-	for _, e := range manualGrowthEntries(files, req.AuthIndex) {
+	for _, e := range entries {
 		acc, aerr := internal.AccountFromEntry(e)
 		if aerr != nil || acc == nil || acc.Provider != core.ProviderWBCN {
 			continue
@@ -1304,24 +1339,30 @@ func HandleGrowthTravel(body []byte) internal.ManagementResponse {
 		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
 			acc = fresh
 		}
-		msg, errRun := runAutoTravel(context.Background(), acc, e.AuthIndex)
-		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "msg": msg}
-		if errRun != nil {
-			row["error"] = shared.Truncate(errRun.Error(), 160)
-		} else {
-			internal.Info.Invalidate(acc)
-			invalidateGrowthCache(e.AuthIndex)
-		}
+		row, _ := work(context.Background(), e, acc)
 		results = append(results, row)
+	}
+	if len(results) == 0 && isSingleGrowthTarget(req.AuthIndex) {
+		return missingGrowthAccount()
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "results": results})
 }
 
-// runAutoTravel: idle&!daily→depart; arrived→claim; else no-op.
-// authIndex is the cache key used by runTravelAutoTick to re-resolve the account
-// (FindAccountEntry expects an auth_index, NOT a uid — a key mismatch here would
-// silently break the auto-travel loop).
+// --- travel ----------------------------------------------------------------
+
+func HandleGrowthTravel(body []byte) internal.ManagementResponse {
+	return handleGrowthAction(body, "travel", runAutoTravel)
+}
+
+// Serialize status → depart/claim across the manual, batch, scheduled and
+// independent travel paths. Another trigger must not repeat the same action.
+var travelActions sync.Map
+
 func runAutoTravel(ctx context.Context, acc *core.Account, authIndex string) (string, error) {
+	if _, busy := travelActions.LoadOrStore(acc.UID, struct{}{}); busy {
+		return "", errors.New("该账号的旅行操作正在执行，请稍后重试")
+	}
+	defer travelActions.Delete(acc.UID)
 	c := wb_cn.Core{}
 	spec, _ := c.GrowthTravelStatusSpec(acc)
 	data, err := growthDoBounded(ctx, spec, growthActionTimeout)
@@ -1348,8 +1389,9 @@ func runAutoTravel(ctx context.Context, acc *core.Account, authIndex string) (st
 		// depart_at, arrive_at, server_now, location). Store it immediately so
 		// the next growth/tasks read does not serve the pre-depart idle view
 		// from travelStateCache for up to travelCacheStaleAfter.
-		storeTravelFromResponse(authIndex, ddata)
-		invalidateGrowthCache(authIndex)
+		if !storeTravelFromResponse(authIndex, ddata) {
+			invalidateGrowthCache(authIndex)
+		}
 		return "猫猫可旅行，已自动出发", nil
 	case st.State == "arrived" && st.RecordID != 0:
 		cspec, _ := c.GrowthTravelClaimSpec(acc, st.RecordID)
@@ -1360,7 +1402,6 @@ func runAutoTravel(ctx context.Context, acc *core.Account, authIndex string) (st
 		// The claim response flips state to idle (with the postcard). Refresh the
 		// cached travel view from it so the panel leaves "待领奖" immediately.
 		storeTravelFromResponse(authIndex, cdata)
-		invalidateGrowthCache(authIndex)
 		var r wb_cn.GrowthTravelReward
 		_ = json.Unmarshal(cdata, &r)
 		got := r.Credit
@@ -1373,6 +1414,7 @@ func runAutoTravel(ctx context.Context, acc *core.Account, authIndex string) (st
 			// claim after the first into the welfare ledger.
 			internal.AddWelfareGrantTypedDeduped(acc, float64(got), "travel", "猫猫旅行奖励", "travel:"+strconv.FormatInt(st.RecordID, 10), true)
 		}
+		internal.InvalidateAccountAll(acc, authIndex)
 		return fmt.Sprintf("猫猫回来，已自动领奖 +%d", got), nil
 	default:
 		return "猫猫旅行无需操作", nil
@@ -1401,8 +1443,8 @@ func storeTravelFromResponse(authIndex string, raw json.RawMessage) bool {
 //
 // Why a cache instead of fetching inside buildGrowthResponse: the panel needs an
 // authoritative countdown even when nobody is looking, and the countdown must
-// keep advancing between (possibly slow) panel polls. The ticker is the sole
-// writer; the summary reads it and only falls back to a live fetch when the
+// keep advancing between (possibly slow) panel polls. The summary reads the
+// latest state and only falls back to a live fetch when the
 // entry is missing or older than travelCacheStaleAfter (e.g. freshly added
 // account, or the ticker has not run its first pass yet).
 const travelCacheStaleAfter = 45 * time.Second
@@ -1420,10 +1462,20 @@ var (
 
 // storeTravelState records a freshly observed state and prunes dead entries.
 func storeTravelState(authIndex string, v wb_cn.TravelView, recordID int64) {
+	storeTravelObservation(authIndex, v, recordID, time.Time{})
+}
+
+func storeTravelObservation(authIndex string, v wb_cn.TravelView, recordID int64, started time.Time) {
 	if authIndex == "" {
 		return
 	}
 	travelStateMu.Lock()
+	prev, exists := travelStateCache[authIndex]
+	// An older passive lookup must not roll back a newer claim or departure.
+	if !started.IsZero() && prev.at.After(started) {
+		travelStateMu.Unlock()
+		return
+	}
 	travelStateCache[authIndex] = travelCacheEntry{view: v, recordID: recordID, at: time.Now()}
 	// Bound the map: drop entries nobody has refreshed in an hour (removed
 	// accounts, rotated auth_index). Cheap; runs on every tick.
@@ -1435,6 +1487,12 @@ func storeTravelState(authIndex string, v wb_cn.TravelView, recordID int64) {
 		}
 	}
 	travelStateMu.Unlock()
+	// The growth response can outlive the entire trip. Invalidate it on a
+	// first observation or transition, not on every countdown tick.
+	if !exists || time.Since(prev.at) > travelCacheStaleAfter || prev.recordID != recordID || prev.view.State != v.State ||
+		prev.view.DailyLimitReached != v.DailyLimitReached || prev.view.RewardCredit != v.RewardCredit {
+		invalidateGrowthCache(authIndex)
+	}
 }
 
 // loadTravelState returns the cached view when it is still fresh, with the
@@ -1461,13 +1519,16 @@ func loadTravelState(authIndex string) (wb_cn.TravelView, int64, bool) {
 }
 
 // refreshTravelState fetches travel/status for one account and caches the view.
-// Called by the background ticker on the state-only path (auto-travel off,
-// "All" view, or a focused account).
+// Called by the background ticker when auto-travel is off and by cold polls.
 //
 // The clock offset is measured HERE, at response time, and banked into the
 // cached view. Consumers therefore never re-measure it: local_now - server_now
 // stays pinned to the moment the payload arrived.
 func refreshTravelState(ctx context.Context, acc *core.Account, authIndex string) {
+	started := time.Now()
+	if _, busy := travelActions.Load(acc.UID); busy {
+		return
+	}
 	c := wb_cn.Core{}
 	spec, err := c.GrowthTravelStatusSpec(acc)
 	if err != nil {
@@ -1480,7 +1541,9 @@ func refreshTravelState(ctx context.Context, acc *core.Account, authIndex string
 	if err != nil {
 		return
 	}
-	storeTravelFromResponse(authIndex, data)
+	if full, err := wb_cn.ParseTravelStatus(data); err == nil {
+		storeTravelObservation(authIndex, wb_cn.DeriveTravelView(full, shared.NowCST().Unix()), full.RecordID, started)
+	}
 }
 
 var (
@@ -1602,50 +1665,13 @@ func travelViewToSummary(v wb_cn.TravelView) map[string]any {
 // --- streak + lottery ------------------------------------------------------
 
 func HandleGrowthStreak(body []byte) internal.ManagementResponse {
-	var req struct {
-		AuthIndex string `json:"auth_index"`
-		Async     bool   `json:"async"`
-	}
-	_ = json.Unmarshal(body, &req)
-	files, err := hostauth.ListAuthFiles()
-	if err != nil {
-		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"error": err.Error()})
-	}
-	if req.Async {
-		entries := manualGrowthEntries(files, req.AuthIndex)
-		job := startGrowthBatchJob("streak", entries, func(ctx context.Context, e hostauth.HostAuthEntry, acc *core.Account) (map[string]any, bool) {
-			msg, errRun := runAutoStreakLottery(ctx, acc)
-			row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "msg": msg}
-			if errRun != nil {
-				row["error"] = shared.Truncate(errRun.Error(), 160)
-			} else {
-				internal.Info.Invalidate(acc)
-				invalidateGrowthCache(e.AuthIndex)
-			}
-			return row, errRun == nil
-		})
-		return batchStarted(job)
-	}
-	results := []map[string]any{}
-	for _, e := range manualGrowthEntries(files, req.AuthIndex) {
-		acc, aerr := internal.AccountFromEntry(e)
-		if aerr != nil || acc == nil || acc.Provider != core.ProviderWBCN {
-			continue
+	return handleGrowthAction(body, "streak", func(ctx context.Context, acc *core.Account, authIndex string) (string, error) {
+		msg, err := runAutoStreakLottery(ctx, acc)
+		if err == nil || msg != "" {
+			internal.InvalidateAccountAll(acc, authIndex)
 		}
-		if fresh := internal.EnsureFreshCredential(core.Dispatch(acc.Provider), acc, e.AuthIndex); fresh != nil {
-			acc = fresh
-		}
-		msg, errRun := runAutoStreakLottery(context.Background(), acc)
-		row := map[string]any{"auth_index": e.AuthIndex, "nickname": acc.Nickname, "ok": errRun == nil, "msg": msg}
-		if errRun != nil {
-			row["error"] = shared.Truncate(errRun.Error(), 160)
-		} else {
-			internal.Info.Invalidate(acc)
-			invalidateGrowthCache(e.AuthIndex)
-		}
-		results = append(results, row)
-	}
-	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "results": results})
+		return msg, err
+	})
 }
 
 // runAutoStreakLottery: redeem unlocked tiers, then spend lottery chances.
@@ -1687,7 +1713,13 @@ func runAutoStreakLottery(ctx context.Context, acc *core.Account) (string, error
 	}
 	// lottery draws — cap the loop so a bogus/oversized upstream "chances" value
 	// can never spin an unbounded number of draw requests.
-	chances, _ := fetchLotteryChances(ctx, acc)
+	chances, known := fetchLotteryChances(ctx, acc)
+	if !known {
+		if firstErr == nil {
+			firstErr = errors.New("抽奖次数查询失败，请稍后重试")
+		}
+		parts = append(parts, "抽奖次数查询失败")
+	}
 	const maxLotteryDraws = 50
 	if chances > maxLotteryDraws {
 		chances = maxLotteryDraws
@@ -1762,7 +1794,10 @@ func HandleGrowthBuddy(body []byte) internal.ManagementResponse {
 
 // HandleAutoTravelGet implements GET /plugins/growth/auto-travel.
 func HandleAutoTravelGet() internal.ManagementResponse {
-	st := loadPluginState()
+	st, err := pluginStateSnapshot()
+	if err != nil {
+		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"ok": false, "error": "读取自动旅行配置失败"})
+	}
 	enabled := st.AutoTravel != nil && st.AutoTravel.Enabled
 	return internal.JSONResp(http.StatusOK, map[string]any{"enabled": enabled})
 }
@@ -1969,12 +2004,8 @@ func resolveGrowthAccountBase(authIndex string) (*core.Account, hostauth.HostAut
 	return nil, hostauth.HostAuthEntry{}, fmt.Errorf("account not found")
 }
 
-// HandleUIFocus lets the front end declare what it is viewing on the growth
-// panel, so the background travel ticker can back off:
-//
-//	{"auth_index":"<idx>"}  → skip that one account (front end drives it)
-//	{"auth_index":"all"}    → operator on manual All view → pause whole ticker
-//	{"auth_index":""} or absent → no focus → background polls everyone
+// HandleUIFocus retains the legacy panel API. Viewing an account no longer
+// holds up the ticker. Travel actions coordinate directly in runAutoTravel.
 func HandleUIFocus(body []byte) internal.ManagementResponse {
 	var req struct {
 		AuthIndex string `json:"auth_index"`

@@ -2,13 +2,14 @@ package health
 
 // feature/health: account health surfaces — the account status board, the
 // credential test button (real chat round-trip), and token renewal. Request
-// outcomes are recorded via internal.RecordRequestStatus so the "可用状态"
+// outcomes are recorded via internal.RecordAccountInspection so the "可用状态"
 // column reflects the latest executor result.
 
 import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
@@ -60,6 +61,8 @@ func HandleAccountsStatus() internal.ManagementResponse {
 	})
 }
 
+var activeChecks sync.Map
+
 // HandleAccountTest issues ONE real chat request against the cheapest model to
 // validate the credential end-to-end.
 func HandleAccountTest(body []byte) internal.ManagementResponse {
@@ -71,7 +74,19 @@ func HandleAccountTest(body []byte) internal.ManagementResponse {
 	if err != nil || sa == nil {
 		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
 	}
-	internal.RecordAccountCheck(e.AuthIndex)
+	key := internal.CreditKey(string(sa.Provider), sa.UID)
+	if key == "" {
+		key = e.AuthIndex
+	}
+	if _, running := activeChecks.LoadOrStore(key, struct{}{}); running {
+		return internal.JSONResp(http.StatusConflict, map[string]any{"ok": false, "auth_index": e.AuthIndex, "error": "该账号正在测试中"})
+	}
+	defer activeChecks.Delete(key)
+	owner := sa
+	version := internal.PanelIdentityVersion(e.AuthIndex, owner)
+	record := func(status string, code int, message string) {
+		internal.RecordAccountInspection(owner, e.AuthIndex, e.ID, version, status, code, message)
+	}
 	c := core.Dispatch(sa.Provider)
 	// Refresh an expiring short-lived credential BEFORE fetching the catalogue:
 	// CodeArts model reads are signed with the STS token, so a stale token made
@@ -80,6 +95,7 @@ func HandleAccountTest(body []byte) internal.ManagementResponse {
 	if rc, ok := c.(core.RefreshableCredential); ok && rc.ExpiresSoon(sa) {
 		fresh := internal.RefreshCredentialLocked(c, e.AuthIndex, sa)
 		if fresh == nil {
+			record("auth", http.StatusUnauthorized, "凭证已过期且刷新失败")
 			// Rotation failed (spent single-use refresh_token) or is inside its
 			// failure backoff. Don't fall through to GetModels with a dead STS:
 			// that upstream call blocks for the full fetch budget and then fails
@@ -95,6 +111,7 @@ func HandleAccountTest(body []byte) internal.ManagementResponse {
 
 	models, merr := internal.Info.GetModels(ctx, sa)
 	if merr != nil || len(models) == 0 {
+		record("error", http.StatusBadGateway, "无法获取模型列表: "+errStr(merr))
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "auth_index": e.AuthIndex,
 			"message": "无法获取模型列表: " + shared.Truncate(errStr(merr), 200)})
 	}
@@ -105,6 +122,7 @@ func HandleAccountTest(body []byte) internal.ManagementResponse {
 	sa.Models = models
 	spec, serr := c.SpecChat(sa, chatBody, model, false)
 	if serr != nil {
+		record("error", http.StatusBadGateway, "构造请求失败: "+serr.Error())
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "auth_index": e.AuthIndex, "model": model,
 			"message": "构造请求失败: " + shared.Truncate(serr.Error(), 200)})
 	}
@@ -120,22 +138,23 @@ func HandleAccountTest(body []byte) internal.ManagementResponse {
 	defer testCancel()
 	out, status, derr := internal.Eng.Do(testCtx, *spec)
 	if derr != nil {
-		internal.RecordRequestStatus(e.AuthIndex, e.ID, "error", 502, derr.Error())
+		record("error", 502, derr.Error())
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "auth_index": e.AuthIndex, "model": model,
 			"message": "请求失败: " + shared.Truncate(derr.Error(), 200)})
 	}
 	if status >= 400 {
-		internal.RecordRequestStatus(e.AuthIndex, e.ID, internal.ClassifyStatus(status), status, string(out))
+		record(internal.ClassifyStatus(status), status, string(out))
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "auth_index": e.AuthIndex, "model": model,
 			"status": status, "message": "上游返回 " + itoaInt(status) + ": " + shared.Truncate(shared.RedactSecrets(string(out)), 200)})
 	}
 	analysis := internal.AnalyzeChatResponse(out)
 	if !analysis.OK() {
+		record("error", status, "上游返回 200 但无有效回复")
 		return internal.JSONResp(http.StatusOK, map[string]any{"ok": false, "auth_index": e.AuthIndex, "model": model,
 			"question": question, "message": "上游返回 200 但无有效回复"})
 	}
 	reply := analysis.Content
-	internal.RecordRequestStatus(e.AuthIndex, e.ID, "ok", status, "")
+	record("ok", status, "")
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "uid": sa.UID, "auth_index": e.AuthIndex,
 		"model": model, "question": question, "reply": reply,
 		"message": "测试成功（模型 " + model + " 已返回：" + shared.Truncate(reply, 120) + "）"})

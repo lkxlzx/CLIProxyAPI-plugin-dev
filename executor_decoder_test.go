@@ -43,7 +43,7 @@ func TestNonStreamUsesCodeArtsDecoder(t *testing.T) {
 		`data: {"choices":[],"usage":{"total_tokens":8,"future":true}}`,
 		`data: [DONE]`,
 	}, "\n\n")
-	out, err := runNonStream(localCASpec(t, body), t.Name(), "m")
+	out, err := runNonStream(nil, localCASpec(t, body), t.Name(), "m")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestNonStreamAcceptsNonTextCompletions(t *testing.T) {
 		{`{"choices":[{"delta":{"reasoning_content":"why"},"finish_reason":"stop"}]}`, `"reasoning_content":"why"`},
 		{`{"choices":[{"message":{"tool_calls":[{"id":"1","function":{"name":"a"}},{"id":"2","function":{"name":"b"}}]},"finish_reason":"tool_calls"}]}`, `"name":"a"`},
 	} {
-		out, err := runNonStream(localCASpec(t, "data: "+tc.event+"\n\n"), t.Name(), "m")
+		out, err := runNonStream(nil, localCASpec(t, "data: "+tc.event+"\n\n"), t.Name(), "m")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -85,7 +85,7 @@ func TestNonStreamRejectsFalseSuccess(t *testing.T) {
 		"late":      "data: {\"text\":\"partial\"}\n\ndata: [DONE]\n\n" + `data: {"error_code":"TM.00001050","error_msg":"busy","retry_policy":{"retry_after":7}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			out, err := runNonStream(localCASpec(t, body), t.Name(), "m")
+			out, err := runNonStream(nil, localCASpec(t, body), t.Name(), "m")
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -111,6 +111,7 @@ type pluginStateFile struct {
 
 var (
 	pluginStateMu         sync.Mutex
+	activeAutoRuns        = map[string]string{} // auth index → run ID, guarded by pluginStateMu
 	autoClaimLocksMu      sync.Mutex
 	autoClaimAccountLocks = map[string]*sync.Mutex{}
 )
@@ -169,6 +170,10 @@ func readPluginState() (*pluginStateFile, error) {
 func updatePluginState(mutate func(*pluginStateFile) error) error {
 	pluginStateMu.Lock()
 	defer pluginStateMu.Unlock()
+	return updatePluginStateLocked(mutate)
+}
+
+func updatePluginStateLocked(mutate func(*pluginStateFile) error) error {
 	st, err := readPluginState()
 	if err != nil {
 		return err
@@ -391,9 +396,35 @@ func migrateAutoClaimConfig(cfg autoClaimConfig, prov core.Provider) autoClaimCo
 	return cfg
 }
 
+// A crash or a failed final write can leave a durable running marker without
+// a worker. Check ownership under pluginStateMu while capturing the marker so
+// a run that just finished cannot be mistaken for an abandoned one.
+func autoClaimForViewLocked(idx string, cfg autoClaimConfig) autoClaimConfig {
+	if cfg.RunState == "running" && (cfg.RunID == "" || activeAutoRuns[idx] != cfg.RunID) {
+		cfg.RunState = "unknown"
+	}
+	return cfg
+}
+
+func autoClaimViewSnapshot() (*pluginStateFile, error) {
+	pluginStateMu.Lock()
+	defer pluginStateMu.Unlock()
+	st, err := readPluginState()
+	if err != nil {
+		return nil, err
+	}
+	for idx, cfg := range st.AutoClaim {
+		st.AutoClaim[idx] = autoClaimForViewLocked(idx, cfg)
+	}
+	return st, nil
+}
+
 // HandleAutoClaimGet implements GET /plugins/growth/auto-claim: {items:[...]}.
 func HandleAutoClaimGet() internal.ManagementResponse {
-	st := loadPluginState()
+	st, err := autoClaimViewSnapshot()
+	if err != nil {
+		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"ok": false, "error": "读取自动领取配置失败"})
+	}
 	files, err := hostauth.ListAuthFiles()
 	if err != nil {
 		return internal.JSONResp(http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error(), "items": []any{}})
@@ -436,8 +467,12 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 	if authIndex == "" || authIndex == "all" {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "auth_index is required"})
 	}
+	// Older clients include unhydrated form defaults in immediate runs. A run
+	// may update progress, but only an explicit settings save changes the plan.
+	if req.RunNow {
+		return runAutoClaimNow(authIndex)
+	}
 	var cfg autoClaimConfig
-	var setErr error
 	if err := updatePluginState(func(st *pluginStateFile) error {
 		cfg = st.AutoClaim[authIndex]
 		cfg.ProgressOnly = false
@@ -486,39 +521,39 @@ func HandleAutoClaimSet(body []byte) internal.ManagementResponse {
 			cfg.ConfigVersion = currentAutoClaimConfigVersion
 		}
 		st.AutoClaim[authIndex] = cfg
+		cfg = autoClaimForViewLocked(authIndex, cfg)
 		return nil
 	}); err != nil {
-		setErr = err
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 	}
-	if setErr != nil {
-		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": setErr.Error()})
-	}
-	out := map[string]any{"ok": true, "item": autoClaimView(authIndex, cfg, true)}
-	if req.RunNow {
-		_, acc, err := internal.FindAccountEntry(authIndex)
-		if err != nil || acc == nil {
-			out["run_error"] = "account not found"
-		} else if lock := autoClaimAccountLock(authIndex); !lock.TryLock() {
-			out["run_error"] = "该账号已有自动领取任务正在执行，请稍后再试"
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "item": autoClaimView(authIndex, cfg, true)})
+}
+
+func runAutoClaimNow(authIndex string) internal.ManagementResponse {
+	out := map[string]any{"ok": true}
+	_, acc, err := internal.FindAccountEntry(authIndex)
+	if err != nil || acc == nil {
+		out["run_error"] = "account not found"
+	} else if lock := autoClaimAccountLock(authIndex); !lock.TryLock() {
+		out["run_error"] = "该账号已有自动领取任务正在执行，请稍后再试"
+	} else {
+		started := time.Now()
+		run, err := beginAutoRun(authIndex, started, false)
+		if err != nil {
+			lock.Unlock()
+			out["run_error"] = err.Error()
+		} else if !workers.launch(func(ctx context.Context) {
+			defer lock.Unlock()
+			executeAutoRun(ctx, authIndex, acc, run, started)
+		}) {
+			finishAutoRun(authIndex, run.RunID, "", context.Canceled, started)
+			lock.Unlock()
+			out["run_error"] = "activity workers stopped"
 		} else {
-			started := time.Now()
-			run, err := beginAutoRun(authIndex, started, false)
-			if err != nil {
-				lock.Unlock()
-				out["run_error"] = err.Error()
-			} else if !workers.launch(func(ctx context.Context) {
-				defer lock.Unlock()
-				executeAutoRun(ctx, authIndex, acc, run, started)
-			}) {
-				finishAutoRun(authIndex, run.RunID, "", context.Canceled, started)
-				lock.Unlock()
-				out["run_error"] = "activity workers stopped"
-			} else {
-				out["run_triggered"] = true
-				out["run_result"] = "已触发，后台执行中"
-				out["run_id"], out["run_state"] = run.RunID, run.RunState
-				out["item"] = autoClaimView(authIndex, run, true)
-			}
+			out["run_triggered"] = true
+			out["run_result"] = "已触发，后台执行中"
+			out["run_id"], out["run_state"] = run.RunID, run.RunState
+			out["item"] = autoClaimView(authIndex, run, !run.ProgressOnly)
 		}
 	}
 	return internal.JSONResp(http.StatusOK, out)
@@ -551,9 +586,15 @@ var errNotDue = errors.New("auto-claim no longer due")
 
 // Recheck under the account lock and in the same write as the new identity.
 func beginAutoRun(authIndex string, now time.Time, scheduled bool) (autoClaimConfig, error) {
+	pluginStateMu.Lock()
+	defer pluginStateMu.Unlock()
 	var cfg autoClaimConfig
-	err := updatePluginState(func(st *pluginStateFile) error {
-		cfg = st.AutoClaim[authIndex]
+	err := updatePluginStateLocked(func(st *pluginStateFile) error {
+		var exists bool
+		cfg, exists = st.AutoClaim[authIndex]
+		if !exists {
+			cfg.ProgressOnly = true
+		}
 		if scheduled && !autoDue(cfg, now) {
 			return errNotDue
 		}
@@ -564,6 +605,9 @@ func beginAutoRun(authIndex string, now time.Time, scheduled bool) (autoClaimCon
 		st.AutoClaim[authIndex] = cfg
 		return nil
 	})
+	if err == nil {
+		activeAutoRuns[authIndex] = cfg.RunID
+	}
 	return cfg, err
 }
 
@@ -775,7 +819,20 @@ func stampAutoClaimResult(authIndex, result string, errRun error, now time.Time)
 }
 
 func finishAutoRun(authIndex, runID, result string, errRun error, now time.Time) {
-	if err := updatePluginState(func(st *pluginStateFile) error {
+	if err := persistAutoRunResult(authIndex, runID, result, errRun, now); err != nil && !errors.Is(err, errStaleRun) {
+		shared.Log("warn", "auto-claim result persist failed", map[string]any{
+			"auth_index": authIndex, "error": err.Error(),
+		})
+	}
+}
+
+func persistAutoRunResult(authIndex, runID, result string, errRun error, now time.Time) error {
+	pluginStateMu.Lock()
+	defer pluginStateMu.Unlock()
+	if activeAutoRuns[authIndex] == runID {
+		delete(activeAutoRuns, authIndex)
+	}
+	return updatePluginStateLocked(func(st *pluginStateFile) error {
 		u := st.AutoClaim[authIndex]
 		if u.RunID != runID || (runID != "" && u.RunState != "running") {
 			return errStaleRun
@@ -821,11 +878,7 @@ func finishAutoRun(authIndex, runID, result string, errRun error, now time.Time)
 		}
 		st.AutoClaim[authIndex] = u
 		return nil
-	}); err != nil && !errors.Is(err, errStaleRun) {
-		shared.Log("warn", "auto-claim result persist failed", map[string]any{
-			"auth_index": authIndex, "error": err.Error(),
-		})
-	}
+	})
 }
 
 // STS background refresh pacing. A SUCCESS buys stsMinRotateGap; a FAILURE backs
@@ -972,12 +1025,8 @@ func runTravelAutoTick(ctx context.Context, now time.Time) {
 	if err != nil {
 		return
 	}
-	// Front-end hand-off applies to ACTIONS only. If the operator is on the
-	// "All" view (manual batch), don't act; if a specific account is focused,
-	// skip acting on that one (the front end drives it). State refresh still
-	// runs for everyone so the countdown never goes stale.
-	focus := internal.UIFocusAccount()
-	skipActions := focus == internal.UIFocusAll
+	// Browsing the activity panel is read-only. Only a concurrent travel
+	// operation on the same account can prevent an automatic action.
 	for _, e := range files {
 		if ctx.Err() != nil {
 			return
@@ -989,9 +1038,7 @@ func runTravelAutoTick(ctx context.Context, now time.Time) {
 		if aerr != nil || acc == nil || acc.Provider != core.ProviderWBCN {
 			continue
 		}
-		focused := focus != "" && focus != internal.UIFocusAll && e.AuthIndex == focus
-
-		if !actOnIt || skipActions || focused {
+		if !actOnIt {
 			// State-only refresh: keeps the cached countdown authoritative
 			// without touching the cat.
 			refreshTravelState(ctx, acc, e.AuthIndex)

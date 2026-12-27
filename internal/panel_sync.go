@@ -138,6 +138,23 @@ func (x *accountIndex) pending() bool {
 	return !x.ready
 }
 
+// InvalidatePanelMetadata forces the next status scan to reload just this
+// credential. Virtual rows cannot rely on filesystem change notifications.
+// Read the saved document instead of publishing a possibly superseded edit.
+func InvalidatePanelMetadata(index string) {
+	x := currentPanel()
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	for k, r := range x.rows {
+		if r.Base.Index == index {
+			r.reload = true
+			x.rows[k] = r
+			x.generation++
+			x.signal()
+		}
+	}
+}
+
 // PanelAccounts serves a consistent membership snapshot. The status poll also
 // refreshes CPA runtime flags and counters, without rereading unchanged files.
 func PanelAccounts(status bool) (PanelSnapshot, error) {
@@ -326,7 +343,7 @@ func (x *accountIndex) scan(scanDir bool) error {
 			if !info.Mode().IsRegular() {
 				continue
 			}
-			if !scanDir && known && prev.Entry.Path == e.Path && prev.modified.Equal(info.ModTime()) && prev.size == info.Size() && prev.Base.State != "pending_verify" && !multi {
+			if !scanDir && known && !prev.reload && prev.Entry.Path == e.Path && prev.modified.Equal(info.ModTime()) && prev.size == info.Size() && prev.Base.State != "pending_verify" && !multi {
 				next[key] = prev.withHost(e)
 				continue
 			}
@@ -354,7 +371,7 @@ func (x *accountIndex) scan(scanDir bool) error {
 			continue
 		}
 		// Runtime-only and virtual accounts have no unique readable file.
-		if known && !scanDir && prev.Base.State == "ready" && prev.Base.Index == e.AuthIndex {
+		if known && !scanDir && !prev.reload && prev.Base.State == "ready" && prev.Base.Index == e.AuthIndex {
 			next[key] = prev.withHost(e)
 			continue
 		}

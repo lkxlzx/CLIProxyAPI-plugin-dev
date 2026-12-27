@@ -10,6 +10,7 @@ package internal
 
 import (
 	"encoding/json"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,7 +50,15 @@ type CreditHistoryAccount struct {
 	WelfareDedupedKeys []string             `json:"welfare_deduped_keys,omitempty"`
 	Packages           []map[string]any     `json:"packages,omitempty"`
 	Entries            []CreditHistoryEntry `json:"entries,omitempty"`
-	LastUpdate         string               `json:"last_update,omitempty"`
+	// The list is bounded. Keep the coverage of discarded transactions and
+	// their latest CST day's subtotals separate from the display rows.
+	HistoryTracked  bool    `json:"history_tracked,omitempty"`
+	UnknownThrough  string  `json:"unknown_through,omitempty"`
+	DroppedFrom     string  `json:"dropped_from,omitempty"`
+	DroppedThrough  string  `json:"dropped_through,omitempty"`
+	DroppedConsumed float64 `json:"dropped_consumed,omitempty"`
+	DroppedGranted  float64 `json:"dropped_granted,omitempty"`
+	LastUpdate      string  `json:"last_update,omitempty"`
 }
 
 type CreditHistoryFile struct {
@@ -68,6 +77,17 @@ func LoadCreditHistory() *CreditHistoryFile {
 	shared.LoadJSONFile(CreditHistoryPath(), st)
 	if st.Accounts == nil {
 		st.Accounts = map[string]CreditHistoryAccount{}
+	}
+	// Old sidecars did not record evictions. A full list with no initial
+	// baseline might already be missing earlier transactions.
+	for key, a := range st.Accounts {
+		if !a.HistoryTracked {
+			if len(a.Entries) >= creditHistoryLimit && a.Entries[0].Type != "snapshot" {
+				a.UnknownThrough = a.Entries[0].Time
+			}
+			a.HistoryTracked = true
+			st.Accounts[key] = a
+		}
 	}
 	return st
 }
@@ -231,6 +251,38 @@ func packageIdentityKey(p map[string]any) string {
 	return shared.Str(p["name"]) + "|" + shared.Str(p["cycle_end"]) + "|" + strconv.FormatFloat(shared.ToFloat(p["size"]), 'f', -1, 64)
 }
 
+func (a *CreditHistoryAccount) trimEntries() {
+	a.HistoryTracked = true
+	n := len(a.Entries) - creditHistoryLimit
+	if n <= 0 {
+		return
+	}
+	for _, row := range a.Entries[:n] {
+		if row.Type == "snapshot" {
+			continue // Initial balance, not a transaction.
+		}
+		if a.DroppedFrom == "" {
+			a.DroppedFrom = row.Time
+		}
+		if len(row.Time) >= 10 && !strings.HasPrefix(a.DroppedThrough, row.Time[:10]) {
+			a.DroppedConsumed, a.DroppedGranted = 0, 0
+		}
+		a.DroppedThrough = row.Time
+		switch row.Type {
+		case "consume":
+			a.DroppedConsumed = RoundCredit(a.DroppedConsumed + math.Abs(row.Amount))
+		case "checkin", "daily", "growth", "travel", "lottery":
+			a.DroppedGranted = RoundCredit(a.DroppedGranted + math.Max(row.Amount, 0))
+		}
+	}
+	a.Entries = a.Entries[n:]
+}
+
+func (a CreditHistoryAccount) truncated(start, end string) bool {
+	return (a.UnknownThrough != "" && start <= a.UnknownThrough) ||
+		(a.DroppedThrough != "" && start <= a.DroppedThrough && (end == "" || end >= a.DroppedFrom))
+}
+
 // appendTypedGrantLocked writes a typed grant row + welfare accrual under the
 // already-held welfareMu. Returns false when the dedupe key was already used.
 // pending controls whether the amount is remembered in PendingGrantCredit to
@@ -260,9 +312,7 @@ func appendTypedGrantLocked(account *CreditHistoryAccount, amount float64, kind,
 		Time: shared.NowCSTString(), Type: kind, Amount: amount,
 		Balance: account.LastRemain, Used: account.LastUsed, Note: note,
 	})
-	if len(account.Entries) > creditHistoryLimit {
-		account.Entries = account.Entries[len(account.Entries)-creditHistoryLimit:]
-	}
+	account.trimEntries()
 	if pending {
 		account.PendingGrantCredit = RoundCredit(account.PendingGrantCredit + amount)
 	}
@@ -327,8 +377,9 @@ func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, u
 		st.Accounts[key] = CreditHistoryAccount{
 			AuthIndex: authIndex, AuthID: authID, UID: acc.UID, Label: acc.Nickname,
 			LastRemain: remain, LastUsed: used, LastSize: size, Packages: packages,
-			LastUpdate: shared.NowCSTString(),
-			Entries:    []CreditHistoryEntry{{Time: shared.NowCSTString(), Type: "snapshot", Balance: remain, Used: used, Note: "初始余额"}},
+			HistoryTracked: true,
+			LastUpdate:     shared.NowCSTString(),
+			Entries:        []CreditHistoryEntry{{Time: shared.NowCSTString(), Type: "snapshot", Balance: remain, Used: used, Note: "初始余额"}},
 		}
 		SaveCreditHistory(st)
 		return true
@@ -414,9 +465,7 @@ func RecordCreditSnapshot(acc *core.Account, authIndex, authID string, remain, u
 		account.LastUpdate = now
 		changed = true
 	}
-	if len(account.Entries) > creditHistoryLimit {
-		account.Entries = account.Entries[len(account.Entries)-creditHistoryLimit:]
-	}
+	account.trimEntries()
 	st.Accounts[key] = account
 	// Only touch disk when something actually changed. The credits poll runs
 	// every 2.5s per account; rewriting the whole ledger file on every unchanged
@@ -514,6 +563,9 @@ func TodayWelfareGrantedFor(acc *core.Account) float64 {
 		return 0
 	}
 	total := 0.0
+	if strings.HasPrefix(a.DroppedThrough, today) {
+		total = a.DroppedGranted
+	}
 	for _, e := range a.Entries {
 		if len(e.Time) < 10 || e.Time[:10] != today {
 			continue
@@ -528,19 +580,22 @@ func TodayWelfareGrantedFor(acc *core.Account) float64 {
 	return RoundCredit(total)
 }
 
-// CreditHistoryFor returns the ledger entries for an account (UI credit_history).
-func CreditHistoryFor(acc *core.Account) []map[string]any {
+func localCreditHistory(acc *core.Account) CreditHistoryAccount {
+	if acc == nil {
+		return CreditHistoryAccount{}
+	}
 	key := CreditKey(string(acc.Provider), acc.UID)
 	if key == "" {
-		return []map[string]any{}
+		return CreditHistoryAccount{}
 	}
 	welfareMu.Lock()
 	defer welfareMu.Unlock()
-	st := LoadCreditHistory()
-	a, ok := st.Accounts[key]
-	if !ok {
-		return []map[string]any{}
-	}
+	return LoadCreditHistory().Accounts[key]
+}
+
+// CreditHistoryFor returns the ledger entries for an account (UI credit_history).
+func CreditHistoryFor(acc *core.Account) []map[string]any {
+	a := localCreditHistory(acc)
 	out := make([]map[string]any, 0, len(a.Entries))
 	for _, e := range a.Entries {
 		out = append(out, map[string]any{"time": e.Time, "type": e.Type, "amount": e.Amount, "balance": e.Balance, "used": e.Used, "note": e.Note})
@@ -548,23 +603,21 @@ func CreditHistoryFor(acc *core.Account) []map[string]any {
 	return out
 }
 
-// TodayConsumedFromLedger sums today's consume entries (host-local date).
+// TodayConsumedFromLedger sums retained and evicted consumption for today (CST).
 func TodayConsumedFromLedger(acc *core.Account) float64 {
-	today := shared.TodayCST()
+	total, _ := localCreditHistory(acc).consumedOn(shared.TodayCST())
+	return total
+}
+
+func (a CreditHistoryAccount) consumedOn(day string) (float64, bool) {
 	total := 0.0
-	for _, e := range CreditHistoryFor(acc) {
-		if shared.Str(e["type"]) != "consume" {
-			continue
-		}
-		tm := shared.Str(e["time"])
-		if len(tm) < 10 || tm[:10] != today {
-			continue
-		}
-		amt := shared.ToFloat(e["amount"])
-		if amt < 0 {
-			amt = -amt
-		}
-		total += amt
+	if strings.HasPrefix(a.DroppedThrough, day) {
+		total = a.DroppedConsumed
 	}
-	return RoundCredit(total)
+	for _, e := range a.Entries {
+		if e.Type == "consume" && strings.HasPrefix(e.Time, day) {
+			total += math.Abs(e.Amount)
+		}
+	}
+	return RoundCredit(total), a.UnknownThrough < day
 }

@@ -19,6 +19,7 @@ package schedule
 //   }
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -498,16 +499,16 @@ func loadQuota(doc map[string]json.RawMessage) *tokenQuotaConfig {
 }
 
 // quotaForIndex loads the quota config for an auth_index.
-func quotaForIndex(authIndex string) (*tokenQuotaConfig, error) {
+func quotaForIndex(authIndex string) (*tokenQuotaConfig, []byte, error) {
 	raw, _, err := hostauth.GetAuth(authIndex)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return loadQuota(doc), nil
+	return loadQuota(doc), raw, nil
 }
 
 // HandleTokenQuotaGet implements GET /plugins/token-quota: {items:[...]}.
@@ -521,51 +522,90 @@ func HandleTokenQuotaGet() internal.ManagementResponse {
 		if e.Disabled {
 			continue // a disabled account is not routed; don't offer quota controls for it
 		}
-		q, err := quotaForIndex(e.AuthIndex)
+		q, raw, err := quotaForIndex(e.AuthIndex)
 		if err != nil {
 			continue
 		}
 		v := q.view()
 		v["auth_index"] = e.AuthIndex
-		v["auth_id"] = e.ID
+		v["auth_id"] = internal.PanelAuthID(e)
+		v["identity_version"] = internal.PanelDocumentVersion(e, raw)
 		items = append(items, v)
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{"items": items})
 }
 
+// Decode model caps before converting them to a map: ordinary JSON map
+// decoding silently keeps the last duplicate, which may be an unlimited cap.
+type modelCaps map[string]int64
+
+func (caps *modelCaps) UnmarshalJSON(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if first, err := dec.Token(); err != nil || first != json.Delim('{') {
+		return fmt.Errorf("model_limits must be an object")
+	}
+	limits := modelCaps{}
+	seen := make(map[string]bool)
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		model, _ := key.(string)
+		model = strings.TrimSpace(model)
+		normal := strings.ToLower(model)
+		if model == "" || seen[normal] {
+			return fmt.Errorf("empty or duplicate model limit")
+		}
+		var value *int64
+		if err := dec.Decode(&value); err != nil || value == nil || *value < 0 {
+			return fmt.Errorf("model limit must be a non-negative integer")
+		}
+		seen[normal] = true
+		limits[model] = *value
+	}
+	*caps = limits
+	return nil
+}
+
 // HandleTokenQuotaSet implements POST /plugins/token-quota: save config, return {account}.
 func HandleTokenQuotaSet(body []byte) internal.ManagementResponse {
 	var req struct {
-		AuthIndex   string           `json:"auth_index"`
-		Enabled     bool             `json:"enabled"`
-		LimitTokens int64            `json:"limit_tokens"`
-		Period      string           `json:"period"`
-		ModelLimits map[string]int64 `json:"model_limits"`
+		IdentityVersion string    `json:"identity_version"`
+		AuthIndex       string    `json:"auth_index"`
+		Enabled         *bool     `json:"enabled"`
+		LimitTokens     *int64    `json:"limit_tokens"`
+		Period          string    `json:"period"`
+		ModelLimits     modelCaps `json:"model_limits"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+	}
+	if req.Enabled == nil || req.LimitTokens == nil || *req.LimitTokens < 0 {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "enabled and non-negative integer limit_tokens are required"})
+	}
+	nextPeriod := strings.ToLower(strings.TrimSpace(req.Period))
+	switch nextPeriod {
+	case "":
+		nextPeriod = "monthly"
+	case "daily", "weekly", "monthly", "total":
+	default:
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "unsupported quota period"})
 	}
 	idx := internal.ResolveAuthIndex(req.AuthIndex)
 	if idx == "" {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "auth_index required"})
 	}
 	var qView map[string]any
-	err := hostauth.UpdateAuth(idx, func(doc map[string]json.RawMessage) (bool, error) {
+	err := internal.UpdatePanelAuth(idx, req.IdentityVersion, func(doc map[string]json.RawMessage) (bool, error) {
 		q := loadQuota(doc)
 		prevPeriod := strings.ToLower(strings.TrimSpace(q.Period))
-		nextPeriod := strings.ToLower(strings.TrimSpace(req.Period))
-		if nextPeriod == "" {
-			nextPeriod = "monthly"
-		}
-		switch nextPeriod {
-		case "daily", "weekly", "monthly", "total":
-		default:
-			return false, fmt.Errorf("unsupported quota period %q", req.Period)
-		}
-		q.Enabled = req.Enabled
-		q.LimitTokens = req.LimitTokens
+		q.Enabled = *req.Enabled
+		q.LimitTokens = *req.LimitTokens
 		q.Period = nextPeriod
-		q.ModelLimits = req.ModelLimits
+		if req.ModelLimits != nil {
+			q.ModelLimits = req.ModelLimits
+		}
 		q.ensureMaps()
 		// Changing the period keeps the lifetime ledger and all existing window
 		// buckets intact; only the selected window changes. period_start is
@@ -579,7 +619,7 @@ func HandleTokenQuotaSet(body []byte) internal.ManagementResponse {
 		return true, nil
 	})
 	if err != nil {
-		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return internal.PanelUpdateFailure(err)
 	}
 	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "account": qView})
 }
@@ -589,18 +629,25 @@ func HandleTokenQuotaSet(body []byte) internal.ManagementResponse {
 // (manual reset is explicit; automatic period rollover never clears anything).
 func HandleTokenQuotaReset(body []byte) internal.ManagementResponse {
 	var req struct {
-		AuthIndex string `json:"auth_index"`
+		IdentityVersion string `json:"identity_version"`
+		AuthIndex       string `json:"auth_index"`
 	}
-	_ = json.Unmarshal(body, &req)
+	if err := json.Unmarshal(body, &req); err != nil {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid reset request"})
+	}
 	idx := internal.ResolveAuthIndex(req.AuthIndex)
 	if idx == "" {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "auth_index required"})
 	}
 	now := time.Now()
-	err := hostauth.UpdateAuth(idx, func(doc map[string]json.RawMessage) (bool, error) {
+	var qView map[string]any
+	err := internal.UpdatePanelAuth(idx, req.IdentityVersion, func(doc map[string]json.RawMessage) (bool, error) {
 		q := loadQuota(doc)
 		q.UsedTokens, q.InputTokens, q.OutputTokens, q.CachedTokens = 0, 0, 0, 0
 		for _, c := range q.Models {
+			if c == nil {
+				continue
+			}
 			c.UsedTokens, c.InputTokens, c.OutputTokens, c.CachedTokens, c.Requests = 0, 0, 0, 0, 0
 		}
 		// Clear only the current window for each configured period so past
@@ -611,14 +658,15 @@ func HandleTokenQuotaReset(body []byte) internal.ManagementResponse {
 			}
 		}
 		q.PeriodStart = now.Unix()
+		qView = q.view()
 		rawQ, _ := json.Marshal(q)
 		doc[tokenQuotaKey] = rawQ
 		return true, nil
 	})
 	if err != nil {
-		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return internal.PanelUpdateFailure(err)
 	}
-	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "auth_index": req.AuthIndex})
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "auth_index": idx, "account": qView})
 }
 
 // (RecordUsage / ParsedUsage / UsageFromBody removed: executor no longer
@@ -655,7 +703,7 @@ func periodElapsed(period string, startUnix int64) bool {
 // quotaLimitExceeded reports whether an account is already over its limit in
 // the currently configured period window.
 func quotaLimitExceeded(authIndex string) bool {
-	q, err := quotaForIndex(authIndex)
+	q, _, err := quotaForIndex(authIndex)
 	if err != nil || q == nil || !q.Enabled || q.LimitTokens <= 0 {
 		return false
 	}

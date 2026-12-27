@@ -127,7 +127,7 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 	// the more specific diagnosis. Non-blocking (cached balance); an unknown
 	// balance passes through so one upstream hiccup can't park every account.
 	if exceeded, retryAfter, msg := floor.PrecheckCreditsFloor(authIndex, acc); exceeded {
-		internal.RecordRequestStatus(authIndex, "", internal.ClassifyStatus(429), 429, msg)
+		internal.RecordAccountRequestStatus(acc, authIndex, "", internal.ClassifyStatus(429), 429, msg)
 		return shared.UpstreamErr(429, retryAfter, msg), nil
 	}
 	// Cooldown admission: if this (account, model) is cooling down from an
@@ -142,7 +142,7 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 			reason += " code=" + entry.Code
 		}
 		reason += ")"
-		internal.RecordRequestStatus(authIndex, "", internal.ClassifyStatus(429), 429, reason)
+		internal.RecordAccountRequestStatus(acc, authIndex, "", internal.ClassifyStatus(429), 429, reason)
 		return shared.UpstreamErr(429, ra, reason), nil
 	}
 	// Attach the discovered model catalogue (if cached) so the core can clamp
@@ -165,17 +165,18 @@ func routeExecutor(raw []byte, stream bool) ([]byte, error) {
 		return shared.UpstreamErr(500, 0, "executor spec: "+err.Error()), nil
 	}
 
+	owner := &core.Account{Provider: acc.Provider, UID: acc.UID}
 	if !stream {
-		return runNonStream(spec, authIndex, model)
+		return runNonStream(owner, spec, authIndex, model)
 	}
-	return runStreamWithLease(req.StreamID, spec, authIndex, model, func() *schedule.QuotaLease {
+	return runStreamWithLease(owner, req.StreamID, spec, authIndex, model, func() *schedule.QuotaLease {
 		owned := lease
 		lease = nil
 		return owned
 	})
 }
 
-func runNonStream(spec *engine.RequestSpec, authIndex, model string) ([]byte, error) {
+func runNonStream(owner *core.Account, spec *engine.RequestSpec, authIndex, model string) ([]byte, error) {
 	ctx, cancel := internal.ReqCtxFor(spec.Timeout)
 	defer cancel()
 	out, status, err := internal.Eng.Do(ctx, *spec)
@@ -196,10 +197,10 @@ func runNonStream(spec *engine.RequestSpec, authIndex, model string) ([]byte, er
 		}
 	}
 	if err != nil {
-		st, ra, msg := recordStreamError(authIndex, model, err)
+		st, ra, msg := recordStreamError(owner, authIndex, model, err)
 		return shared.UpstreamErr(st, ra, msg), nil
 	}
-	internal.RecordRequestStatus(authIndex, "", "ok", status, "")
+	internal.RecordAccountRequestStatus(owner, authIndex, "", "ok", status, "")
 	return shared.OK(executorResponse{Payload: out})
 }
 
@@ -596,10 +597,10 @@ func decodeChatCompletion(body []byte, model string, decode engine.StreamDecoder
 }
 
 func runStream(streamID string, spec *engine.RequestSpec, authID, model string) ([]byte, error) {
-	return runStreamWithLease(streamID, spec, authID, model, func() *schedule.QuotaLease { return nil })
+	return runStreamWithLease(nil, streamID, spec, authID, model, func() *schedule.QuotaLease { return nil })
 }
 
-func runStreamWithLease(streamID string, spec *engine.RequestSpec, authID, model string, takeLease func() *schedule.QuotaLease) ([]byte, error) {
+func runStreamWithLease(owner *core.Account, streamID string, spec *engine.RequestSpec, authID, model string, takeLease func() *schedule.QuotaLease) ([]byte, error) {
 	// Streams are long-lived, so a fixed WithTimeout would kill them prematurely.
 	// Use WithCancel bound to the stream's lifetime: cancel on Close/EOF so a
 	// disconnected client/host actually cancels the upstream request (V3 #10).
@@ -608,7 +609,7 @@ func runStreamWithLease(streamID string, spec *engine.RequestSpec, authID, model
 	st, err := internal.Eng.OpenStream(ctx, *spec)
 	if err != nil {
 		cancel()
-		st2, ra, msg := recordStreamError(authID, model, err)
+		st2, ra, msg := recordStreamError(owner, authID, model, err)
 		return shared.UpstreamErr(st2, ra, msg), nil
 	}
 	// Probe the first event BEFORE announcing the stream to the host. This
@@ -628,10 +629,10 @@ func runStreamWithLease(streamID string, spec *engine.RequestSpec, authID, model
 	if firstErr != nil {
 		st.Close()
 		cancel()
-		st2, ra, msg := recordStreamError(authID, model, firstErr)
+		st2, ra, msg := recordStreamError(owner, authID, model, firstErr)
 		return shared.UpstreamErr(st2, ra, msg), nil
 	}
-	internal.RecordRequestStatus(authID, "", "ok", 200, "")
+	internal.RecordAccountRequestStatus(owner, authID, "", "ok", 200, "")
 
 	if strings.TrimSpace(streamID) == "" {
 		// No host stream bridge: buffer chunks and return them.
@@ -645,7 +646,7 @@ func runStreamWithLease(streamID string, spec *engine.RequestSpec, authID, model
 				st.Close()
 				cancel()
 				if err != io.EOF {
-					st2, ra, msg := recordStreamError(authID, model, err)
+					st2, ra, msg := recordStreamError(owner, authID, model, err)
 					return shared.UpstreamErr(st2, ra, msg), nil
 				}
 				break
@@ -656,7 +657,7 @@ func runStreamWithLease(streamID string, spec *engine.RequestSpec, authID, model
 	lease := takeLease()
 	go func() {
 		defer lease.Release()
-		pumpStream(streamID, st, cancel, first, authID, model)
+		pumpStream(owner, streamID, st, cancel, first, authID, model)
 	}()
 	return shared.OK(executorStreamResponse{})
 }
@@ -675,22 +676,22 @@ func nextStreamEvent(st engine.Stream) ([]byte, error) {
 	return ev, err
 }
 
-func recordStreamError(authID, model string, err error) (int, int, string) {
+func recordStreamError(owner *core.Account, authID, model string, err error) (int, int, string) {
 	var ue *engine.UpstreamError
 	if errors.As(err, &ue) {
 		st, ra, msg := mapQuotaStatus(ue.Status, ue.Body)
 		recordUpstreamCooldown(authID, model, ue.Status, ue.Body)
-		internal.RecordRequestStatus(authID, "", internal.ClassifyStatus(st), st, string(ue.Body))
+		internal.RecordAccountRequestStatus(owner, authID, "", internal.ClassifyStatus(st), st, string(ue.Body))
 		return st, ra, msg
 	}
-	internal.RecordRequestStatus(authID, "", "error", 502, err.Error())
+	internal.RecordAccountRequestStatus(owner, authID, "", "error", 502, err.Error())
 	return 502, 0, err.Error()
 }
 
 // pumpStream forwards the preflighted event and closes the host stream with a
 // structured failure if any later payload or decoder reports an error.
-func pumpStream(streamID string, st engine.Stream, cancel context.CancelFunc, first []byte, authID, model string) {
-	pumpStreamToModel(st, cancel, first, authID, model,
+func pumpStream(owner *core.Account, streamID string, st engine.Stream, cancel context.CancelFunc, first []byte, authID, model string) {
+	pumpStreamToModel(owner, st, cancel, first, authID, model,
 		func(payload []byte) error { return emitHostStream(streamID, payload) },
 		func(msg string, detail map[string]any) { closeHostStream(streamID, msg, detail) })
 }
@@ -698,10 +699,10 @@ func pumpStream(streamID string, st engine.Stream, cancel context.CancelFunc, fi
 // Callbacks keep stream lifetime/error handling testable without host RPC.
 func pumpStreamTo(st engine.Stream, cancel context.CancelFunc, first []byte, authID string,
 	emit func([]byte) error, closeStream func(string, map[string]any)) {
-	pumpStreamToModel(st, cancel, first, authID, "", emit, closeStream)
+	pumpStreamToModel(nil, st, cancel, first, authID, "", emit, closeStream)
 }
 
-func pumpStreamToModel(st engine.Stream, cancel context.CancelFunc, first []byte, authID, model string,
+func pumpStreamToModel(owner *core.Account, st engine.Stream, cancel context.CancelFunc, first []byte, authID, model string,
 	emit func([]byte) error, closeStream func(string, map[string]any)) {
 	var errMsg string
 	var errDetail map[string]any
@@ -711,7 +712,7 @@ func pumpStreamToModel(st engine.Stream, cancel context.CancelFunc, first []byte
 		closeStream(errMsg, errDetail)
 	}()
 	fail := func(err error) {
-		st2, ra, msg := recordStreamError(authID, model, err)
+		st2, ra, msg := recordStreamError(owner, authID, model, err)
 		errMsg = msg
 		errDetail = map[string]any{
 			"code": "upstream_http_error", "message": msg,

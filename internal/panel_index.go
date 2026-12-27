@@ -3,6 +3,7 @@ package internal
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"runtime"
@@ -27,6 +28,7 @@ type AccountBase struct {
 	Name            string        `json:"name"`
 	Provider        core.Provider `json:"provider"`
 	Region          string        `json:"region"`
+	Product         string        `json:"product,omitempty"`
 	Nickname        string        `json:"nickname,omitempty"`
 	Masked          string        `json:"uid_masked,omitempty"`
 	Expires         int64         `json:"token_expires_at,omitempty"`
@@ -46,6 +48,7 @@ type PanelRow struct {
 	verifyUntil      time.Time
 	size             int64
 	multi            bool
+	reload           bool // UI edit changed cached metadata, even on a virtual account
 	identity         [sha256.Size]byte
 }
 
@@ -85,6 +88,44 @@ func PanelIdentityVersion(index string, acc *core.Account) string {
 	return version
 }
 
+// UpdatePanelAuth compares the optional UI generation with the credential
+// read inside the same document lock used for the mutation and save.
+func UpdatePanelAuth(index, version string, edit func(map[string]json.RawMessage) (bool, error)) error {
+	return hostauth.UpdateAuth(index, func(doc map[string]json.RawMessage) (bool, error) {
+		if version != "" && !matchesPanelDocument(index, version, doc) {
+			return false, errPanelIdentity
+		}
+		return edit(doc)
+	})
+}
+
+// matchesPanelDocument verifies both the opaque generation and the actual
+// credential read by UpdateAuth. A watcher may not have observed replacement yet.
+func matchesPanelDocument(index, version string, doc map[string]json.RawMessage) bool {
+	if index == "" || version == "" {
+		return false
+	}
+	x := currentPanel()
+	x.mu.RLock()
+	var row PanelRow
+	for _, r := range x.rows {
+		if r.Base.Index == index && r.Base.IdentityVersion == version && r.Base.State == "ready" {
+			row = r
+			break
+		}
+	}
+	x.mu.RUnlock()
+	if row.Base.Index == "" {
+		return false
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return false
+	}
+	acc, err := accountFromDocument(row.Entry, raw)
+	return err == nil && PanelIdentityVersion(index, acc) == version
+}
+
 func fileKey(name string) string {
 	if runtime.GOOS == "windows" {
 		return strings.ToLower(name)
@@ -92,21 +133,38 @@ func fileKey(name string) string {
 	return name
 }
 
+// PanelAuthID keeps the same public identifier across list, detail and quota views.
+func PanelAuthID(e hostauth.HostAuthEntry) string {
+	if e.ID == "" || filepath.IsAbs(e.ID) {
+		return e.Name
+	}
+	return e.ID
+}
+
+// PanelDocumentVersion checks the same bytes that supplied the quota counters.
+func PanelDocumentVersion(e hostauth.HostAuthEntry, raw []byte) string {
+	acc, err := accountFromDocument(e, raw)
+	if err != nil {
+		return ""
+	}
+	return PanelIdentityVersion(e.AuthIndex, acc)
+}
+
 func rowFor(e hostauth.HostAuthEntry, key string, acc *core.Account) PanelRow {
 	p := hostauth.ProviderOfEntry(e)
 	if acc != nil {
 		p = acc.Provider
 	}
-	b := AccountBase{Key: key, Index: e.AuthIndex, ID: e.ID, Name: e.Name, Provider: p, Region: ProviderRegion(p), Disabled: e.Disabled, Status: AcctStatus(e), State: "ready"}
-	if b.ID == "" || filepath.IsAbs(b.ID) {
-		b.ID = b.Name
-	}
+	b := AccountBase{Key: key, Index: e.AuthIndex, ID: PanelAuthID(e), Name: e.Name, Provider: p, Region: ProviderRegion(p), Disabled: e.Disabled, Status: AcctStatus(e), State: "ready"}
 	r := PanelRow{Entry: e, Base: b}
 	if acc == nil {
 		r.Base.State = "pending_verify"
 		return r
 	}
 	r.identity = panelIdentity(acc)
+	if acc.Provider == core.ProviderWBCN || acc.Provider == core.ProviderWBIntl {
+		r.Base.Product = shared.Str(acc.Fields["product"])
+	}
 	r.Base.Masked = shared.MaskUID(acc.UID)
 	nickname := acc.Nickname
 	if strings.TrimSpace(nickname) == strings.TrimSpace(acc.UID) {
@@ -133,6 +191,9 @@ func (r PanelRow) ApplyBase(view map[string]any) {
 	view["auth_index"], view["auth_id"], view["name"] = b.Index, b.ID, b.Name
 	view["provider"], view["region"] = string(b.Provider), b.Region
 	view["disabled"], view["status"] = b.Disabled, b.Status
+	if _, loaded := view["product"]; !loaded && b.Product != "" {
+		view["product"] = b.Product
+	}
 	if b.Nickname != "" {
 		view["nickname"], view["uid_masked"] = b.Nickname, b.Masked
 	}
@@ -279,6 +340,16 @@ func (x *accountIndex) put(r PanelRow) AccountBase {
 		// Only a new, unambiguously promoted key can arrive pre-versioned.
 		r.Base.IdentityVersion = rand.Text()
 	}
+	if found && (old.Base.IdentityVersion != r.Base.IdentityVersion || old.Base.Index != r.Base.Index || old.Base.ID != r.Base.ID) {
+		clearAccountStatus(old.Base)
+	}
+	if !found {
+		// The executor can finish before the first panel scan. Keep a result
+		// for this owner only. Legacy unowned records remain compatible.
+		if previous, ok := LookupRequestStatus(r.Base.Index, r.Base.ID); ok && previous.owner != [sha256.Size]byte{} && previous.owner != r.identity {
+			clearAccountStatus(r.Base)
+		}
+	}
 	x.rows[r.Base.Key] = r
 	if !found || old.Base != r.Base {
 		b := r.Base
@@ -290,6 +361,7 @@ func (x *accountIndex) put(r PanelRow) AccountBase {
 func (x *accountIndex) remove(key string) {
 	if r, ok := x.rows[key]; ok {
 		x.generation++
+		clearAccountStatus(r.Base)
 		delete(x.rows, key)
 		x.record(accountChange{Op: "remove", Key: key, Index: r.Base.Index, ID: r.Base.ID, IdentityVersion: r.Base.IdentityVersion})
 	}

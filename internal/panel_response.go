@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"errors"
 	"net/http"
 	"time"
 )
@@ -13,4 +14,12 @@ func PanelRefreshFailure(snapshot PanelSnapshot) ManagementResponse {
 		body["last_success_at"] = snapshot.LastSuccess.Format(time.RFC3339Nano)
 	}
 	return JSONResp(http.StatusBadGateway, body)
+}
+
+// PanelUpdateFailure distinguishes a stale edit from a host write failure.
+func PanelUpdateFailure(err error) ManagementResponse {
+	if errors.Is(err, errPanelIdentity) {
+		return JSONResp(http.StatusConflict, map[string]any{"ok": false, "error": "账号已变化，请刷新后重试"})
+	}
+	return JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 }

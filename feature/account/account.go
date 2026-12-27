@@ -31,7 +31,7 @@ func cachedAccountCredits(acc *core.Account, disabled bool) (*core.CreditSnapsho
 func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Provider, region string) map[string]any {
 	view := map[string]any{
 		"auth_index":  e.AuthIndex,
-		"auth_id":     e.ID,
+		"auth_id":     internal.PanelAuthID(e),
 		"name":        e.Name,
 		"label":       shared.FirstNonEmpty(e.Label, e.Name),
 		"provider":    string(prov),
@@ -93,8 +93,9 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 	// of that account. The account may still be used in the official client
 	// (e.g. a check-in there), and the panel should reflect that. Side effects
 	// that only matter for routed accounts (smart scheduling writes) stay
-	// gated on !e.Disabled below.
-	if acc != nil {
+	// gated on !e.Disabled below. Never warm a shared cache for an incomplete
+	// metadata-only record with no account identity.
+	if acc != nil && strings.TrimSpace(acc.UID) != "" {
 		cr, cerr := cachedAccountCredits(acc, e.Disabled)
 		if cerr != nil {
 			view["credits_unavailable"] = true
@@ -515,6 +516,9 @@ func isOpaqueID(s string) bool {
 }
 
 func applyRecentRequest(view map[string]any, e hostauth.HostAuthEntry) {
+	if checkedAt, ok := internal.LastAccountCheck(e.AuthIndex); ok {
+		view["last_check_at"] = checkedAt.Format(time.RFC3339)
+	}
 	if rs, ok := internal.LookupRequestStatus(e.AuthIndex, e.ID); ok {
 		view["latest_request_status"] = rs.Status
 		view["last_message"] = rs.Message
@@ -553,7 +557,7 @@ func HandleAccountDetail(idx string, fresh bool) internal.ManagementResponse {
 		return internal.JSONResp(http.StatusConflict, map[string]any{"ok": false, "error": "account disabled"})
 	}
 	view := map[string]any{
-		"auth_index": e.AuthIndex, "auth_id": e.ID, "name": e.Name, "label": shared.FirstNonEmpty(e.Label, e.Name), "uid": acc.UID,
+		"auth_index": e.AuthIndex, "auth_id": internal.PanelAuthID(e), "name": e.Name, "label": shared.FirstNonEmpty(e.Label, e.Name), "uid": acc.UID,
 		"identity_version": internal.PanelIdentityVersion(e.AuthIndex, acc),
 		"status_message":   e.StatusMessage, "unavailable": e.Unavailable,
 		"nickname": acc.Nickname, "domain": acc.Domain, "proxy_url": acc.ProxyURL,
@@ -673,8 +677,9 @@ func HandleAccountDisabled(body []byte) internal.ManagementResponse {
 
 func HandleAccountProxy(body []byte) internal.ManagementResponse {
 	var req struct {
-		AuthIndex string  `json:"auth_index"`
-		ProxyURL  *string `json:"proxy_url"`
+		AuthIndex       string  `json:"auth_index"`
+		IdentityVersion string  `json:"identity_version"`
+		ProxyURL        *string `json:"proxy_url"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
@@ -700,7 +705,11 @@ func HandleAccountProxy(body []byte) internal.ManagementResponse {
 			return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "unsupported proxy scheme: " + u.Scheme})
 		}
 	}
-	err := hostauth.UpdateAuth(req.AuthIndex, func(doc map[string]json.RawMessage) (bool, error) {
+	req.AuthIndex = strings.TrimSpace(req.AuthIndex)
+	if req.AuthIndex == "" {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "auth_index is required"})
+	}
+	err := internal.UpdatePanelAuth(req.AuthIndex, req.IdentityVersion, func(doc map[string]json.RawMessage) (bool, error) {
 		if proxyVal == "" {
 			delete(doc, "proxy_url")
 			delete(doc, "proxy")
@@ -714,9 +723,10 @@ func HandleAccountProxy(body []byte) internal.ManagementResponse {
 		return true, nil
 	})
 	if err != nil {
-		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return internal.PanelUpdateFailure(err)
 	}
-	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "proxy_url": proxyVal})
+	internal.InvalidatePanelMetadata(req.AuthIndex)
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "proxy_url": proxyVal, "identity_version": req.IdentityVersion})
 }
 
 func HandleRefresh() internal.ManagementResponse {
@@ -814,12 +824,18 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			it["credits_floor"] = view["credits_floor"]
 			it["status"], it["unavailable"] = view["status"], e.Unavailable
 			it["latest_request_status"] = view["latest_request_status"]
+			if product, ok := view["product"]; ok {
+				it["product"] = product
+			}
+			if tq := view["token_quota"]; tq != nil {
+				it["token_quota"] = tq
+			}
 			creditUI := internal.AccountCreditsUI(it)
 			it["ui"] = creditUI
 			// The cache can change between reads. Qualify the summary against
 			// the exact balance delivered in this item, not a second snapshot.
 			if ui, ok := view["ui"].(map[string]any); ok {
-				for _, key := range []string{"floor_active", "floor_triggered", "scheduling_eligible"} {
+				for _, key := range []string{"floor_active", "floor_triggered", "scheduling_eligible", "token_quota_exhausted", "health_result", "quota_risk", "quota_low"} {
 					ui[key] = creditUI[key]
 				}
 			}
@@ -832,9 +848,6 @@ func HandleAccountsCredits() internal.ManagementResponse {
 			}
 			if pl, ok := view["plan"]; ok && pl != nil {
 				it["plan"] = pl
-			}
-			if tq, ok := view["token_quota"]; ok && tq != nil {
-				it["token_quota"] = tq
 			}
 			if mu, ok := view["model_usage"].([]any); ok {
 				it["model_usage"] = mu
@@ -909,19 +922,25 @@ func packageMaps(pkgs []core.CreditPackage) []map[string]any {
 
 func HandleAccountProduct(body []byte) internal.ManagementResponse {
 	var req struct {
-		AuthIndex string `json:"auth_index"`
-		Product   string `json:"product"`
+		AuthIndex       string `json:"auth_index"`
+		Product         string `json:"product"`
+		IdentityVersion string `json:"identity_version"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 	}
-	err := hostauth.UpdateAuth(req.AuthIndex, func(doc map[string]json.RawMessage) (bool, error) {
-		prodRaw, _ := json.Marshal(strings.TrimSpace(req.Product))
+	req.AuthIndex = strings.TrimSpace(req.AuthIndex)
+	req.Product = strings.TrimSpace(req.Product)
+	if req.AuthIndex == "" || req.Product == "" {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "auth_index and product are required"})
+	}
+	err := internal.UpdatePanelAuth(req.AuthIndex, req.IdentityVersion, func(doc map[string]json.RawMessage) (bool, error) {
+		prodRaw, _ := json.Marshal(req.Product)
 		doc["product"] = prodRaw
 		// Mirror into auth.product (the chat headers read it from the auth block).
 		if authRaw, ok := doc["auth"]; ok {
 			var auth map[string]json.RawMessage
-			if json.Unmarshal(authRaw, &auth) == nil {
+			if json.Unmarshal(authRaw, &auth) == nil && auth != nil {
 				auth["product"] = prodRaw
 				if ab, jerr := json.Marshal(auth); jerr == nil {
 					doc["auth"] = ab
@@ -931,9 +950,10 @@ func HandleAccountProduct(body []byte) internal.ManagementResponse {
 		return true, nil
 	})
 	if err != nil {
-		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return internal.PanelUpdateFailure(err)
 	}
-	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "auth_index": req.AuthIndex, "product": req.Product})
+	internal.InvalidatePanelMetadata(req.AuthIndex)
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "auth_index": req.AuthIndex, "product": req.Product, "identity_version": req.IdentityVersion})
 }
 
 // tokenQuotaModelLimits reads the configured per-model limits from the

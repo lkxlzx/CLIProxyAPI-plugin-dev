@@ -45,6 +45,9 @@ func usageResponse(name, nickname, authIndex string, win internal.UsageRange, ro
 	if source == "local" {
 		localMeta, _ := meta["local"].(internal.UsageFetchMeta)
 		complete = !usageMeta.Supported && !grantsMeta.Supported && localMeta.OK && localMeta.Complete
+		if !usageMeta.Supported && !grantsMeta.Supported {
+			usageMeta = localMeta
+		}
 	}
 	var usageTotal any
 	if usageMeta.TotalKnown {

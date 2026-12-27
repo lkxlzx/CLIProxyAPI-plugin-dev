@@ -120,6 +120,51 @@ func TestImportPreflightCollisionsAndBlankUID(t *testing.T) {
 	checkImportCounts(t, resp, 1, 8, 1)
 }
 
+func TestImportRejectsIncompleteWorkBuddyWithoutReplacingAccount(t *testing.T) {
+	for _, provider := range []string{"workbuddy", "workbuddy-cn"} {
+		t.Run(provider, func(t *testing.T) {
+			h := newImportHost(t)
+			old := shared.MustJSON(map[string]any{"provider": provider, "auth": map[string]string{"accessToken": "private-old", "refreshToken": "private-valid"}, "account": map[string]string{"uid": h.uid}, "note": "keep"})
+			path := h.seed(t, provider+"-"+h.uid+".json", old)
+			flat := map[string]string{"provider": provider, "uid": h.uid, "refreshToken": "private-flat"}
+			standard := map[string]any{"provider": provider, "auth": map[string]string{"accessToken": "  ", "refreshToken": "private-nested"}, "account": map[string]string{"uid": h.uid}}
+			resp := handleImport(shared.MustJSON([]any{flat, standard}))
+			checkImportCounts(t, resp, 0, 2, 0)
+			var result importResult
+			if json.Unmarshal(resp.Body, &result) != nil || len(result.Issues) != 2 || !strings.Contains(result.Error, "accessToken") || h.lists != 0 || len(h.writes) != 0 {
+				t.Fatal("incomplete imports must fail before any host access and identify each bad row")
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(got, old) {
+				t.Fatal("existing account changed")
+			}
+			if _, err := core.Dispatch(core.Provider(provider)).ParseCredential(normalizeHubAccount(shared.MustJSON(flat))); err != nil {
+				t.Fatal("import validation changed legacy parsing")
+			}
+		})
+	}
+}
+
+func TestImportConflictingRegionsDoNotBlockValidRows(t *testing.T) {
+	h := newImportHost(t)
+	items := []map[string]string{
+		{"uid": h.uid, "accessToken": "private-one", "provider": "workbuddy-cn", "realm": "intl"},
+		{"uid": h.uid, "accessToken": "private-two", "realm": "cn", "domain": "www.workbuddy.ai"},
+		{"uid": h.uid, "accessToken": "private-three", "provider": "workbuddy-ai", "domain": "copilot.tencent.com"},
+		{"uid": h.uid, "accessToken": "private-good", "provider": "workbuddy-cn", "domain": "copilot.tencent.com"},
+	}
+	resp := handleImport(shared.MustJSON(items))
+	checkImportCounts(t, resp, 1, 3, 0)
+	var result importResult
+	if json.Unmarshal(resp.Body, &result) != nil || len(result.Issues) != 3 || len(h.writes) != 1 || h.writes[0] != "workbuddy-cn-"+h.uid+".json" {
+		t.Fatalf("unexpected validation or writes: %s %v", resp.Body, h.writes)
+	}
+	got, err := os.ReadFile(filepath.Join(h.dir, h.writes[0]))
+	if err != nil || !bytes.Contains(got, []byte("private-good")) {
+		t.Fatal("wrong row committed")
+	}
+}
+
 func TestImportRejectsWrongOrUnreadableOwner(t *testing.T) {
 	for _, tc := range []struct{ kind, doc string }{
 		{"other uid", `{"provider":"workbuddy","auth":{"accessToken":"private-old"},"account":{"uid":"other"}}`},

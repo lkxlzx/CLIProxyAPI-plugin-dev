@@ -59,8 +59,21 @@ func init() { internal.SetSchedEnabledHook(SchedEnabled) }
 
 // HandleSchedulingGet implements GET /plugins/scheduling.
 func HandleSchedulingGet() internal.ManagementResponse {
-	enabled := SchedEnabled()
-	resp := map[string]any{"enabled": enabled}
+	// Retry a failed initial read only on an explicit management GET. The
+	// scheduler's hot path must not read the sidecar for every account.
+	schedToggleMu.Lock()
+	defer schedToggleMu.Unlock()
+	loadPersistedSchedState()
+	if schedUnreadable.Load() {
+		if enabled, ok := internal.LoadSchedEnabled(); ok {
+			if enabled {
+				internal.InvalidateScheduling()
+				atomic.StoreInt32(&schedEnabledFlag, 1)
+			}
+			schedUnreadable.Store(false)
+		}
+	}
+	resp := map[string]any{"enabled": SchedEnabled()}
 	if !SchedEnabledKnown() {
 		resp["unknown"] = true
 		resp["error"] = "scheduling state unreadable"

@@ -127,8 +127,13 @@ func ApplyTodayConsumedCached(view map[string]any, acc *core.Account) {
 	view["today_consumed"], view["today_consumed_partial"] = nil, nil
 	view["today_consumed_status"] = "unknown"
 	if acc != nil && acc.Provider == core.ProviderCodeArts {
-		view["today_consumed"], view["today_consumed_status"] = TodayConsumedFromLedger(acc), "local"
-		view["today_consumed_meta"] = UsageFetchMeta{Supported: false}
+		total, complete := localCreditHistory(acc).consumedOn(shared.TodayCST())
+		if complete {
+			view["today_consumed"], view["today_consumed_status"] = total, "local"
+		} else {
+			view["today_consumed_partial"], view["today_consumed_status"] = total, "partial"
+		}
+		view["today_consumed_meta"] = UsageFetchMeta{Supported: false, Complete: complete, Truncated: !complete}
 		return
 	}
 	e := todayLedger(acc, true)

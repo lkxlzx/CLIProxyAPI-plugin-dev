@@ -652,11 +652,15 @@ function deferred() {
 function panel(handler) {
   const nodes = new Map(), calls = [];
   // Keep both button listeners and the document's delegated card actions.
-  const clicks = new Map();
+  const clicks = new Map(), inputs = new Map();
   function clickable(node) {
     const listeners = [];
     clicks.set(node, listeners);
-    node.addEventListener = (type, fn) => { if (type === 'click') listeners.push(fn); };
+    inputs.set(node, []);
+    node.addEventListener = (type, fn) => {
+      if (type === 'click') listeners.push(fn);
+      if (type === 'input') inputs.get(node).push(fn);
+    };
     return node;
   }
   const el = id => {
@@ -678,7 +682,8 @@ function panel(handler) {
   const run = text => vm.runInContext(text, ctx);
   run(script.slice(0, script.indexOf('const previewParams =')));
   run('managementFetch = __http');
-  return { run, el, calls, click, count: route => calls.filter(c => c.route === route).length };
+  const input = target => Promise.all(inputs.get(target).map(fn => fn({target})));
+  return { run, el, calls, click, input, count: route => calls.filter(c => c.route === route).length };
 }
 const row = (n, region = 'cn') => ({ auth_index: 'idx-' + n, row_key: 'row-' + n,
   auth_id: n + '.json', name: n + '.json', nickname: '账号-' + n, status: 'active', disabled: false,
@@ -1244,9 +1249,343 @@ async function runStaleAudit() {
   });
 }
 
+async function runRepairAudit() {
+  const account = { ...row(1), identity_version: 'v1', credits_floor: 0, credits: { remain: 5, size: 100 } };
+  async function fixture(handler, rows = [account]) {
+    const p = panel((route, url, init) => route === 'accounts'
+      ? { ...version(1), accounts: rows } : handler(route, url, init));
+    await p.run('hydrateFromManagement()');
+    await turn();
+    p.run('const notices = []; toast = (...args) => notices.push(args); upgradeNativeSelect = () => {}');
+    return p;
+  }
+  function modalClick(p, selector) {
+    const btn = p.el('accountModalBody');
+    btn.hasAttribute = () => false;
+    btn.closest = s => s === selector ? btn : null;
+    return p.click(btn);
+  }
+  for (const ordinaryFirst of [true, false]) {
+    await check('手动刷新优先于' + (ordinaryFirst ? '早发晚到的旧详情' : '随后命中的后台详情请求'), async () => {
+      const fresh = deferred(), stale = deferred();
+      const {run, count} = await fixture((route, url) => {
+        if (route === 'accounts/detail') return url.includes('fresh=1') ? fresh.promise : stale.promise;
+        if (route === 'accounts/credits') return { ...version(1), items: [{...account, refresh_account:true, remain:5, size:100}] };
+      });
+      const prior = ordinaryFirst && run('refreshAccountDetail("idx-1")');
+      const manual = run('refreshAccountDetail("idx-1", true)');
+      await run('syncAccountCredits()');
+      await turn();
+      assert.equal(count('accounts/detail'), ordinaryFirst ? 2 : 1);
+      fresh.resolve({...version(1), ok:true, credits_refreshed:true, account:{...account, credits:{remain:75,size:100}}});
+      assert.equal(await manual, true);
+      stale.resolve({...version(1), ok:true, account});
+      if (prior) assert.equal(await prior, false);
+      assert.equal(run('accounts[0].credits.remain'), 75);
+    });
+  }
+  await check('额度和保底支持千分位，拒绝空值、非法数值和重复模型', async () => {
+    const sent = [];
+    const p = await fixture((r,u,i) => {
+      if (i.method === 'POST') {
+        sent.push([r,JSON.parse(i.body)]);
+        return {ok:true,account:{enabled:true,limit_tokens:2000}};
+      }
+    });
+    p.run('state.accountModalId="idx-1"; const fields={"[data-am-floor]":{value:"1,000"},"[data-am-quota-limit]":{value:"2,000"},"[data-am-quota-period]":{dataset:{value:"monthly"}}}; const modelRow=(name,v)=>({querySelector:q=>q==="[data-am-model-name]"?{dataset:{value:name}}:{value:v}});let limits=[modelRow("demo","1,000")];document.querySelector=s=>fields[s]||null;document.querySelectorAll=s=>s===".am-model-limit-row"?limits:[]');
+    await modalClick(p, '[data-am-floor-save]');
+    await modalClick(p, '[data-am-quota-save]');
+    assert.equal(sent[0][1].floor, 1000);
+    assert.equal(sent[1][1].limit_tokens, 2000);
+    assert.equal(sent[0][1].identity_version, 'v1');
+    assert.equal(sent[1][1].identity_version, 'v1');
+    assert.deepEqual(sent[1][1].model_limits, {demo:1000});
+    for (const values of ['[modelRow("demo","1"),modelRow("DEMO","0")]','[modelRow("demo","")]','[modelRow("","1")]','[modelRow("demo","1.5")]']) {
+      p.run('limits=' + values);
+      await modalClick(p, '[data-am-quota-save]');
+    }
+    p.run('limits=[]');
+    for (const invalid of ['', '-1', '1,2', 'abc', 'Infinity']) {
+      p.run('fields["[data-am-floor]"].value=fields["[data-am-quota-limit]"].value=' + JSON.stringify(invalid));
+      await modalClick(p, '[data-am-floor-save]');
+      await modalClick(p, '[data-am-quota-save]');
+    }
+    assert.equal(sent.length, 2);
+    assert.equal(p.run('parseLimitInput({value:"0"})'), 0);
+    assert.equal(p.run('parseLimitInput({value:"1.25"},false)'), 1.25);
+  });
+  await check('同身份出口增量不打断积分刷新，旧详情只回填积分', async () => {
+    const gate = deferred();
+    const p = await fixture(r => r === 'accounts/detail' ? gate.promise : undefined);
+    const refresh = p.run('refreshAccountDetail("idx-1",true)');
+    const delta = {...version(2),changes:[upsert(2,{...account,product:'ide'})]};
+    assert.equal(p.run('applyAccountChanges(' + JSON.stringify(delta) + ',1)'),true);
+    gate.resolve({...version(1),ok:true,credits_refreshed:true,account:{...account,product:'workbuddy',credits:{remain:150,size:200}}});
+    assert.equal(await refresh,true);
+    assert.equal(p.count('accounts/detail'),1);
+    assert.equal(p.run('accounts[0].product'),'ide');
+    assert.equal(p.run('accounts[0].credits.remain'),150);
+  });
+  await check('较慢的旧全量列表和积分轮询不覆盖已刷新余额与清零结果', async () => {
+    const snapshot = deferred(), poll = deferred();
+    const old = {...account, token_quota:{enabled:true,limit_tokens:1000,used_tokens:1000},ui:{token_quota_exhausted:true}};
+    let slow = false;
+    const p = panel(r => {
+      if (r === 'accounts') return slow ? snapshot.promise : {...version(1),accounts:[old]};
+      if (r === 'accounts/credits') return poll.promise;
+      if (r === 'accounts/detail') return {...version(1),ok:true,credits_refreshed:true,account:{...old,credits:{remain:200,size:300}}};
+    });
+    await p.run('hydrateFromManagement()'); await turn();
+    slow = true;
+    const pending = p.run('hydrateFromManagement()');
+    assert.equal(await p.run('refreshAccountDetail("idx-1",true)'),true);
+    const credits = p.run('syncAccountCredits()');
+    await p.run('applyQuotaChange(accounts[0],{account:{enabled:true,limit_tokens:1000,used_tokens:0}})');
+    poll.resolve({...version(1),items:[{...old,remain:5,size:100}]});
+    await credits;
+    assert.equal(p.run('accounts[0].tokenQuota.used_tokens'),0);
+    snapshot.resolve({...version(1),accounts:[old]});
+    assert.equal(await pending,true);
+    assert.equal(p.run('accounts[0].credits.remain'),200);
+    assert.equal(p.run('accounts[0].tokenQuota.used_tokens'),0);
+    assert.equal(p.run('accounts[0].ui.token_quota_exhausted'),false);
+  });
+  await check('首屏状态尚未包含配置时不能提交默认值，完整数据到达后补齐编辑框', async () => {
+    const p = await fixture(()=>{}, [row(1)]);
+    p.run('openAccountModal("idx-1")');
+    assert.match(p.el('accountModalBody').innerHTML,/正在读取账号配置/);
+    await modalClick(p,'[data-am-quota-reset]');
+    assert.equal(p.count('token-quota/reset'),0);
+    p.run('applyAccountDetail({auth_index:"idx-1",credits_floor:150,token_quota:{limit_tokens:25000,model_limits:{m1:1500}}})');
+    const body = p.el('accountModalBody').innerHTML;
+    assert.doesNotMatch(body,/正在读取账号配置/);
+    assert.match(body,/data-am-floor value="150"/);
+    assert.match(body,/data-am-quota-limit value="25000"/);
+    assert.match(body,/data-am-model-limit value="1500"/);
+  });
+  await check('代理请求携带身份版本，旧响应不能修改替换后的账号或重新打开弹窗', async () => {
+    const gate = deferred();
+    const p = await fixture(r => r === 'accounts/proxy' ? gate.promise : undefined);
+    p.run('state.accountModalId="idx-1"; const reopens=[];openAccountModal=id=>reopens.push(id);document.querySelector=q=>q==="[data-am-proxy]"?{value:"http://example.invalid"}:null;');
+    const pending = modalClick(p, '[data-am-proxy-save]');
+    await turn();
+    const payload = JSON.parse(p.calls.find(c => c.route === 'accounts/proxy').init.body);
+    assert.equal(payload.identity_version, 'v1');
+    p.run('accounts[0]=reconcileAccountOwner({auth_index:"idx-1",identity_version:"v2",proxy_url:"",nickname:"B"},accounts[0]);state.accountModalId=""');
+    gate.resolve({ok:true});
+    await pending;
+    assert.equal(p.run('accounts[0].proxy'), '');
+    assert.equal(p.run('reopens.length'), 0);
+  });
+  await check('已用尽账号不推荐，清零时整体替换额度、比例和模型明细并恢复资格', async () => {
+    const quota = {enabled:true,limit_tokens:1000,used_tokens:1000,used_percent:100,effective_remaining:0,models:{demo:{requests:7}}};
+    const reset = {...quota,used_tokens:0,used_percent:0,effective_remaining:1000,models:{},model_usage:[]};
+    const p = await fixture(r => r === 'token-quota/reset' ? {ok:true,account:reset} : undefined,
+      [{...account,ui:{effective_status:'active',scheduling_eligible:true},token_quota:quota,model_usage:[{model:'demo',total_tokens:1000}]}]);
+    assert.equal(p.run('schedEligible(accounts[0])'), false);
+    p.run('state.accountModalId="idx-1";accounts[0].ui.scheduling_eligible=false;accounts[0].ui.token_quota_exhausted=true');
+    await modalClick(p, '[data-am-quota-reset]');
+    assert.deepEqual(JSON.parse(p.run('JSON.stringify(accounts[0].tokenQuota)')),reset);
+    assert.equal(p.run('accounts[0].modelUsage.length'),0);
+    assert.equal(p.run('schedEligible(accounts[0])'),true);
+    assert.doesNotMatch(p.run('amLiveHtml("quota-preview", accounts[0])'),/已用尽|width:100%|demo/);
+  });
+  await check('测试中重绘仍禁止重复提交，状态轮询同步健康结果与实际出口', async () => {
+    const gate = deferred();
+    const p = await fixture(r => {
+      if (r === 'accounts/test') return gate.promise;
+      if (r === 'accounts/status') return {...version(1),items:[{...account,product:'ide',last_status:'auth',ui:{effective_status:'error'}}]};
+    }, [{...account,ui:{effective_status:'active',health_result:{cls:'ok',text:'正常'}}}]);
+    const job = p.run('state.tab="health";doTestAccount("idx-1")');
+    p.run('renderAccountTable()');
+    assert.match(p.el('accountTableBody').innerHTML,/data-action="test-account"[^>]+disabled/);
+    await p.run('doTestAccount("idx-1")');
+    assert.equal(p.count('accounts/test'),1);
+    gate.resolve({ok:true});
+    await job;
+    await turn();
+    assert.equal(p.run('accountTestRunning(accounts[0])'),false);
+    assert.equal(p.run('accounts[0].productLabel'),'IDE');
+    assert.match(p.el('healthBody').innerHTML,/需要处理/);
+    assert.doesNotMatch(p.el('healthBody').innerHTML,/>正常</);
+  });
+  await check('模型排行按用量降序，搜索和筛选交集在轮询后保留', async () => {
+    const usage = [1,2,3,4,1000].map((n,i) => ({model:'m'+i,name:'Name'+i,total_tokens:n,requests:i,status_key:i===2?'warn':i===4?'exhausted':'ok'}));
+    const p = await fixture(()=>{},[{...account,model_usage:usage}]);
+    const top = p.run('amLiveHtml("top-models",accounts[0])');
+    assert.ok(top.indexOf('Name4') >= 0 && top.indexOf('Name4') < top.indexOf('Name3'));
+    assert.doesNotMatch(top,/Name0/);
+    const body = p.el('accountModalBody');
+    body.parentElement = body;
+    body.dataset.amModelFilter = 'limit';
+    await modalClick(p,'[data-am-model-filter]');
+    assert.equal(p.run('amFilteredModelRows(accounts[0]).length'),2);
+    body.value = 'nAmE4';
+    body.closest = s => s === '[data-am-model-search]' ? body : null;
+    await p.input(body);
+    assert.equal(p.run('amFilteredModelRows(accounts[0])[0].model'),'m4');
+    assert.doesNotMatch(p.run('amLiveHtml("models-table",accounts[0])'),/Name2/);
+    assert.equal(p.run('state.modelQuery="";state.modelFilter="requests";amFilteredModelRows(accounts[0]).length'),4);
+  });
+  await check('仅含计数的额度轮询保留目录名称、无请求的模型和已下架模型的用量', async () => {
+    const catalog = [{model:'first',name:'Long Name'},{model:'second',name:'Idle'}];
+    const item = {auth_index:'idx-1',identity_version:'v1',model_usage:[{model:'first',total_tokens:10}],models:{removed:{used_tokens:99}}};
+    const p = await fixture(r => r === 'token-quota' ? {items:[{...item}]} : undefined,[{...account,model_usage:catalog}]);
+    await p.run('state.modelQuery="long";syncTokenQuota()');
+    assert.equal(p.run('amFilteredModelRows(accounts[0]).length'),1);
+    assert.equal(p.run('amModelRows(accounts[0]).length'),3);
+    assert.equal(p.run('amTopModelRows(accounts[0])[0].model'),'removed');
+    item.identity_version = 'replacement';
+    item.used_tokens = 300;
+    await p.run('syncTokenQuota()');
+    assert.notEqual(p.run('accounts[0].tokenQuota.used_tokens'),300);
+  });
+  await check('不限量积分和积分包不展示负值或虚假百分比，CodeArts 签到显示正确平台', async () => {
+    const p = await fixture(()=>{},[{...row(1,'codearts'),credits:{remain:-1,size:-1,packages:[{name:'企业包',remain:-1,size:-1,used:8}]},ui:{unlimited:true},checkin:{supported:true}}]);
+    const summary = p.run('amCreditSummaryCard(accounts[0])');
+    assert.match(summary,/不限量/);
+    assert.doesNotMatch(summary,/-1\.00|可用 0\.0%/);
+    assert.match(p.run('amPackageTable(accounts[0])'),/企业包/);
+    assert.match(p.run('amPackageTable(accounts[0])'),/不限量/);
+    assert.doesNotMatch(p.run('amPackageTable(accounts[0])'),/-1\.00|零余额积分包已隐藏/);
+    assert.match(p.run('amDailyCard(accounts[0])'),/CodeArts 签到/);
+  });
+  await check('签到未确认时只重新核对，不标记成功或重复提交', async () => {
+    const p = await fixture(r => r === 'checkin' ? {ok:false,status:'unconfirmed',credit_added:0} : undefined,
+      [{...account,checkin:{supported:true,today_checked_in:false}}]);
+    await p.run('doCheckin("idx-1")');
+    assert.equal(p.count('checkin'),1);
+    assert.equal(p.count('accounts/detail'),1);
+    assert.equal(p.run('accounts[0].checkin.done'),false);
+    assert.match(p.run('notices[0][0]'),/未确认/);
+  });
+  await check('成长汇总只在当前标签页加载，失败停止，手动重试后更新', async () => {
+    let ok = false;
+    const p = await fixture(r => r === 'growth/tasks' ? (ok ? {summary:{},tasks:[]} : {error:'offline'}) : undefined);
+    p.run('state.tab="activity"; state.growthAccountId="all";renderGrowth()');
+    await turn();
+    assert.equal(p.count('growth/tasks'),0);
+    p.el('activityGrowth').classList.add('active');
+    p.run('renderGrowth()'); await turn();
+    p.run('renderGrowth()'); await turn();
+    assert.equal(p.count('growth/tasks'),1);
+    assert.equal(p.el('growthRetryBtn').hidden,false);
+    ok = true;
+    await p.click(p.el('growthRetryBtn')); await turn();
+    assert.equal(p.count('growth/tasks'),2);
+    assert.equal(p.el('growthRetryBtn').hidden,true);
+    assert.equal(p.count('growth/ui-focus'),0);
+  });
+  await check('成长任务的领取状态优先于进度，错误账号或空结果不能判定成功', async () => {
+    let results = [];
+    const p = await fixture(r => r === 'growth/travel' ? {ok:true, results} : undefined);
+    for (const [state, current, expected] of [['unknown',1,false],['locked',1,false],['claimable',0,true],['claimed',1,false],['',1,true]]) {
+      const task = JSON.stringify({state,current,target:1});
+      assert.equal(p.run('growthClaimable('+task+')'),expected);
+      assert.equal(p.run('growthStatus('+task+').text === "待领奖"'),expected);
+    }
+    const command = 'runGrowthCommand("/v0/management/plugins/workbuddy/growth/travel",accounts[0])';
+    await assert.rejects(p.run(command),/未收到该账号/);
+    results = [{auth_index:'idx-2',ok:true}];
+    await assert.rejects(p.run(command),/未收到该账号/);
+    results.push({auth_index:'idx-1',ok:true});
+    assert.equal((await p.run(command)).auth_index,'idx-1');
+  });
+  await check('立即执行仅发送账号索引与触发标志，长间隔计划等待真实终态', async () => {
+    const posts = [];
+    let started = false, reads = 0;
+    const item = {auth_index:'idx-1',time:'15:20',enabled:true,interval_seconds:300,actions:['checkin','daily_bonus']};
+    const p = await fixture((r,u,i) => {
+      if (r !== 'growth/auto-claim') return;
+      if (i.method === 'POST') {
+        const body = JSON.parse(i.body); posts.push(body);
+        if (!body.run_now) return {ok:true,item};
+        started = true;
+        return {ok:true,run_triggered:true,run_id:'long',item};
+      }
+      if (!started) return {items:[item]};
+      return {items:[{...item,run_id:'long',run_state:++reads > 100 ? 'succeeded' : 'running'}]};
+    });
+    await p.run('saveAutoClaim(accounts[0],{time:"15:20"})');
+    await p.run('saveAutoClaim(accounts[0],{run_now:true,enabled:false,time:"09:00"})');
+    await turn();
+    assert.deepEqual(posts,[{auth_index:'idx-1',time:'15:20'},{auth_index:'idx-1',run_now:true}]);
+    assert.equal(reads,101);
+    assert.equal(p.run('accounts[0].autoClaim.runState'),'succeeded');
+  });
+  await check('保存响应中断后只回读计划，按后台实际值恢复时间与间隔', async () => {
+    let saves = 0, reads = 0;
+    const p = await fixture((r,u,i) => {
+      if (r !== 'growth/auto-claim') return;
+      if (i.method === 'POST') { saves++; throw new Error('offline'); }
+      reads++;
+      return {items:[{auth_index:'idx-1', configured:true, time:saves?'18:30':'09:00', interval_seconds:saves?30:1}]};
+    });
+    const initialReads = reads;
+    await p.run('commitAutoTime(accounts[0],{value:"1830"},true)'); await turn();
+    assert.equal(saves,1);
+    assert.equal(reads,initialReads+1);
+    assert.equal(p.run('accounts[0].autoClaim.time'),'18:30');
+    assert.equal(p.run('accounts[0].autoClaim.intervalSeconds'),30);
+  });
+  await check('自动领取转为低频查询后能从短暂断线恢复，持续断线会解除等待', async () => {
+    for (const recover of [true,false]) {
+      let reads = 0, starts = 0;
+      const p = await fixture((r,u,i) => {
+        if (r !== 'growth/auto-claim') return;
+        if (i.method === 'POST') { starts++; return {run_triggered:true,run_id:'slow'}; }
+        if (!starts) return {items:[]};
+        if (++reads > 60 && (!recover || reads === 61)) throw new Error('offline');
+        return {items:[{auth_index:'idx-1',actions:['checkin'],run_id:'slow',run_state:reads>60?'succeeded':'running'}]};
+      });
+      await p.run('saveAutoClaim(accounts[0],{run_now:true})'); await turn();
+      assert.equal(starts,1);
+      assert.equal(reads,recover?62:63);
+      assert.equal(p.run('accounts[0].autoClaim.runState'),recover?'succeeded':'unknown');
+      assert.equal(p.run('accounts[0].autoClaim.pendingRun'),undefined);
+    }
+  });
+  await check('重新打开页面时按正在执行的运行编号恢复查询', async () => {
+    let reads = 0;
+    const p = await fixture(r => r === 'growth/auto-claim' ? {items:[{auth_index:'idx-1',configured:false,run_id:'running-job',run_state:++reads>1?'partial':'running'}]} : undefined);
+    assert.equal(p.run('accounts[0].autoClaim.runState'),'partial');
+    assert.equal(reads,2);
+  });
+  await check('授权轮询在暂时断线后继续，超时后提供明确操作', async () => {
+    let query = 0;
+    const p = await fixture(r => {
+      if (r !== 'oauth/poll') return;
+      if (++query === 1) throw new Error('offline');
+      if (query === 2) return {status:'error',message:'已取消授权'};
+      return {status:'pending'};
+    });
+    await p.run('pollOAuthState("a",oauthPollToken,"cn")');
+    assert.equal(query,2);
+    assert.match(p.el('oauthLoginStatus').textContent,/已取消授权/);
+    await p.run('pollOAuthState("b",oauthPollToken,"cn")');
+    assert.match(p.el('oauthLoginStatus').textContent,/超时/);
+    assert.match(p.el('modalConfirm').textContent,/重新生成/);
+  });
+  await check('状态未知时可独立重试调度与自动旅行，成功后才允许切换', async () => {
+    let enabled = true;
+    const p = await fixture(r => ['scheduling','growth/auto-travel'].includes(r) ? {ok:true,enabled} : undefined);
+    for (const [retry, toggle] of [['schedRetryBtn','schedToggle'],['travelRetryBtn','autoTravelToggle']]) {
+      assert.equal(p.el(toggle).disabled,true);
+      assert.equal(p.el(retry).hidden,false);
+      await p.click(p.el(retry)); await turn();
+      assert.equal(p.el(toggle).disabled,false);
+      assert.equal(p.el(toggle).checked,true);
+      assert.equal(p.el(retry).hidden,true);
+    }
+    enabled = false;
+    await p.run('syncSchedToggle()');
+    assert.match(p.el('schedSummary').innerHTML,/手动调度/);
+  });
+}
+
 // A silently unresolved Promise must fail CI rather than let Node exit 0.
 setTimeout(() => { fail('前端回归超时'); process.exit(1); }, 15000);
-Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).then(() => runOAuthSuccessAudit()).then(() => runOAuthListedAudit()).then(runReceiptAudit).then(runCreditRefreshAudit).then(runSchedulingAudit).then(runStaleAudit).then(runFlowAndActivityAudit).catch(e => fail(e.stack)).finally(() => {
+Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).then(() => runOAuthSuccessAudit()).then(() => runOAuthListedAudit()).then(runReceiptAudit).then(runCreditRefreshAudit).then(runSchedulingAudit).then(runStaleAudit).then(runFlowAndActivityAudit).then(runRepairAudit).catch(e => fail(e.stack)).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });

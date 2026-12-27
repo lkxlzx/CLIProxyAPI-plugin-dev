@@ -1,10 +1,69 @@
 package model
 
 import (
+	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
+
+func TestDisabledModelAccountsSkippedBeforeWarm(t *testing.T) {
+	entry := hostauth.HostAuthEntry{AuthIndex: "fixture", Name: "codearts-fixture.json", Provider: "codearts", Disabled: true}
+	reads, disabled := 0, true
+	shared.InjectHost(func(method string, _ []byte) ([]byte, error) {
+		if method != "host.auth.get" {
+			return nil, fmt.Errorf("unexpected RPC %s", method)
+		}
+		reads++
+		raw := shared.MustJSON(map[string]any{"provider": "codearts", "user_id": "fixture", "cloud_dragon_token": "fixture", "disabled": disabled})
+		return shared.OK(hostauth.HostAuthGetResp{AuthIndex: entry.AuthIndex, Name: entry.Name, JSON: raw})
+	})
+	t.Cleanup(func() { shared.InjectHost(nil) })
+	if activeModelAccount(entry) != nil || reads != 0 {
+		t.Fatal("disabled host entry caused a credential read")
+	}
+	entry.Disabled = false
+	if activeModelAccount(entry) != nil || reads != 1 {
+		t.Fatal("disabled credential selected while host list was stale")
+	}
+	disabled = false
+	if activeModelAccount(entry) == nil || reads != 2 {
+		t.Fatal("enabled control account was skipped")
+	}
+}
+
+func TestModelPriceLabelsAndCounts(t *testing.T) {
+	zero := 0.0
+	for _, tc := range []struct {
+		model       core.ModelInfo
+		label, text string
+		free, paid  int
+	}{
+		{core.ModelInfo{ID: "unknown"}, "价格未知", "按任务浮动", 0, 0},
+		{core.ModelInfo{ID: "invalid", Credits: "N/A"}, "价格未知", "按任务浮动", 0, 0},
+		{core.ModelInfo{ID: "nonfinite", Credits: "NaN"}, "价格未知", "按任务浮动", 0, 0},
+		{core.ModelInfo{ID: "explicit", Credits: "x0.00"}, "免费", "免费", 1, 0},
+		{core.ModelInfo{ID: "perk", Benefit: true}, "免费", "免费", 1, 0},
+		{core.ModelInfo{ID: "tier", FreeTier: true}, "免费", "免费", 1, 0},
+		{core.ModelInfo{ID: "promo", Promotions: []core.ModelPromotion{{Factor: &zero}}}, "限时免费", "限时免费", 1, 0},
+		{core.ModelInfo{ID: "paid", Credits: "x0.50"}, "付费", "x0.50", 0, 1},
+	} {
+		t.Run(tc.model.ID, func(t *testing.T) {
+			view := modelView(tc.model)
+			ui := view["ui"].(map[string]any)
+			counts := realmCounts([]any{view})
+			if ui["access_label"] != tc.label || ui["credit_text"] != tc.text || counts["free"] != tc.free || counts["paid"] != tc.paid {
+				t.Fatalf("ui = %v, counts = %v", ui, counts)
+			}
+			if value, err := json.Marshal(view["creditsValue"]); err != nil || (tc.label == "价格未知" && string(value) != "null") {
+				t.Fatalf("unexpected encoded multiplier %s, err = %v", value, err)
+			}
+		})
+	}
+}
 
 func TestModelUICreditTextTrimsSuffix(t *testing.T) {
 	m := core.ModelInfo{ID: "m1", Name: "M1", Credits: "1.00 credits"}

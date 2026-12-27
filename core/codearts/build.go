@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -109,10 +110,11 @@ func deriveChatID(msgs []any, uid string) string {
 
 // creditMetric is one credit row from the package statistics endpoint.
 type creditMetric struct {
-	Amount   float64 `json:"amount"`
-	Used     float64 `json:"used"`
-	Remain   float64 `json:"remain"`
-	Expiring float64 `json:"expiring"`
+	ConfirmedZero bool    `json:"-"`
+	Amount        float64 `json:"amount"`
+	Used          float64 `json:"used"`
+	Remain        float64 `json:"remain"`
+	Expiring      float64 `json:"expiring"`
 	// EndDate is the per-bucket expiry when the gateway includes it; the
 	// top-level end_date is often null while metric rows still carry their own.
 	EndDate string `json:"end_date,omitempty"`
@@ -166,15 +168,32 @@ func creditByName(metrics []any, name string) *creditMetric {
 		if !ok || shared.Str(m["name"]) != name {
 			continue
 		}
+		amount, amountOK := creditValue(m["package_credit_amount"])
+		used, usedOK := creditValue(m["package_credit_used"])
+		remain, remainOK := creditValue(m["package_credit_remain"])
+		expiring, _ := creditValue(m["package_credit_expiring_amount"])
 		return &creditMetric{
-			Amount:   shared.ToFloat(m["package_credit_amount"]),
-			Used:     shared.ToFloat(m["package_credit_used"]),
-			Remain:   shared.ToFloat(m["package_credit_remain"]),
-			Expiring: shared.ToFloat(m["package_credit_expiring_amount"]),
-			EndDate:  shared.Str(m["end_date"]),
+			ConfirmedZero: amountOK && usedOK && remainOK && amount == 0 && used == 0 && remain == 0,
+			Amount:        amount, Used: used, Remain: remain, Expiring: expiring,
+			EndDate: shared.Str(m["end_date"]),
 		}
 	}
 	return nil
+}
+
+// A missing or malformed metric also converts to 0 through shared.ToFloat.
+// Only explicit numeric zeroes can confirm an otherwise empty balance.
+func creditValue(raw any) (float64, bool) {
+	switch v := raw.(type) {
+	case float64:
+		return v, true
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+	}
+	return 0, false
 }
 
 // parseEndDate parses a CodeArts end-date in any of the accepted shapes. Returns

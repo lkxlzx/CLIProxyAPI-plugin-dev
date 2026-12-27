@@ -63,6 +63,9 @@ func (Core) ParseCredential(raw []byte) (*core.Account, error) {
 	b, _ := json.Marshal(doc.Auth)
 	_ = json.Unmarshal(b, &opaque)
 	opaque["enterpriseId"] = doc.Account.EnterpriseID
+	fields := accountFields(raw)
+	// Chat routing uses auth.product even when the top-level copy is stale.
+	fields["product"] = normalizeProduct(doc.Auth.Product)
 	return &core.Account{
 		Provider:    core.ProviderWBIntl,
 		UID:         doc.Account.UID,
@@ -73,7 +76,7 @@ func (Core) ParseCredential(raw []byte) (*core.Account, error) {
 		PlanTrial:   doc.Tier.Trial != 0,
 		Raw:         raw,
 		Opaque:      opaque,
-		Fields:      accountFields(raw),
+		Fields:      fields,
 	}, nil
 }
 

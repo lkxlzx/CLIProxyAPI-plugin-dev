@@ -304,7 +304,11 @@ func TestRunNowDisabledAndScheduledEligibility(t *testing.T) {
 		}
 	})
 	defer shared.InjectHost(nil)
-	resp := HandleAutoClaimSet([]byte(`{"auth_index":"fixture","enabled":true,"time":"00:00","actions":["not-applicable"],"run_now":true}`))
+	saved := HandleAutoClaimSet([]byte(`{"auth_index":"fixture","enabled":true,"time":"00:00","actions":["not-applicable"],"interval_seconds":30}`))
+	if saved.StatusCode != 200 {
+		t.Fatalf("save plan: %s", saved.Body)
+	}
+	resp := HandleAutoClaimSet([]byte(`{"auth_index":"fixture","enabled":false,"time":"09:00","interval_seconds":1,"run_now":true}`))
 	workers.wg.Wait()
 	var out struct {
 		RunID    string          `json:"run_id"`
@@ -315,6 +319,9 @@ func TestRunNowDisabledAndScheduledEligibility(t *testing.T) {
 		t.Fatalf("RunNow response %s: %v", resp.Body, err)
 	}
 	cfg := loadPluginState().AutoClaim["fixture"]
+	if !cfg.Enabled || cfg.Time != "00:00" || cfg.IntervalSeconds != 30 {
+		t.Fatalf("immediate run overwrote the saved plan: %+v", cfg)
+	}
 	if cfg.RunID != out.RunID || cfg.RunState != "failed" {
 		t.Fatalf("completion %+v", cfg)
 	}

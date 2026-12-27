@@ -89,6 +89,13 @@ func TestTodayConsumedFromAPILedgerCachedServesCache(t *testing.T) {
 		t.Fatalf("TodayConsumedFromAPILedgerCached blocked for %v", time.Since(start))
 	}
 
+	// Wait for the background refresh before simulating a failed cache entry.
+	ledgerMu.Lock()
+	f := ledgerInflight[key]
+	ledgerMu.Unlock()
+	if f != nil {
+		<-f.done
+	}
 	// Failed entry reports false (caller falls back to the local ledger).
 	ledgerMu.Lock()
 	ledgerCache[key] = ledgerEntry{failed: true, at: time.Now()}
@@ -104,7 +111,7 @@ func TestAnonModelsCachedReturnsStale(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"code":0,"data":{"models":[]}}`))
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	prevRealm := anonRealms[core.ProviderWBCN]
 	anonRealms[core.ProviderWBCN] = anonRealm{url: srv.URL, ua: "test", xdomain: "localhost"}
 	t.Cleanup(func() { anonRealms[core.ProviderWBCN] = prevRealm })
@@ -115,6 +122,8 @@ func TestAnonModelsCachedReturnsStale(t *testing.T) {
 
 	anonMu.Lock()
 	prev, had := anonCache[core.ProviderWBCN]
+	failure, hadFailure := anonFails[core.ProviderWBCN]
+	delete(anonFails, core.ProviderWBCN)
 	anonCache[core.ProviderWBCN] = anonCacheEntry{
 		models: []core.ModelInfo{{ID: "m-stale"}},
 		at:     time.Now().Add(-30 * time.Minute),
@@ -122,13 +131,27 @@ func TestAnonModelsCachedReturnsStale(t *testing.T) {
 	anonMu.Unlock()
 	t.Cleanup(func() {
 		anonMu.Lock()
+		if hadFailure {
+			anonFails[core.ProviderWBCN] = failure
+		} else {
+			delete(anonFails, core.ProviderWBCN)
+		}
 		if had {
 			anonCache[core.ProviderWBCN] = prev
 		} else {
 			delete(anonCache, core.ProviderWBCN)
 		}
-		delete(anonInfl, core.ProviderWBCN)
 		anonMu.Unlock()
+	})
+	// Join the stale-while-revalidate worker before restoring the cache,
+	// realm or TTL, including on a failed assertion.
+	t.Cleanup(func() {
+		anonMu.Lock()
+		done := anonInfl[core.ProviderWBCN]
+		anonMu.Unlock()
+		if done != nil {
+			<-done
+		}
 	})
 
 	start := time.Now()

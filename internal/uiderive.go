@@ -278,6 +278,14 @@ func creditsKnown(credits map[string]any) bool {
 	return hasRemain && hasSize
 }
 
+// The quota view already selects the current period. Only exhaustion of the
+// shared account cap blocks every model. Per-model caps still allow routing.
+func tokenQuotaExhausted(view map[string]any) bool {
+	q, _ := view["token_quota"].(map[string]any)
+	limit := shared.ToFloat(q["limit_tokens"])
+	return shared.Truthy(q["enabled"]) && limit > 0 && shared.ToFloat(q["used_tokens"]) >= limit
+}
+
 // schedulingGate accepts nested account credits or the flattened credits poll.
 // Like PrecheckCreditsFloor, equality trips the guard, but an unknown balance
 // or an unlimited plan isn't zero. Never discard an explicit guard result.
@@ -289,7 +297,7 @@ func schedulingGate(view, credits map[string]any, eff string) (floorActive, trig
 		remain := shared.ToFloat(credits["remain"])
 		triggered = triggered || (remain >= 0 && shared.ToFloat(credits["size"]) >= 0 && remain <= floor)
 	}
-	return floorActive, triggered, eff == "active" && !triggered
+	return floorActive, triggered, eff == "active" && !triggered && !tokenQuotaExhausted(view)
 }
 
 // AccountUI builds the precomputed presentation fields for one account view.
@@ -380,8 +388,10 @@ func AccountUI(view map[string]any) map[string]any {
 		"scheduling_eligible": eligible,
 		"expiry_label":        schedExpiryLabel(exp),
 		"days_label":          schedDaysText(exp["nearest_days"], exp["nearest_known"]),
-		"health_result":       healthResult(eff, quotaRisk, quotaLow),
+		"health_result":       healthResult(eff, shared.Str(view["latest_request_status"]), quotaRisk, quotaLow),
 		"recent_error":        recentRequestError(view),
+
+		"token_quota_exhausted": tokenQuotaExhausted(view),
 	}
 }
 
@@ -425,12 +435,12 @@ func recentRequestError(view map[string]any) map[string]any {
 }
 
 // healthResult is the 健康巡检 result column {cls,text}.
-func healthResult(eff string, risk, low bool) map[string]any {
-	bad := eff == "disabled" || eff == "error"
+func healthResult(eff, latest string, risk, low bool) map[string]any {
+	bad := eff == "disabled" || eff == "error" || latest == "failed"
 	if bad {
 		return map[string]any{"cls": "warn", "text": "需要处理"}
 	}
-	if risk || low {
+	if risk || low || latest == "quota" {
 		return map[string]any{"cls": "warn", "text": "额度风险"}
 	}
 	return map[string]any{"cls": "ok", "text": "正常"}
@@ -606,13 +616,15 @@ func SumUI(views []map[string]any) map[string]any {
 		case "codearts":
 			caCount++
 		}
-		if !isDisabled && eff == "active" {
+		latest := shared.Str(v["latest_request_status"])
+		risk := shared.Truthy(ui["quota_risk"]) || shared.Truthy(ui["quota_low"]) || latest == "quota"
+		if !isDisabled && eff == "active" && !risk && latest != "failed" {
 			healthy++
 		}
-		if !isDisabled && eff == "error" {
+		if !isDisabled && (eff == "error" || latest == "failed") {
 			attention++
 		}
-		if shared.Truthy(ui["quota_risk"]) || shared.Truthy(ui["quota_low"]) {
+		if !isDisabled && risk {
 			lowQuota++
 		}
 		if isDisabled {
@@ -639,19 +651,23 @@ func SumUI(views []map[string]any) map[string]any {
 				caRemain += remain
 				caExpiring += todayExp
 			}
-			ck, _ := v["checkin"].(map[string]any)
-			if ck != nil && shared.Truthy(ck["today_checked_in"]) {
-				checked++
-			}
-			daily, _ := v["daily"].(map[string]any)
-			if daily != nil && shared.Truthy(daily["lit"]) {
-				lit++
+			if region == "cn" || region == "intl" || region == "codearts" {
+				ck, _ := v["checkin"].(map[string]any)
+				if ck["supported"] != false {
+					taskTotal++
+					if shared.Truthy(ck["today_checked_in"]) {
+						checked++
+					}
+				}
+				if daily, ok := v["daily"].(map[string]any); ok && daily["supported"] != false {
+					taskTotal++
+					if shared.Truthy(daily["lit"]) {
+						lit++
+					}
+				}
 			}
 			if shared.Truthy(v["auto_claim_enabled"]) {
 				autoOn++
-			}
-			if region == "cn" || region == "intl" {
-				taskTotal++
 			}
 		}
 	}
@@ -696,7 +712,7 @@ func SumUI(views []map[string]any) map[string]any {
 			credits, _ := v["credits"].(map[string]any)
 			_, _, eligible = schedulingGate(v, credits, eff)
 		}
-		if eligible && eff == "active" && !shared.Truthy(ui["floor_triggered"]) {
+		if eligible && eff == "active" && !shared.Truthy(ui["floor_triggered"]) && !tokenQuotaExhausted(v) {
 			schedActive++
 		}
 		schedRequests += int64(shared.ToFloat(ui["requests"]))
@@ -828,8 +844,12 @@ func AccountCreditsUI(it map[string]any) map[string]any {
 	known := it["remain"] != nil && it["size"] != nil
 	quotaRisk := known && !unlimited && (remain <= 0 || percent <= 0)
 	quotaLow := known && !unlimited && !quotaRisk && percent <= 20
-	floorActive, triggered, eligible := schedulingGate(it, it, EffectiveStatus(it))
+	eff := EffectiveStatus(it)
+	floorActive, triggered, eligible := schedulingGate(it, it, eff)
 	return map[string]any{
+		"health_result":         healthResult(eff, shared.Str(it["latest_request_status"]), quotaRisk, quotaLow),
+		"token_quota_exhausted": tokenQuotaExhausted(it),
+
 		"floor_active":        floorActive,
 		"floor_triggered":     triggered,
 		"scheduling_eligible": eligible,
@@ -908,6 +928,7 @@ func StatusUI(it map[string]any) map[string]any {
 		"status_text":         StatusText(eff, mixed),
 		"status_class":        statusBadgeClass(eff),
 		"status_pill":         statusPillClass(eff),
+		"health_result":       healthResult(eff, shared.Str(norm["latest_request_status"]), false, false),
 		"recent_error":        recentRequestError(norm),
 		"scheduling_eligible": eligible,
 	}

@@ -12,11 +12,13 @@ import (
 func resetPluginStateForTest(t *testing.T) {
 	t.Helper()
 	pluginStateMu.Lock()
+	clear(activeAutoRuns)
 	pluginStateOverride = &pluginStateFile{AutoClaim: map[string]autoClaimConfig{}}
 	pluginStateSaveErr = nil
 	pluginStateMu.Unlock()
 	t.Cleanup(func() {
 		pluginStateMu.Lock()
+		clear(activeAutoRuns)
 		pluginStateOverride = nil
 		pluginStateSaveErr = nil
 		pluginStateMu.Unlock()

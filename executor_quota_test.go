@@ -62,7 +62,7 @@ func TestStreamQuotaLeaseHandoff(t *testing.T) {
 			}
 			defer lease.Release()
 			taken := false
-			_, err := runStreamWithLease("stream", spec, index, "m", func() *schedule.QuotaLease {
+			_, err := runStreamWithLease(nil, "stream", spec, index, "m", func() *schedule.QuotaLease {
 				taken = true
 				return lease
 			})

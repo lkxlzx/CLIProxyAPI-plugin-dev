@@ -414,6 +414,7 @@ func (Core) ParseCredits(raw []byte) (*core.CreditSnapshot, error) {
 	snap := &core.CreditSnapshot{Unit: "credit", Updated: shared.NowCSTString()}
 	if total := info.Credits["total"]; total != nil {
 		snap.Remain, snap.Used, snap.Size, snap.Expiring = total.Remain, total.Used, total.Amount, total.Expiring
+		snap.ConfirmedZero = total.ConfirmedZero
 	}
 	for _, key := range []struct{ k, label string }{{"basic", "基础积分包"}, {"bonus", "赠送积分包"}, {"on_demand", "按需积分包"}} {
 		cm := info.Credits[key.k]
@@ -474,6 +475,7 @@ func (Core) ParseModels(raw []byte) ([]core.ModelInfo, error) {
 		out = append(out, core.ModelInfo{
 			ID: id, Name: firstNonEmpty(shared.Str(m["model_name"]), id),
 			Description: shared.Str(m["model_desc"]),
+			Credits:     creditLabel(m["credit"]),
 			ContextLen:  shared.ToInt(m["context_window"]), MaxOut: shared.ToInt(m["max_tokens"]),
 		})
 	}

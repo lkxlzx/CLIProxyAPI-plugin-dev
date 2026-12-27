@@ -151,7 +151,7 @@ func (Core) PollOAuth(state string, metadata map[string]any) (*core.OAuthResult,
 		return &core.OAuthResult{Status: "pending", Message: "waiting"}, nil
 	}
 	// account
-	var uid, nickname string
+	var uid, nickname, enterpriseID string
 	accURL := realmBaseURL + pathAuthAccount + "?state=" + url.QueryEscape(state)
 	accReq, _ := http.NewRequest("GET", accURL, nil)
 	for k, v := range loginHeaders() {
@@ -170,6 +170,7 @@ func (Core) PollOAuth(state string, metadata map[string]any) (*core.OAuthResult,
 		}
 		_ = json.Unmarshal(accRaw, &accEnv)
 		uid, nickname = accEnv.Data.UID, accEnv.Data.Nickname
+		enterpriseID = strings.TrimSpace(accEnv.Data.EnterpriseID)
 	}
 	if uid == "" {
 		// Derive a stable uid WITHOUT persisting the raw access token as the id
@@ -183,7 +184,7 @@ func (Core) PollOAuth(state string, metadata map[string]any) (*core.OAuthResult,
 	t := credTokens{AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken, ExpiresAt: tok.ExpiresAt,
 		Domain: firstNonEmpty(tok.Domain, realmDomain), Platform: "workbuddy-ai"}
 	doc := map[string]any{"type": "workbuddy", "provider": "workbuddy",
-		"auth": t, "account": map[string]any{"uid": uid, "nickname": nickname}}
+		"auth": t, "account": map[string]any{"uid": uid, "nickname": nickname, "enterpriseId": enterpriseID}}
 	rawDoc, _ := json.Marshal(doc)
 	acc, perr := (Core{}).ParseCredential(rawDoc)
 	if perr != nil {

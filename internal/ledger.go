@@ -380,22 +380,22 @@ func MergedCreditHistoryDetailed(acc *core.Account, start, end string) ([]UsageR
 	// WB may fall back to filtered local records on a double failure, but the
 	// local result cannot establish official coverage for that provider.
 	localRows := make([]UsageRow, 0, 32)
-	for _, e := range CreditHistoryFor(acc) {
-		typ := shared.Str(e["type"])
-		if typ == "snapshot" {
-			continue
-		}
-		ts := shared.Str(e["time"])
-		if !timeInWindow(ts, start, end) {
+	history := localCreditHistory(acc)
+	for _, e := range history.Entries {
+		if e.Type == "snapshot" || !timeInWindow(e.Time, start, end) {
 			continue
 		}
 		localRows = append(localRows, UsageRow{
-			Time: ts, Type: typ, Note: shared.Str(e["note"]),
-			Amount:  shared.ToFloat(e["amount"]),
-			Balance: shared.ToFloat(e["balance"]), HasBalance: true, Source: "local",
+			Time: e.Time, Type: e.Type, Note: e.Note, Amount: e.Amount,
+			Balance: e.Balance, HasBalance: true, Source: "local",
 		})
 	}
-	meta["local"] = UsageFetchMeta{Supported: true, OK: true, Rows: len(localRows), Fetched: len(localRows), Complete: true, AsOf: stamp, Coverage: start + ".." + end}
+	truncated := history.truncated(start, end)
+	local := UsageFetchMeta{Supported: true, OK: true, Rows: len(localRows), Fetched: len(localRows), Complete: !truncated, Truncated: truncated, AsOf: stamp, Coverage: start + ".." + end}
+	if truncated {
+		local.Error = "local credit history was truncated"
+	}
+	meta["local"] = local
 	sort.SliceStable(localRows, func(i, j int) bool { return localRows[i].Time > localRows[j].Time })
 	return localRows, "local", meta
 }

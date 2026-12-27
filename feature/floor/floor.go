@@ -168,27 +168,25 @@ func HandleCreditsFloorGet() internal.ManagementResponse {
 }
 
 // HandleCreditsFloorSet implements POST /plugins/credits-floor:
-// {auth_index, floor}. A floor <= 0 clears the guard (field removed).
+// {auth_index, floor}. Only an explicit zero clears the guard.
 func HandleCreditsFloorSet(body []byte) internal.ManagementResponse {
 	var req struct {
-		AuthIndex string   `json:"auth_index"`
-		Floor     *float64 `json:"floor"`
+		IdentityVersion string   `json:"identity_version"`
+		AuthIndex       string   `json:"auth_index"`
+		Floor           *float64 `json:"floor"`
 	}
-	if len(body) > 0 {
-		_ = json.Unmarshal(body, &req)
+	if err := json.Unmarshal(body, &req); err != nil || req.Floor == nil {
+		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "floor is required and must be a number"})
 	}
 	authIndex := strings.TrimSpace(req.AuthIndex)
 	if authIndex == "" {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "auth_index is required"})
 	}
-	floor := 0.0
-	if req.Floor != nil {
-		floor = *req.Floor
-	}
+	floor := *req.Floor
 	if math.IsNaN(floor) || math.IsInf(floor, 0) || floor < 0 {
 		return internal.JSONResp(http.StatusBadRequest, map[string]any{"ok": false, "error": "floor must be a finite number >= 0"})
 	}
-	err := hostauth.UpdateAuth(authIndex, func(doc map[string]json.RawMessage) (bool, error) {
+	err := internal.UpdatePanelAuth(authIndex, req.IdentityVersion, func(doc map[string]json.RawMessage) (bool, error) {
 		if floor <= 0 {
 			if _, ok := doc[creditsFloorKey]; !ok {
 				return false, nil // already unprotected
@@ -201,7 +199,7 @@ func HandleCreditsFloorSet(body []byte) internal.ManagementResponse {
 		return true, nil
 	})
 	if err != nil {
-		return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return internal.PanelUpdateFailure(err)
 	}
 	// Drop cached credits/info so the panel's 已触底 badge reflects the new floor
 	// on the next poll instead of after the TTL.

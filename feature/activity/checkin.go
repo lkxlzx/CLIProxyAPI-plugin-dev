@@ -199,117 +199,59 @@ func wbCheckin(ctx context.Context, acc *core.Account, authIndex string) map[str
 		}
 		return (wb_cn.Core{}).CheckinActionSpec(a)
 	}
-	if sspec, err := statusSpec(acc); err == nil {
-		if data, derr := growthDo(ctx, sspec); derr == nil {
-			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil && st.TodayCheckedIn {
-				// The server says today is already checked in (claimed by a
-				// prior run, another client, or before the typed-ledger fix).
-				// Record the typed 签到奖励 entry once per day so the credit
-				// history shows the 100-credit check-in grant even when this
-				// call did not perform the claim itself.
-				credit := st.TodayCredit
-				if credit <= 0 {
-					credit = st.DailyCredit
-				}
-				if credit > 0 {
-					internal.AddWelfareGrantTypedDeduped(acc, float64(credit), "checkin", "签到奖励", "checkin:"+shared.TodayCST(), true)
-				}
-				internal.RecordCheckin(authIndex) // persist today into checkin_history
-				internal.InvalidateCheckinCache(authIndex)
-				invalidateGrowthCache(authIndex)
-				internal.Info.Invalidate(acc)
-				return map[string]any{"ok": true, "already": true, "today_credit": st.TodayCredit,
-					"daily_credit": st.DailyCredit, "credit_added": 0, "streak_days": st.StreakDays,
-					"cumulative_days": st.CumulativeDays, "bonus_credit": st.BonusCredit,
-					"tomorrow_credit": st.TomorrowCredit, "total_credits": st.TotalCredits,
-					"milestones": st.Milestones, "recommendation": st.Recommendation, "message": "今日已签到"}
+	readStatus := func() *wb_cn.CheckinStatus {
+		spec, err := statusSpec(acc)
+		if err != nil {
+			return nil
+		}
+		data, err := growthDo(ctx, spec)
+		if err != nil {
+			return nil
+		}
+		st, _ := wb_cn.ParseCheckinStatus(data)
+		return st
+	}
+	st := readStatus()
+	already := st != nil && st.TodayCheckedIn
+	if !already {
+		aspec, err := actionSpec(acc)
+		if err != nil {
+			return map[string]any{"ok": false, "message": err.Error()}
+		}
+		if _, err := growthDo(ctx, aspec); err != nil {
+			if !strings.Contains(err.Error(), "已签到") {
+				return map[string]any{"ok": false, "message": shared.Truncate(err.Error(), 160)}
 			}
+			already = true
+		}
+		// A successful POST can precede the grant. Only retry the read, never
+		// the claim. Later check-in polls backfill confirmed days by date.
+		st = readStatus()
+		if st == nil || !st.TodayCheckedIn {
+			st = readStatus()
 		}
 	}
-	aspec, err := actionSpec(acc)
-	if err != nil {
-		return map[string]any{"ok": false, "message": err.Error()}
+	if st == nil || !st.TodayCheckedIn {
+		internal.InvalidateAccountAll(acc, authIndex)
+		return map[string]any{"ok": false, "status": "unconfirmed", "checked_in": false,
+			"today_credit": 0, "credit_added": 0, "message": "签到未确认"}
 	}
-	if _, err := growthDo(ctx, aspec); err != nil {
-		if strings.Contains(err.Error(), "已签到") {
-			// Claim rejected as already checked in today: probe once so the
-			// typed 签到奖励 entry can still be recorded for today.
-			if sspec, serr := statusSpec(acc); serr == nil {
-				if data, derr := growthDo(ctx, sspec); derr == nil {
-					if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
-						credit := st.TodayCredit
-						if credit <= 0 {
-							credit = st.DailyCredit
-						}
-						if credit > 0 {
-							internal.AddWelfareGrantTypedDeduped(acc, float64(credit), "checkin", "签到奖励", "checkin:"+shared.TodayCST(), true)
-						}
-					}
-				}
-			}
-			internal.RecordCheckin(authIndex)
-			internal.InvalidateCheckinCache(authIndex)
-			invalidateGrowthCache(authIndex)
-			internal.Info.Invalidate(acc)
-			res := map[string]any{"ok": true, "already": true, "checked_in": true, "credit_added": 0, "message": "今日已签到"}
-			if sspec, serr := statusSpec(acc); serr == nil {
-				if data, derr := growthDo(ctx, sspec); derr == nil {
-					if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
-						res["today_credit"] = st.TodayCredit
-						res["daily_credit"] = st.DailyCredit
-						res["streak_days"] = st.StreakDays
-					}
-				}
-			}
-			return res
-		}
-		return map[string]any{"ok": false, "message": shared.Truncate(err.Error(), 160)}
-	}
-	credit := int64(0)
-	streak := 0
-	checkedIn := true
-	if sspec, err := statusSpec(acc); err == nil {
-		if data, derr := growthDo(ctx, sspec); derr == nil {
-			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
-				credit = int64(st.TodayCredit)
-				if credit <= 0 {
-					credit = int64(st.DailyCredit)
-				}
-				streak = st.StreakDays
-				checkedIn = st.TodayCheckedIn
-			}
-		}
+	credit := st.TodayCredit
+	if credit <= 0 {
+		credit = st.DailyCredit
 	}
 	if credit > 0 {
 		internal.AddWelfareGrantTypedDeduped(acc, float64(credit), "checkin", "签到奖励", "checkin:"+shared.TodayCST(), true)
 	}
-	// Persist today into the credential's checkin_history so the weekly dots are
-	// driven by the recorded days, not a streak-derived guess (which can drift
-	// on makeup cards / broken streaks / server-side streak semantics).
 	internal.RecordCheckin(authIndex)
-	internal.InvalidateCheckinCache(authIndex)
-	invalidateGrowthCache(authIndex)
-	internal.Info.Invalidate(acc)
-	res := map[string]any{"ok": true, "checked_in": checkedIn, "today_credit": credit, "credit_added": credit, "streak_days": streak, "message": "签到成功"}
-	if !checkedIn {
-		// Server did not confirm today as checked in: do not report a fresh
-		// success delta as if the claim landed.
-		res["message"] = "签到未确认"
-		res["status"] = "unconfirmed"
-		res["ok"] = false
-	}
-	if sspec, err := statusSpec(acc); err == nil {
-		if data, derr := growthDo(ctx, sspec); derr == nil {
-			if st, perr := wb_cn.ParseCheckinStatus(data); perr == nil {
-				res["daily_credit"] = st.DailyCredit
-				res["cumulative_days"] = st.CumulativeDays
-				res["bonus_credit"] = st.BonusCredit
-				res["tomorrow_credit"] = st.TomorrowCredit
-				res["total_credits"] = st.TotalCredits
-				res["milestones"] = st.Milestones
-				res["recommendation"] = st.Recommendation
-			}
-		}
+	internal.InvalidateAccountAll(acc, authIndex)
+	res := map[string]any{"ok": true, "checked_in": true, "today_credit": credit, "daily_credit": st.DailyCredit,
+		"credit_added": credit, "streak_days": st.StreakDays, "message": "签到成功",
+		"cumulative_days": st.CumulativeDays, "bonus_credit": st.BonusCredit,
+		"tomorrow_credit": st.TomorrowCredit, "total_credits": st.TotalCredits,
+		"milestones": st.Milestones, "recommendation": st.Recommendation}
+	if already {
+		res["already"], res["credit_added"], res["message"] = true, 0, "今日已签到"
 	}
 	return res
 }
