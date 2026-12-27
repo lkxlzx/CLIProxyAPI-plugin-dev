@@ -104,20 +104,23 @@ func (Core) FetchCredits(acc *core.Account, do core.ModelDo) (*core.CreditSnapsh
 			current = append(current, p)
 		}
 	}
-	snap.Packages = append(snap.Packages, current...)
-	if !summaryOK {
+	// A new account can have an empty summary before its packages appear
+	// there. Only fall back to the deduplicated current rows when the
+	// summary supplied neither capacities nor an explicit balance.
+	if !snap.HasBalance() {
 		for _, p := range current {
 			snap.Remain += p.Remain
 			snap.Used += p.Used
 			snap.Size += p.Size
 		}
 	}
+	snap.Packages = append(snap.Packages, current...)
 	// The detail panel also lists historically ended packages, which none of the
 	// current-state queries return. They carry no spendable balance, so they are
 	// appended as display-only history and never contribute to Remain/Used/Size.
 	// A package can also appear in the current set (its cycle ended today), so the
-	// same dedupe applies.
-	if raw, e := do(expiredCreditsSpec(acc, t)); e == nil {
+	// same dedupe applies. History alone cannot establish a current balance.
+	if raw, e := do(expiredCreditsSpec(acc, t)); e == nil && snap.HasBalance() {
 		if packages, pe := parseResourcePackages(raw); pe == nil {
 			for _, p := range packages {
 				key := creditPackageKey(p)
@@ -275,7 +278,7 @@ type resourceSummary struct {
 	Groups       []map[string]any
 	PlanName     string
 	PlanPaid     bool
-	TotalCredits float64
+	TotalCredits *float64
 }
 
 // creditResponseData rejects success-looking error envelopes such as {}, null,
@@ -344,9 +347,15 @@ func parseResourceSummary(raw []byte) (*resourceSummary, error) {
 			}
 		}
 	}
+	// TotalCredits may be a number or a decimal string. Require the entire
+	// value to be numeric so missing or malformed totals never imply zero.
+	var total *float64
+	if err := json.Unmarshal([]byte(shared.Str(data["TotalCredits"])), &total); err != nil || total != nil && *total < 0 {
+		total = nil
+	}
 	return &resourceSummary{Packages: packages, Groups: groups,
 		PlanName: shared.Str(data["SubscriptionPackageName"]), PlanPaid: shared.Truthy(data["IsPaidUser"]),
-		TotalCredits: shared.ToFloat(data["TotalCredits"])}, nil
+		TotalCredits: total}, nil
 }
 
 func applySummary(snap *core.CreditSnapshot, s *resourceSummary) {
@@ -367,7 +376,14 @@ func applySummary(snap *core.CreditSnapshot, s *resourceSummary) {
 		snap.Groups = append(snap.Groups, core.CreditGroup{Kind: shared.Str(g["Kind"]), Name: shared.Str(g["Name"]),
 			Size: shared.ToFloat(g["CycleTotalCapacity"]), Remain: shared.ToFloat(g["CycleRemainCapacity"]), Used: shared.ToFloat(g["CycleUsedCapacity"])})
 	}
-	snap.PlanName, snap.PlanPaid, snap.ServerTotal = s.PlanName, s.PlanPaid, s.TotalCredits
+	snap.PlanName, snap.PlanPaid = s.PlanName, s.PlanPaid
+	if s.TotalCredits != nil {
+		snap.ServerTotal = *s.TotalCredits
+		if !snap.HasBalance() {
+			snap.Remain = snap.ServerTotal
+			snap.ConfirmedZero = snap.ServerTotal == 0
+		}
+	}
 }
 
 // parseSummaryCredits is shared by Core.ParseCredits and Core.ParseAccountInfo.

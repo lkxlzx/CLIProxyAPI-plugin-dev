@@ -105,6 +105,14 @@ type CreditSnapshot struct {
 	ServerTotal float64 `json:"serverTotal,omitempty"`
 	// Frozen is credits held by in-flight requests (not spendable, not used).
 	Frozen float64 `json:"frozen,omitempty"`
+	// ConfirmedZero distinguishes an explicit zero balance on a new account
+	// from an empty result when no billing source reported a balance.
+	ConfirmedZero bool `json:"confirmedZero,omitempty"`
+}
+
+// HasBalance also accepts spent packages and the negative unlimited sentinel.
+func (c *CreditSnapshot) HasBalance() bool {
+	return c != nil && (c.ConfirmedZero || c.Remain != 0 || c.Size != 0 || c.Used > 0 || len(c.Packages) > 0)
 }
 
 // CreditGroup is one bucket of credits ("套餐基础积分", "平台奖励积分", ...).

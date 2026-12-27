@@ -114,7 +114,7 @@ func loadLastGoodCredit(p core.Provider, uid string) *core.CreditSnapshot {
 }
 
 func saveLastGoodCredit(p core.Provider, uid string, snap *core.CreditSnapshot) {
-	if uid == "" || !creditSnapshotUsable(snap) {
+	if uid == "" || !snap.HasBalance() {
 		return
 	}
 	creditHookMu.RLock()
@@ -124,22 +124,6 @@ func saveLastGoodCredit(p core.Provider, uid string, snap *core.CreditSnapshot) 
 		return
 	}
 	save(string(p), uid, snap)
-}
-
-// creditSnapshotUsable reports whether a snapshot carries a meaningful balance
-// rather than a failed/zero-shaped response. A legitimate account can have
-// remain=0 with size>0 (fully spent); an "empty" snapshot (size<=0 and
-// remain<=0 and no packages) is treated as unusable so it can never overwrite
-// the last good value.
-func creditSnapshotUsable(snap *core.CreditSnapshot) bool {
-	if snap == nil {
-		return false
-	}
-	if snap.Remain > 0 || snap.Size > 0 || snap.Used > 0 || len(snap.Packages) > 0 {
-		return true
-	}
-	// Enterprise unlimited plans report -1/-1: that is a valid state.
-	return snap.Remain < 0 || snap.Size < 0
 }
 
 func accountActive(p core.Provider, uid string) bool {
@@ -171,7 +155,6 @@ type entry struct {
 }
 
 type call struct {
-	wg   sync.WaitGroup
 	done chan struct{}
 	val  any
 	err  error
@@ -249,15 +232,10 @@ func (ie *InfoEngine) GetCredits(ctx context.Context, acc *core.Account) (*core.
 	v, err := ie.get(ctx, "credits", acc, ie.creditsTTL, func(c core.Core) (any, error) {
 		return ie.fetchCredits(ctx, c, acc)
 	})
-	if err == nil {
-		if s, ok := v.(*core.CreditSnapshot); ok && creditSnapshotUsable(s) {
+	if err != nil {
+		if s := ie.creditsFallback(acc); s != nil {
 			return s, nil
 		}
-	}
-	if s := ie.creditsFallback(acc); s != nil {
-		return s, nil
-	}
-	if err != nil {
 		return nil, err
 	}
 	return v.(*core.CreditSnapshot), nil
@@ -275,11 +253,11 @@ func (ie *InfoEngine) creditsFallback(acc *core.Account) *core.CreditSnapshot {
 	e := ie.cache[k]
 	ie.mu.Unlock()
 	if e != nil {
-		if s, ok := e.val.(*core.CreditSnapshot); ok && creditSnapshotUsable(s) {
+		if s, ok := e.val.(*core.CreditSnapshot); ok && s.HasBalance() {
 			return s
 		}
 	}
-	if s := loadLastGoodCredit(acc.Provider, acc.UID); creditSnapshotUsable(s) {
+	if s := loadLastGoodCredit(acc.Provider, acc.UID); s.HasBalance() {
 		return s
 	}
 	return nil
@@ -307,7 +285,7 @@ func (ie *InfoEngine) GetCreditsFresh(ctx context.Context, acc *core.Account) (*
 		// in the background instead.
 		if e.err != nil {
 			if now.Sub(e.fetchedAt) < failureTTL {
-				if s, ok := e.val.(*core.CreditSnapshot); ok && creditSnapshotUsable(s) {
+				if s, ok := e.val.(*core.CreditSnapshot); ok && s.HasBalance() {
 					return s, nil
 				}
 				if s := ie.creditsFallback(acc); s != nil {
@@ -323,7 +301,7 @@ func (ie *InfoEngine) GetCreditsFresh(ctx context.Context, acc *core.Account) (*
 				fresh = now.Sub(e.fetchedAt) < ie.creditsTTL // active: 2s real-time window
 			}
 			if fresh {
-				if s, ok := e.val.(*core.CreditSnapshot); ok && creditSnapshotUsable(s) {
+				if s, ok := e.val.(*core.CreditSnapshot); ok && s.HasBalance() {
 					return s, nil
 				}
 			}
@@ -335,28 +313,25 @@ func (ie *InfoEngine) GetCreditsFresh(ctx context.Context, acc *core.Account) (*
 // RefreshCredits bypasses the freshness window for a known billing event, but
 // keeps the current balance visible during the singleflight fetch.
 func (ie *InfoEngine) RefreshCredits(ctx context.Context, acc *core.Account) (*core.CreditSnapshot, error) {
+	snap, err := ie.RefreshCreditsStrict(ctx, acc)
+	if err != nil {
+		if s := ie.creditsFallback(acc); s != nil {
+			return s, nil
+		}
+	}
+	return snap, err
+}
+
+// RefreshCreditsStrict fetches or joins an in-flight request for this account.
+// A manual refresh must report the outcome of this fetch even if an older
+// balance is available for display.
+func (ie *InfoEngine) RefreshCreditsStrict(ctx context.Context, acc *core.Account) (*core.CreditSnapshot, error) {
 	k := key("credits", cacheKey(acc.Provider, acc.UID))
 	v, err := ie.doFetch(ctx, k, acc, func(c core.Core) (any, error) {
 		return ie.fetchCredits(ctx, c, acc)
 	})
 	if err != nil {
-		if s := ie.creditsFallback(acc); s != nil {
-			return s, nil // fall back to last-good on transient upstream error
-		}
 		return nil, err
-	}
-	if s, ok := v.(*core.CreditSnapshot); ok && s != nil {
-		if !creditSnapshotUsable(s) {
-			// An unusable/zero-shaped snapshot from upstream is treated as a
-			// failure: keep serving the last good value rather than flashing 0.
-			if fb := ie.creditsFallback(acc); fb != nil {
-				return fb, nil
-			}
-		}
-		return s, nil
-	}
-	if s := ie.creditsFallback(acc); s != nil {
-		return s, nil
 	}
 	return v.(*core.CreditSnapshot), nil
 }
@@ -491,77 +466,42 @@ func (ie *InfoEngine) get(ctx context.Context, kind string, acc *core.Account, t
 	return ie.doFetch(ctx, k, acc, fetch)
 }
 
-// GetCachedCredits returns the cached credit snapshot WITHOUT any upstream call.
-// A cold or expired entry returns (nil, nil) and kicks off a background refresh.
-// This is the non-blocking read the account LIST should use: the list must render
-// immediately even when an upstream is slow or unreachable, with the fresh value
-// arriving on a later poll. A remembered failure within failureTTL is reported as
-// (nil, nil) too — the list is not the place to surface credit errors.
+// GetCachedCredits never waits for billing. A cold or stale entry starts a
+// background fetch, and a failed one is retried even without a saved balance.
 func (ie *InfoEngine) GetCachedCredits(acc *core.Account) (*core.CreditSnapshot, error) {
 	if acc == nil {
 		return nil, nil
 	}
-	ck := cacheKey(acc.Provider, acc.UID)
-	k := key("credits", ck)
+	k := key("credits", cacheKey(acc.Provider, acc.UID))
 	ie.mu.Lock()
 	e := ie.cache[k]
 	ie.mu.Unlock()
-	now := ie.now()
+	var snap *core.CreditSnapshot
+	var err error
+	refresh := e == nil
 	if e != nil {
-		if e.err != nil {
-			if now.Sub(e.fetchedAt) >= failureTTL {
-				ie.refreshAsync(context.Background(), k, acc, func(c core.Core) (any, error) {
-					return ie.fetchCredits(context.Background(), c, acc)
-				})
-			}
-			// Serve the last good snapshot during a transient outage (doFetch keeps
-			// it in e.val until maxConsecutiveFailures); only a truly-broken account
-			// (value dropped past the threshold) reports nil -> the panel shows 0.
-			if s, ok := e.val.(*core.CreditSnapshot); ok && creditSnapshotUsable(s) {
-				return s, nil
-			}
-			if s := ie.creditsFallback(acc); s != nil {
-				return s, nil
-			}
-			return nil, nil
+		snap, _ = e.val.(*core.CreditSnapshot)
+		err = e.err
+		ttl := ie.creditsTTL
+		if err != nil || !snap.HasBalance() {
+			ttl = failureTTL
+		} else if !accountActive(acc.Provider, acc.UID) {
+			ttl = IdleCreditsTTL
 		}
-		if s, ok := e.val.(*core.CreditSnapshot); ok && creditSnapshotUsable(s) {
-			// Serve the cached value regardless of TTL; refresh stale entries in
-			// the background so the list never blocks. Idle accounts (no recent
-			// model request => credits cannot change) use the LONG idle TTL here
-			// too: the panel polls ~2.5s and calls this per account, so a fixed 2s
-			// TTL made every idle account fire a fresh upstream fetch every poll.
-			ttl := ie.creditsTTL
-			if !accountActive(acc.Provider, acc.UID) {
-				ttl = IdleCreditsTTL
-			}
-			if now.Sub(e.fetchedAt) >= ttl {
-				ie.refreshAsync(context.Background(), k, acc, func(c core.Core) (any, error) {
-					return ie.fetchCredits(context.Background(), c, acc)
-				})
-			}
-			return s, nil
-		}
-		if s := ie.creditsFallback(acc); s != nil {
-			if now.Sub(e.fetchedAt) >= failureTTL {
-				ie.refreshAsync(context.Background(), k, acc, func(c core.Core) (any, error) {
-					return ie.fetchCredits(context.Background(), c, acc)
-				})
-			}
-			return s, nil
-		}
-		return nil, nil
+		refresh = ie.now().Sub(e.fetchedAt) >= ttl
 	}
-	// Cold: warm the cache in the background. Prefer the persisted last-good
-	// snapshot immediately so a process restart never flashes 0 while the fresh
-	// fetch is in flight.
-	ie.refreshAsync(context.Background(), k, acc, func(c core.Core) (any, error) {
-		return ie.fetchCredits(context.Background(), c, acc)
-	})
+	if refresh {
+		ie.refreshAsync(context.Background(), k, acc, func(c core.Core) (any, error) {
+			return ie.fetchCredits(context.Background(), c, acc)
+		})
+	}
+	if snap.HasBalance() {
+		return snap, nil
+	}
 	if s := ie.creditsFallback(acc); s != nil {
 		return s, nil
 	}
-	return nil, nil
+	return nil, err
 }
 
 // GetCachedAccountInfo is the non-blocking counterpart of GetAccountInfo for the
@@ -767,18 +707,6 @@ func (ie *InfoEngine) WaitModels(acc *core.Account, d time.Duration) []core.Mode
 				t.Stop()
 				return ie.GetCachedModels(acc)
 			}
-			// doFetch closes done BEFORE it stores the result and removes the
-			// singleflight entry; wait (briefly) for that removal so the read
-			// below observes the stored catalogue.
-			for time.Now().Before(deadline) {
-				ie.mu.Lock()
-				_, still := ie.sf[k]
-				ie.mu.Unlock()
-				if !still {
-					break
-				}
-				time.Sleep(2 * time.Millisecond)
-			}
 			return ie.GetCachedModels(acc)
 		}
 		now := time.Now()
@@ -811,7 +739,6 @@ func (ie *InfoEngine) doFetch(ctx context.Context, k string, acc *core.Account, 
 		}
 	}
 	c := &call{done: make(chan struct{})}
-	c.wg.Add(1)
 	ie.sf[k] = c
 	fetchStart := ie.now() // when this fetch began (before touching upstream)
 	ie.mu.Unlock()
@@ -819,7 +746,6 @@ func (ie *InfoEngine) doFetch(ctx context.Context, k string, acc *core.Account, 
 	// Always signal waiters even if fetch panics, otherwise concurrent callers
 	// block forever.
 	func() {
-		defer c.wg.Done()
 		defer func() {
 			if r := recover(); r != nil {
 				c.err = fmt.Errorf("infoengine fetch panic: %v", r)
@@ -827,17 +753,26 @@ func (ie *InfoEngine) doFetch(ctx context.Context, k string, acc *core.Account, 
 		}()
 		c.val, c.err = fetch(core.Dispatch(acc.Provider))
 	}()
-	// Signal waiters as soon as the fetch result is published (c.val/c.err are
-	// written before this close, so receiving from the closed channel gives
-	// waiters a happens-before edge without holding ie.mu).
-	close(c.done)
+	// Validate before publishing to either the cache or singleflight waiters.
+	// An empty response must enter the retry path even on a brand-new account.
+	var credit *core.CreditSnapshot
+	if isCreditKey(k) && c.err == nil {
+		credit, _ = c.val.(*core.CreditSnapshot)
+		if !credit.HasBalance() {
+			c.val, c.err = nil, fmt.Errorf("infoengine: missing credit balance")
+		}
+	}
 
 	ie.mu.Lock()
 	delete(ie.sf, k)
 	// Don't cache if an Invalidate happened AFTER this fetch began — the fetched
 	// data may predate the write that triggered the invalidation (stale-while-
-	// revalidate overwrite). The current caller still gets c.val this round.
-	if !ie.invalidatedAt[k].After(fetchStart) {
+	// revalidate overwrite). A pre-write balance cannot confirm a refresh.
+	if ie.invalidatedAt[k].After(fetchStart) {
+		if credit != nil && c.err == nil {
+			c.val, c.err = nil, fmt.Errorf("infoengine: credit refresh invalidated")
+		}
+	} else {
 		if ie.cache[k] == nil {
 			ie.sweepLocked(ie.now()) // replacements need no eviction
 		}
@@ -864,29 +799,12 @@ func (ie *InfoEngine) doFetch(ctx context.Context, k string, acc *core.Account, 
 			ie.cache[k] = &entry{val: keep, err: c.err, fetchedAt: ie.now(), failures: failures}
 		}
 	}
+	// All readers see the same outcome. Only display reads may substitute a
+	// previous balance, and the cache is ready when those readers wake up.
+	close(c.done)
 	ie.mu.Unlock()
-
-	// Credits need extra protection: an upstream response that parses into an
-	// ALL-ZERO snapshot (e.g. summary returned an empty data object) is not a
-	// real balance. Treat it as a failure and keep/persist the last good value
-	// so the panel never flashes 0 after a transient upstream failure. A valid
-	// snapshot is persisted so a process restart or long outage can serve it.
-	if isCreditKey(k) {
-		if c.err == nil {
-			if snap, ok := c.val.(*core.CreditSnapshot); ok {
-				if creditSnapshotUsable(snap) {
-					saveLastGoodCredit(acc.Provider, acc.UID, snap)
-				} else {
-					if fb := ie.creditsFallback(acc); fb != nil {
-						return fb, nil
-					}
-				}
-			}
-		} else {
-			if fb := ie.creditsFallback(acc); fb != nil {
-				return fb, nil
-			}
-		}
+	if credit != nil && c.err == nil {
+		saveLastGoodCredit(acc.Provider, acc.UID, credit)
 	}
 	return c.val, c.err
 }

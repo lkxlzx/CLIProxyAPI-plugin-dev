@@ -178,7 +178,7 @@ func dispatchManagement(method, path string, req internal.ManagementRequest) int
 	case method == http.MethodPost && path == "/plugins/accounts/product":
 		return account.HandleAccountProduct(req.Body)
 	case method == http.MethodGet && path == "/plugins/accounts/detail":
-		return account.HandleAccountDetail(internal.FirstQuery(req.Query, "auth_index"))
+		return account.HandleAccountDetail(internal.FirstQuery(req.Query, "auth_index"), internal.FirstQuery(req.Query, "fresh") == "1")
 	case method == http.MethodGet && path == "/plugins/accounts/usage":
 		return account.HandleAccountUsage(req.Query)
 	case method == http.MethodPost && path == "/plugins/accounts/disabled":

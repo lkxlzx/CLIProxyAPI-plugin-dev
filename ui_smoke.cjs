@@ -651,12 +651,23 @@ function deferred() {
 }
 function panel(handler) {
   const nodes = new Map(), calls = [];
+  // Keep both button listeners and the document's delegated card actions.
+  const clicks = new Map();
+  function clickable(node) {
+    const listeners = [];
+    clicks.set(node, listeners);
+    node.addEventListener = (type, fn) => { if (type === 'click') listeners.push(fn); };
+    return node;
+  }
   const el = id => {
-    if (!nodes.has(id)) nodes.set(id, mkEl());
+    if (!nodes.has(id)) nodes.set(id, clickable(mkEl()));
     return nodes.get(id);
   };
+  const doc = clickable({ ...document, getElementById: el });
+  const click = target => Promise.all([target, doc].flatMap(currentTarget =>
+    (clicks.get(currentTarget) || []).map(fn => fn({ target, currentTarget }))));
   const ctx = vm.createContext({ ...sandbox, URL, Date: class extends Date {}, window: { ...window },
-    document: { ...document, getElementById: el },
+    document: doc,
     __http: async (url, init) => {
       const route = url.split('/plugins/')[1].split('/').slice(1).join('/').split('?')[0];
       calls.push({ route, url, init });
@@ -667,7 +678,7 @@ function panel(handler) {
   const run = text => vm.runInContext(text, ctx);
   run(script.slice(0, script.indexOf('const previewParams =')));
   run('managementFetch = __http');
-  return { run, el, calls, count: route => calls.filter(c => c.route === route).length };
+  return { run, el, calls, click, count: route => calls.filter(c => c.route === route).length };
 }
 const row = (n, region = 'cn') => ({ auth_index: 'idx-' + n, row_key: 'row-' + n,
   auth_id: n + '.json', name: n + '.json', nickname: '账号-' + n, status: 'active', disabled: false,
@@ -746,6 +757,11 @@ async function runOAuthListedAudit() {
 const upsert = (revision, account) => ({ revision, op: 'upsert', account });
 const remove = (revision, n) => ({ revision, op: 'remove', row_key: 'row-' + n, auth_index: 'idx-' + n, auth_id: n + '.json' });
 const pendingRow = n => ({ ...row(n), auth_index: '', credential_state: 'pending_index' });
+function freshDetailRead(call, id) {
+  if (call.route !== 'accounts/detail' || (call.init?.method || 'GET') !== 'GET') return false;
+  const query = new URLSearchParams(call.url.split('?')[1]);
+  return query.get('auth_index') === id && query.get('fresh') === '1';
+}
 async function check(name, test) {
   try { await test(); pass(name); }
   catch (e) { fail(name + ': ' + e.stack); }
@@ -854,7 +870,7 @@ async function runReceiptAudit() {
     assert.equal(run('state.accountModalId'), 'idx-4');
     assert.equal(run('state.creditExpanded["idx-4"]'), true);
     assert.match(el('accountModalBody').innerHTML, /data-am-quota-save/);
-    assert.ok(calls.some(c => c.url.includes('accounts/detail?auth_index=idx-4')));
+    assert.ok(calls.some(c => freshDetailRead(c, 'idx-4')));
     changes = [remove(110,4), remove(111,2), upsert(112,row(2))];
     revision = 112;
     await run('syncAccountChanges()');
@@ -880,6 +896,126 @@ async function runReceiptAudit() {
     await run('syncAccountChanges()');
     assert.equal(run('accounts.map(a=>a.id).sort().join()'), 'idx-1,idx-2,idx-3');
     assert.equal(count('accounts'), 1);
+  });
+}
+
+async function runCreditRefreshAudit() {
+  const account = row(1, 'intl');
+  const zero = { remain: 0, used: 0, size: 0, updated_at: '2026-12-27T10:20:00', packages: [] };
+  const fresh = { ok: true, credits_refreshed: true, account: { ...account, credits: zero } };
+  const detail = 'accounts/detail';
+  await check('国际版新账号先入列，后台立即取积分，零余额也结束加载', async () => {
+    const gate = deferred();
+    const { run, calls, el } = panel(route => {
+      if (route === 'accounts') return { ...version(1), accounts: [] };
+      if (route === 'import') return { imported: 1, receipts: [saved(account, 2)] };
+      if (route === detail) return gate.promise;
+    });
+    await run('hydrateFromManagement()');
+    const importing = run('importAccountsRaw("[]")');
+    await turn();
+    assert.match(el('accountTableBody').innerHTML, /账号-1/);
+    assert.equal(run('accounts[0].creditsPending'), true);
+    assert.ok(calls.some(c => freshDetailRead(c, account.auth_index)));
+    gate.resolve(fresh);
+    await importing; await turn();
+    assert.equal(run('accounts[0].creditsPending'), false);
+    assert.match(run('amCreditSummaryCard(accounts[0])'), /0[.]00<small>积分/);
+  });
+  for (const modal of [true, false]) await check((modal ? '详情弹窗' : '账号卡片') + '刷新仅在本次获取到积分时提示成功', async () => {
+    const prior = { ...account, credits: { remain: 52, used: 3, size: 55, packages: [{ size: 55 }] } };
+    let reply;
+    const { run, el, calls, click } = panel(route => {
+      if (route === 'accounts') return { ...version(1), accounts: [prior] };
+      if (route === detail) return reply;
+    });
+    await run('hydrateFromManagement()'); await turn();
+    run('const notices = []; toast = (...args) => notices.push(args)');
+    const button = modal ? el('accountModalRefreshBtn') : mkEl();
+    if (modal) run('openAccountModal("idx-1")');
+    else {
+      button.dataset = { action: 'refresh', id: 'idx-1' };
+      button.closest = selector => selector === '[data-action]' ? button : null;
+    }
+    const stale = { ...account, credits: { remain: 11, used: 44, size: 55, packages: [] } };
+    const failures = [
+      { ok: true, credits_refreshed: true, account },
+      { ok: true, account: stale },
+      { ok: true, credits_refreshed: false, account: stale },
+      { ok: false, error: 'offline' }
+    ];
+    for (reply of failures) {
+      run('notices.length = 0');
+      await click(button); await turn();
+      assert.equal(run('notices.length'), 1);
+      assert.equal(run('notices[0][2]'), 'err');
+      assert.equal(run('accounts[0].credits.remain'), 52);
+      assert.equal(run('accounts[0].credits.packages.length'), 1);
+      assert.equal(button.disabled, false);
+    }
+    const gate = deferred();
+    reply = gate.promise;
+    const pending = click(button);
+    if (modal) run('closeAccountModal()');
+    gate.resolve(fresh);
+    await pending; await turn();
+    const reads = calls.filter(c => c.route === detail);
+    assert.equal(reads.length, failures.length + 1);
+    assert.ok(reads.every(c => freshDetailRead(c, account.auth_index)));
+    assert.equal(run('notices.at(-1)[0]'), '已刷新');
+    assert.equal(run('accounts[0].credits.remain'), 0);
+    assert.equal(run('accounts[0].credits.packages.length'), 0);
+    assert.equal(el('accountModalMask').classList.contains('open'), false);
+  });
+  await check('未取得积分时提示重试，轮询恢复后同步零余额与弹窗更新时间', async () => {
+    let result = { ...account, credits_unavailable: true };
+    const { run, el } = panel(route => {
+      if (route === 'accounts') return { ...version(1), accounts: [account] };
+      if (route === 'accounts/credits') return { ...version(1), items: [result] };
+    });
+    await run('hydrateFromManagement()');
+    run('openAccountModal("idx-1")');
+    await run('syncAccountCredits()');
+    assert.match(run('amCreditSummaryCard(accounts[0])'), /自动重试/);
+    result = { ...account, ...zero };
+    await run('syncAccountCredits()');
+    assert.equal(run('accounts[0].creditsPending'), false);
+    assert.equal(run('accounts[0].credits.updated'), '12-27 10:20');
+    assert.match(el('accountModalRefresh').innerHTML, /最近刷新 12-27 10:20/);
+    assert.match(el('accountModalFootStatus').innerHTML, /上次刷新 12-27 10:20/);
+  });
+  await check('较早发出的积分轮询不会覆盖手动刷新，后续轮询仍可更新', async () => {
+    const gate = deferred();
+    let result = gate.promise;
+    const { run } = panel(route => {
+      if (route === 'accounts') return { ...version(1), accounts: [account] };
+      if (route === 'accounts/credits') return result;
+      if (route === detail) return fresh;
+    });
+    await run('hydrateFromManagement()');
+    const poll = run('syncAccountCredits()');
+    assert.equal(await run('refreshAccountDetail("idx-1", true)'), true);
+    gate.resolve({ ...version(1), items: [{ ...account, remain: 42 }] });
+    await poll;
+    assert.equal(run('accounts[0].credits.remain'), 0);
+    result = { ...version(1), items: [{ ...account, remain: 25 }] };
+    await run('syncAccountCredits()');
+    assert.equal(run('accounts[0].credits.remain'), 25);
+  });
+  await check('批量刷新跳过禁用及待分配索引的账号，正确报告部分失败', async () => {
+    const { run, el, click, calls } = panel((route, url) => {
+      if (route === 'accounts') return { ...version(1), accounts: [account, row(2), { ...row(3), disabled: true }, pendingRow(4)] };
+      if (route === detail) return url.includes('idx-1') ? fresh : { ok: false, error: 'offline' };
+    });
+    await run('hydrateFromManagement()');
+    run('const notices = []; toast = (...args) => notices.push(args)');
+    await click(el('creditsRefreshBtn'));
+    const reads = calls.filter(c => c.route === detail);
+    assert.equal(reads.length, 2);
+    assert.ok(reads.some(c => freshDetailRead(c, 'idx-1')) && reads.some(c => freshDetailRead(c, 'idx-2')));
+    assert.equal(run('notices.at(-1)[0]'), '积分刷新部分完成');
+    assert.equal(run('notices.at(-1)[2]'), 'err');
+    assert.equal(run('accounts.find(a => a.id === "idx-2").creditsUnavailable'), true);
   });
 }
 
@@ -1110,7 +1246,7 @@ async function runStaleAudit() {
 
 // A silently unresolved Promise must fail CI rather than let Node exit 0.
 setTimeout(() => { fail('前端回归超时'); process.exit(1); }, 15000);
-Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).then(() => runOAuthSuccessAudit()).then(() => runOAuthListedAudit()).then(runReceiptAudit).then(runSchedulingAudit).then(runStaleAudit).then(runFlowAndActivityAudit).catch(e => fail(e.stack)).finally(() => {
+Promise.all([detailPending, modelPending, creditsPending]).then(() => historyPending && historyPending.run && historyPending.run()).then(() => runExpiryAudit()).then(() => runGrowthAudit()).then(() => runSyncAudit()).then(() => runOAuthSuccessAudit()).then(() => runOAuthListedAudit()).then(runReceiptAudit).then(runCreditRefreshAudit).then(runSchedulingAudit).then(runStaleAudit).then(runFlowAndActivityAudit).catch(e => fail(e.stack)).finally(() => {
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
   process.exit(failures === 0 ? 0 : 1);
 });

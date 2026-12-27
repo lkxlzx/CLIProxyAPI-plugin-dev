@@ -406,15 +406,63 @@ func TestIntlCreditResponseValidation(t *testing.T) {
 	}
 	// A legitimate empty source suppresses fallback even when both other sources fail.
 	calls := 0
-	_, err = (Core{}).FetchCredits(intlCreditsAccount(), func(spec *engine.RequestSpec) ([]byte, error) {
+	snap, err := (Core{}).FetchCredits(intlCreditsAccount(), func(spec *engine.RequestSpec) ([]byte, error) {
 		calls++
 		if strings.HasSuffix(spec.URL, creditsPaidPath) {
 			return []byte(intlCreditPaidFixture), nil
 		}
+		if strings.Contains(string(spec.Body), `"Status":[2,3]`) {
+			return []byte(intlCreditExpiredFixture), nil
+		}
 		return nil, errors.New("offline")
 	})
-	if err != nil || calls != 5 {
-		t.Fatalf("empty success triggered fallback: calls=%d err=%v", calls, err)
+	if err != nil || calls != 5 || snap == nil || snap.HasBalance() {
+		t.Fatalf("empty paid list and historical packages cannot confirm zero or trigger fallback: calls=%d snap=%+v err=%v", calls, snap, err)
+	}
+}
+
+func TestIntlEmptySummaryBalance(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		total     string
+		remain    float64
+		confirmed bool
+	}{
+		{"zero number", "0", 0, true},
+		{"zero string", `"0.00"`, 0, true},
+		{"positive total", `"32.125"`, 32.125, false},
+		{"null", "null", 0, false},
+		{"empty", `""`, 0, false},
+		{"malformed", `"0 credits"`, 0, false},
+		{"non-finite", `"NaN"`, 0, false},
+		{"boolean", "false", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"code":0,"data":{"Packages":[],"CreditGroups":[],"TotalCredits":` + tc.total + `}}`
+			snap, err := parseSummaryCredits([]byte(raw))
+			if err != nil || snap == nil || snap.ConfirmedZero != tc.confirmed || snap.Remain != tc.remain || snap.Size != tc.remain || snap.ServerTotal != tc.remain {
+				t.Fatalf("summary balance = %+v, err=%v", snap, err)
+			}
+		})
+	}
+}
+
+func TestIntlEmptySummaryUsesCurrentPackagesOnce(t *testing.T) {
+	snap, err := (Core{}).FetchCredits(intlCreditsAccount(), func(spec *engine.RequestSpec) ([]byte, error) {
+		switch {
+		case strings.HasSuffix(spec.URL, creditsSummaryPath):
+			return []byte(`{"code":0,"data":{"Packages":[],"SubscriptionPackageName":"免费版"}}`), nil
+		case strings.HasSuffix(spec.URL, creditsPaidPath):
+			return []byte(intlCreditPaidFixture), nil
+		case strings.Contains(string(spec.Body), `"Status":[2,3]`):
+			return []byte(`{"code":0,"data":{"Accounts":[{"PackageName":"ended","CapacitySize":12,"CapacityUsed":12,"Status":2}]}}`), nil
+		default:
+			// Both the daily slice and valid-period queries return this grant.
+			return []byte(`{"code":0,"data":{"Accounts":[{"PackageName":"grant","CapacitySize":25,"CapacityRemain":20,"Status":0}]}}`), nil
+		}
+	})
+	if err != nil || snap == nil || snap.ConfirmedZero || snap.Remain != 20 || snap.Size != 25 || snap.Used != 5 || snap.PlanName != "免费版" || len(snap.Packages) != 2 {
+		t.Fatalf("current package balance = %+v, err=%v", snap, err)
 	}
 }
 

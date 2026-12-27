@@ -144,20 +144,15 @@ func CreditLastGoodLoad(provider, uid string) *core.CreditSnapshot {
 	if json.Unmarshal(raw, snap) != nil {
 		return nil
 	}
-	if snap.Remain == 0 && snap.Size == 0 && snap.Used == 0 && len(snap.Packages) == 0 {
+	if !snap.HasBalance() {
 		return nil
 	}
 	return snap
 }
 
-// CreditLastGoodSave persists a valid credit snapshot, ignoring empty/zero
-// values so a bad upstream response can never overwrite the last good balance.
+// CreditLastGoodSave persists only snapshots with a known balance.
 func CreditLastGoodSave(provider, uid string, snap *core.CreditSnapshot) {
-	if snap == nil {
-		return
-	}
-	if snap.Remain == 0 && snap.Size == 0 && snap.Used == 0 && len(snap.Packages) == 0 &&
-		!(snap.Remain < 0 || snap.Size < 0) {
+	if !snap.HasBalance() {
 		return
 	}
 	key := lastGoodKey(provider, uid)

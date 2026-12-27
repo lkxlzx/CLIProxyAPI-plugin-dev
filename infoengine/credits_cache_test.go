@@ -1,7 +1,9 @@
 package infoengine
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -9,11 +11,41 @@ import (
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/engine"
 )
 
-// flakey engine: fails the first `failN` Do calls, then returns a credits body.
-type fakeDo struct {
-	calls  int
-	failN  int
-	remain float64
+// New accounts have no persisted balance to fall back to. An incomplete
+// first result must still cause a background retry after the failure window.
+func TestColdEmptyCreditsRetryWithoutCheckin(t *testing.T) {
+	ie, mock, acc := setup(t)
+	now := time.Now()
+	ie.now = func() time.Time { return now }
+	k := key("credits", cacheKey(acc.Provider, acc.UID))
+	_, err := ie.doFetch(context.Background(), k, acc, func(core.Core) (any, error) {
+		return &core.CreditSnapshot{Unit: "credit"}, nil
+	})
+	if err == nil {
+		t.Fatal("an unconfirmed empty response was cached as a balance")
+	}
+	now = now.Add(failureTTL - time.Millisecond)
+	if snap, err := ie.GetCachedCredits(acc); snap != nil || err == nil {
+		t.Fatalf("expected missing balance during backoff, got %v, %v", snap, err)
+	}
+	now = now.Add(time.Millisecond)
+	_, _ = ie.GetCachedCredits(acc)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		ie.mu.Lock()
+		e := ie.cache[k]
+		ie.mu.Unlock()
+		if e != nil && e.err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cached read never recovered after the failure window")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if snap, err := ie.GetCachedCredits(acc); err != nil || snap == nil || snap.Remain != 100 || atomic.LoadInt32(&mock.calls) != 1 {
+		t.Fatalf("expected one background fetch with balance 100, got %v, %v", snap, err)
+	}
 }
 
 func TestCreditsRetainLastGoodOnTransientFailure(t *testing.T) {
@@ -49,5 +81,4 @@ func TestCreditsRetainLastGoodOnTransientFailure(t *testing.T) {
 	if got, _ := ie.GetCachedCredits(acc); got != nil {
 		t.Fatalf("past threshold want nil, got %v", got.Remain)
 	}
-	_ = time.Now
 }

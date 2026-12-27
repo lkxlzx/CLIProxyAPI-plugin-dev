@@ -11,9 +11,19 @@ import (
 
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/core"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/hostauth"
+	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/infoengine"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/internal"
 	"github.com/lkxlzx/CLIProxyAPI-plugin-dev/v3/shared"
 )
+
+// Disabled accounts only display the saved balance. For enabled accounts the
+// info engine handles both warming the cache and restoring saved balances.
+func cachedAccountCredits(acc *core.Account, disabled bool) (*core.CreditSnapshot, error) {
+	if disabled {
+		return internal.CreditLastGoodLoad(string(acc.Provider), acc.UID), nil
+	}
+	return internal.Info.GetCachedCredits(acc)
+}
 
 // buildAccountView builds the UI-facing view for one account. Shared by the
 // account list and the credits poll (which recomputes ui_summary after fresh
@@ -85,23 +95,10 @@ func buildAccountView(e hostauth.HostAuthEntry, acc *core.Account, prov core.Pro
 	// that only matter for routed accounts (smart scheduling writes) stay
 	// gated on !e.Disabled below.
 	if acc != nil {
-		var cr *core.CreditSnapshot
-		var cerr error
-		if e.Disabled {
-			// Disabled accounts are not routed, so do not trigger any upstream
-			// read for them: show the persisted last-good snapshot (if any).
-			cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
-		} else {
-			cr, cerr = internal.Info.GetCachedCredits(acc)
-			if (cerr != nil || cr == nil) && acc.Provider == core.ProviderWBCN {
-				// Cold cache / sustained upstream failure: restore the persisted
-				// last-good snapshot (if any) so the row never shows 0 for an
-				// enabled account whose balance was fetched before.
-				cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
-				cerr = nil
-			}
-		}
-		if cerr == nil && cr != nil {
+		cr, cerr := cachedAccountCredits(acc, e.Disabled)
+		if cerr != nil {
+			view["credits_unavailable"] = true
+		} else if cr != nil {
 			view["credits"] = creditSnapshotView(cr)
 			view["credit_history"] = internal.CreditHistoryFor(acc)
 			internal.ApplyTodayConsumedCached(view, acc)
@@ -547,10 +544,13 @@ func loadAccountDetail(idx string) (hostauth.HostAuthEntry, *core.Account, error
 	return e, nil, internal.ErrNoProvider
 }
 
-func HandleAccountDetail(idx string) internal.ManagementResponse {
+func HandleAccountDetail(idx string, fresh bool) internal.ManagementResponse {
 	e, acc, err := loadAccountDetail(idx)
 	if err != nil || acc == nil {
 		return internal.JSONResp(http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
+	}
+	if fresh && e.Disabled {
+		return internal.JSONResp(http.StatusConflict, map[string]any{"ok": false, "error": "account disabled"})
 	}
 	view := map[string]any{
 		"auth_index": e.AuthIndex, "auth_id": e.ID, "name": e.Name, "label": shared.FirstNonEmpty(e.Label, e.Name), "uid": acc.UID,
@@ -606,19 +606,26 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 	if ep := internal.ChatEndpointFor(acc); ep != "" {
 		view["chat_endpoint"] = ep
 	}
-	// Async STS refresh: the detail endpoint is polled (event-driven hits and
-	// modal refreshes), so it must not block on a token-refresh round-trip.
-	internal.EnsureFreshCredentialAsync(core.Dispatch(acc.Provider), acc, e.AuthIndex)
-	// Non-blocking cached reads: the detail poll must return immediately and let
-	// the background refresh update the cache for the next poll. Blocking here
-	// (cold cache → up to 30s per upstream call) let the browser abort the
-	// request, which surfaced as host "context canceled" warnings.
-	cr, cerr := internal.Info.GetCachedCredits(acc)
-	if (cerr != nil || cr == nil) && acc != nil && acc.Provider == core.ProviderWBCN {
-		cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
-		cerr = nil
+	// Only a targeted refresh waits for billing. Regular detail reads and
+	// polling stay non-blocking and can display the last known balance.
+	var cr *core.CreditSnapshot
+	if fresh {
+		ctx, cancel := internal.ReqCtxFor(infoengine.DefaultColdBudget)
+		cr, err = internal.Info.RefreshCreditsStrict(ctx, acc)
+		cancel()
+		if err != nil {
+			return internal.JSONResp(http.StatusBadGateway, map[string]any{"ok": false, "error": "credits unavailable"})
+		}
+		// The open ledger may have been read before the first package snapshot.
+		internal.InvalidateUsageFlowCache(acc)
+	} else {
+		internal.EnsureFreshCredentialAsync(core.Dispatch(acc.Provider), acc, e.AuthIndex)
+		cr, err = cachedAccountCredits(acc, e.Disabled)
+		if err != nil {
+			view["credits_unavailable"] = true
+		}
 	}
-	if cerr == nil && cr != nil {
+	if cr != nil {
 		// Use the SAME shape as the list view: creditSnapshotView emits both
 		// percent/remain_percent and updated/updated_at. Serializing the raw
 		// CreditSnapshot struct only had "percent"/"updated", so the detail
@@ -642,7 +649,7 @@ func HandleAccountDetail(idx string) internal.ManagementResponse {
 		view["models"] = ai.Models
 	}
 	view["ui"] = internal.AccountUI(view)
-	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "account": view})
+	return internal.JSONResp(http.StatusOK, map[string]any{"ok": true, "account": view, "credits_refreshed": fresh})
 }
 
 func HandleAccountDisabled(body []byte) internal.ManagementResponse {
@@ -763,24 +770,10 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				it["refresh_account"] = true
 				it["data_refreshed_at"] = time.Now().Format(time.RFC3339)
 			}
-			var cr *core.CreditSnapshot
-			var cerr error
-			if e.Disabled {
-				// Disabled accounts are not routed: no upstream read, just the
-				// persisted last-good snapshot.
-				cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
-			} else {
-				cr, cerr = internal.Info.GetCachedCredits(acc)
-				if (cerr != nil || cr == nil) && acc.Provider != core.ProviderCodeArts {
-					// Cold cache / sustained upstream failure: keep showing the
-					// persisted last-good balance instead of dropping remain/used/size
-					// (which rendered 0). The background refresh fills the cache for
-					// the next poll.
-					cr = internal.CreditLastGoodLoad(string(acc.Provider), acc.UID)
-					cerr = nil
-				}
-			}
-			if cerr == nil && cr != nil {
+			cr, cerr := cachedAccountCredits(acc, e.Disabled)
+			if cerr != nil {
+				it["credits_unavailable"] = true
+			} else if cr != nil {
 				it["remain"] = cr.Remain
 				it["used"] = cr.Used
 				it["size"] = cr.Size
@@ -801,7 +794,9 @@ func HandleAccountsCredits() internal.ManagementResponse {
 				// carry the last-good snapshot only, so never append ledger rows
 				// from it.
 				if !e.Disabled {
-					internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages))
+					if internal.RecordCreditSnapshot(acc, e.AuthIndex, e.ID, cr.Remain, cr.Used, cr.Size, packageMaps(cr.Packages)) {
+						internal.InvalidateUsageFlowCache(acc)
+					}
 					internal.ApplySmartSchedulingFor(acc, e.AuthIndex, cr)
 				}
 				it["credit_history"] = internal.CreditHistoryFor(acc)

@@ -65,4 +65,9 @@ func TestCreditLastGoodKeepsFullySpentBalance(t *testing.T) {
 	if got == nil || got.Used != 500 || got.Size != 500 {
 		t.Fatalf("fully-spent snapshot lost: %+v", got)
 	}
+	CreditLastGoodSave(provider, uid, &core.CreditSnapshot{ConfirmedZero: true, Updated: "2026-12-26 08:00:00"})
+	CreditLastGoodSave(provider, uid, &core.CreditSnapshot{})
+	if got := CreditLastGoodLoad(provider, uid); got == nil || !got.ConfirmedZero || got.Size != 0 || got.Updated == "" {
+		t.Fatalf("confirmed zero snapshot lost: %+v", got)
+	}
 }

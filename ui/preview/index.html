@@ -2844,6 +2844,7 @@ function refreshOpenAccountModalIfSafe() {
   // (disabled/status/title) even when the body is patched in place.
   const titleEl = document.getElementById("accountModalTitle");
   if (titleEl && titleEl.textContent !== account.nickname) titleEl.textContent = account.nickname;
+  updateAccountModalRefresh(account);
   const statusEl = document.getElementById("accountModalStatus");
   if (statusEl) {
     statusEl.className = `badge ${amStatusClass(account)}`;
@@ -3196,7 +3197,10 @@ function amExpirySummary(a) {
 }
 
 function amCreditSummaryCard(a, showExpiry = true) {
-  if (a.creditsPending) return '<div class="am-card"><div class="am-empty">积分加载中</div></div>';
+  if (a.creditsPending) {
+    const message = a.disabled ? "账号已禁用，暂无积分记录" : a.creditsUnavailable ? "暂未获取到积分，将自动重试" : "积分加载中";
+    return `<div class="am-card"><div class="am-empty">${message}</div></div>`;
+  }
   const badge = a.checkin && a.checkin.done ? "今日已签到" : "每日任务";
   return `<div class="am-card"><div class="am-card-head"><div><h3 class="am-card-title">积分账户</h3><div class="am-card-sub">${a.region === "codearts" ? "CodeArts credits" : "WorkBuddy credits"}</div></div><span class="badge badge-plan">${badge}</span></div><div class="am-card-body"><div class="am-credit-hero"><div class="am-credit-big">${creditAmount(a, "remain")}<small>积分</small></div><div class="am-credit-total">总额 ${creditAmount(a, "size")}<br>已用 ${creditAmount(a, "used")}</div></div><div class="am-progress green"><i style="width:${acctUI(a).progress_width || 0}%"></i></div><div class="am-progress-meta"><span>可用 ${Number(acctUI(a).remain_percent || 0).toFixed(1)}%</span><span>更新 ${amEscape(normalizeTimeShort(a.credits.updated))}</span></div>${showExpiry ? amExpirySummary(a) : ""}</div></div>`;
 }
@@ -3572,6 +3576,12 @@ function setAccountModalTab(tab, refreshUsage = true) {
   }
 }
 
+function updateAccountModalRefresh(a) {
+  const updated = amEscape(normalizeTimeShort(a.credits.updated));
+  document.getElementById("accountModalRefresh").innerHTML = `<strong>最近刷新 ${updated}</strong>额度更新于 ${updated}`;
+  document.getElementById("accountModalFootStatus").innerHTML = `${amStatusPill(a)}<span>自动刷新已启用 · 上次刷新 ${updated}</span>`;
+}
+
 function openAccountModal(id) {
   const a = accounts.find((x) => x.id === id);
   if (!a) return;
@@ -3613,10 +3623,9 @@ function openAccountModal(id) {
     `<span class="badge badge-plan">出口 ${amEscape(a.region === "codearts" ? "CodeArts" : productLabelOf(a.product))}</span>`,
     `<span class="badge badge-plan">自动刷新已启用</span>`
   ].join("");
-  document.getElementById("accountModalRefresh").innerHTML = `<strong>最近刷新 ${amEscape(normalizeTimeShort(a.credits.updated))}</strong>额度更新于 ${amEscape(normalizeTimeShort(a.credits.updated))}`;
+  updateAccountModalRefresh(a);
   document.getElementById("accountModalTabNote").textContent = `${a.provider} · ${a.plan.name}`;
   document.getElementById("accountModalBody").innerHTML = renderAccountModalPanels(a);
-  document.getElementById("accountModalFootStatus").innerHTML = `${amStatusPill(a)}<span>自动刷新已启用 · 上次刷新 ${amEscape(normalizeTimeShort(a.credits.updated))}</span>`;
   const disableButton = document.getElementById("accountModalDisableBtn");
   disableButton.textContent = a.disabled ? "启用账号" : "禁用账号";
   disableButton.dataset.amDisable = a.id;
@@ -4203,7 +4212,7 @@ document.getElementById("activityRefreshBtn").addEventListener("click", async (e
   busy(btn, true);
   try {
     const ok = await refreshActivityData(state.growthAccountId);
-    if (ok) toast("活动数据已刷新", "积分、每日任务与成长任务已重新读取");
+    if (ok) toast("活动数据已刷新", "已重新读取活动面板，积分会自动同步");
     else toast("活动刷新失败", "未获取到最新活动数据，已保留上次结果", "err");
   } catch (err) {
     toast("活动刷新失败", err.message || String(err), "err");
@@ -4415,7 +4424,7 @@ document.getElementById("refreshAllBtn").addEventListener("click", async (e) => 
     ]);
     document.getElementById("updatedAt").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false });
     if (accountsOK && modelOK) {
-      toast("刷新完成", "账号、积分与模型数据已刷新");
+      toast("刷新完成", "账号列表与模型目录已刷新，积分会自动同步");
     } else if (accountsOK || modelOK) {
       toast("刷新部分完成", `${accountsOK ? "账号已刷新" : "账号刷新失败"}，${modelOK ? "模型已刷新" : "模型刷新失败"}`, "err");
     } else {
@@ -4442,9 +4451,20 @@ document.getElementById("creditsRefreshBtn").addEventListener("click", async (e)
   const btn = e.currentTarget;
   busy(btn, true);
   try {
-    const ok = await hydrateFromManagement(true);
-    if (ok) toast("积分已刷新", "账号积分与套餐数据已更新");
-    else toast("积分刷新失败", "未获取到最新账号数据，已保留上次结果", "err");
+    if (!await hydrateFromManagement(true)) return toast("积分刷新失败", "未获取到最新账号列表", "err");
+    const targets = activityAccounts();
+    if (!targets.length) return toast("暂无可刷新积分的账号");
+    // Limit simultaneous billing requests when many accounts are listed.
+    let next = 0, refreshed = 0;
+    const worker = async () => {
+      while (next < targets.length) {
+        const a = targets[next++];
+        if (await refreshAccountDetail(a.id, true)) refreshed++;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, targets.length) }, worker));
+    if (refreshed === targets.length) toast("积分已刷新", `已更新 ${refreshed} 个账号的积分`);
+    else toast(refreshed ? "积分刷新部分完成" : "积分刷新失败", `已更新 ${refreshed} 个账号，${targets.length - refreshed} 个账号未获取到最新积分`, "err");
   } catch (err) {
     toast("积分刷新失败", err.message || String(err), "err");
   } finally {
@@ -4676,18 +4696,7 @@ document.addEventListener("click", (e) => {
   if (action === "test-account") doTestAccount(id, btn);
   if (action === "renew-account") doRenewAccount(id, btn);
   if (action === "checkin") doCheckin(id);
-  if (action === "refresh") {
-    if (btn.dataset.refreshBusy === "1") return;
-    btn.dataset.refreshBusy = "1";
-    busy(btn, true);
-    refreshAccountDetail(id)
-      .then((ok) => {
-        if (ok) toast("已刷新", `${btn.closest(".account-card")?.querySelector(".account-name")?.textContent || "账号"} 的积分已更新`);
-        else toast("刷新失败", "未获取到最新账号详情，已保留上次结果", "err");
-      })
-      .catch((err) => toast("刷新失败", err.message || String(err), "err"))
-      .finally(() => { delete btn.dataset.refreshBusy; busy(btn, false); });
-  }
+  if (action === "refresh") return refreshAccountCredits(id, btn);
 });
 document.getElementById("accountModalClose").addEventListener("click", closeAccountModal);
 document.getElementById("accountModalDoneBtn").addEventListener("click", closeAccountModal);
@@ -4915,28 +4924,28 @@ document.getElementById("accountModalBody").addEventListener("click", async (e) 
     }
   }
 });
-document.getElementById("accountModalRefreshBtn").addEventListener("click", async (e) => {
-  const id = state.accountModalId;
-  if (!id) return;
-  const btn = e.currentTarget;
-  if (btn.dataset.refreshBusy === "1") return;
+document.getElementById("accountModalRefreshBtn").addEventListener("click", (e) => refreshAccountCredits(state.accountModalId, e.currentTarget));
+
+async function refreshAccountCredits(id, btn) {
+  if (!id || btn.dataset.refreshBusy === "1") return;
+  const a = accounts.find(item => item.id === id);
+  if (!a) return;
+  if (a.disabled) return toast("账号已禁用", "启用账号后可刷新积分", "err");
   btn.dataset.refreshBusy = "1";
   busy(btn, true);
   try {
-    const ok = await refreshAccountDetail(id);
+    const ok = await refreshAccountDetail(id, true);
     if (ok) {
-      openAccountModal(id);
-      toast("已刷新", "账号积分与额度数据已更新");
+      toast("已刷新", `${a.nickname} 的积分与额度已更新`);
     } else {
-      toast("刷新失败", "未获取到最新账号详情，已保留上次结果", "err");
+      toast("刷新失败", a.creditsPending ? "暂未获取到积分，请稍后重试" : "未获取到最新积分，已保留上次结果", "err");
     }
-  } catch (err) {
-    toast("刷新失败", err && err.message ? err.message : String(err), "err");
   } finally {
     delete btn.dataset.refreshBusy;
     busy(btn, false);
   }
-});
+}
+
 document.getElementById("accountModalDisableBtn").addEventListener("click", async (e) => {
   const id = state.accountModalId;
   const a = accounts.find((item) => item.id === id);
@@ -5960,6 +5969,10 @@ function normalizeTimeShort(v) {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function hasCreditBalance(credits) {
+  return !!credits && !credits.error && Number.isFinite(credits.remain);
+}
+
 function mapAccountItem(item, prev) {
   const credits = item.credits || {};
   const plan = item.plan || {};
@@ -5977,7 +5990,8 @@ function mapAccountItem(item, prev) {
     fileName: item.name || prev?.fileName || "",
     pendingIndex: !item.auth_index,
     credentialState: item.credential_state || prev?.credentialState || "",
-    creditsPending: !item.credits || !!item.credits.error,
+    creditsPending: !hasCreditBalance(credits),
+    creditsUnavailable: !!item.credits_unavailable || !!credits.error,
     planPending: !item.plan || !plan.name,
     checkinPending: !item.checkin || !!item.checkin.error,
     nickname: item.nickname || item.label || item.name || "WorkBuddy",
@@ -6149,7 +6163,7 @@ function mergeAccountRow(item, prev) {
       next[key + "Pending"] = prev[key + "Pending"];
     }
   }
-  if (item.credits && !item.credits.error && prev.credits && !Object.hasOwn(item.credits, "packages")) {
+  if (hasCreditBalance(item.credits) && prev.credits && !Object.hasOwn(item.credits, "packages")) {
     next.credits.packages = prev.credits.packages || [];
   }
   if (!Object.hasOwn(item, "today_consumed")) next.todayConsumed = prev.todayConsumed;
@@ -6194,24 +6208,36 @@ function applyAccountDetail(rawItem) {
   return true;
 }
 
-async function refreshAccountDetail(id) {
-  if (!hasAccountIndex(id)) return false;
+async function refreshAccountDetail(id, fresh = false) {
+  const row = accounts.find(a => a.id === id && !a.pendingIndex);
+  if (!row || (fresh && row.disabled)) return false;
   const { seq } = nextAccountRequestSeq(id);
+  let applied = false;
   try {
     const init = { credentials: "same-origin" };
-    const response = await managementFetch(`/v0/management/plugins/workbuddy/accounts/detail?auth_index=${encodeURIComponent(id)}`, init);
+    const suffix = fresh ? "&fresh=1" : "";
+    const response = await managementFetch(`/v0/management/plugins/workbuddy/accounts/detail?auth_index=${encodeURIComponent(id)}${suffix}`, init);
     if (!response.ok) return false;
     const body = await response.json();
-    if (!body || body.error) return false;
+    if (!body || body.ok === false || body.error) return false;
     if (!isCurrentAccountRequestSeq(id, seq)) return false;
     // Backend detail route returns {ok:true, account:{...}}. Unwrap it; only
     // pass the account object to mapAccountItem (passing the wrapper made every
     // field undefined and reset credits/status to zero).
     const item = body.account && typeof body.account === "object" ? body.account : body;
     if (!item || item.error || item.auth_index !== id || staleAccountVersion(body)) return false;
-    return applyAccountDetail(item);
+    if (fresh && (body.credits_refreshed !== true || !hasCreditBalance(item.credits))) return false;
+    applied = applyAccountDetail(item);
+    // A poll started before this refresh can still carry the old balance.
+    if (fresh && applied) beginRegionRequest("credits");
+    return applied;
   } catch (_) {
     return false;
+  } finally {
+    if (fresh && !applied && row.creditsPending && isCurrentAccountRequestSeq(id, seq) && accounts.includes(row)) {
+      row.creditsUnavailable = true;
+      refreshOpenAccountModalIfSafe();
+    }
   }
 }
 
@@ -6418,7 +6444,10 @@ function publishAccountChanges(changed, locate) {
   if (locate) focusAccountRow(locate);
   publishAccountRows();
   // Enrich only affected, still-present formal identities, after committing the views.
-  for (const id of changed) if (hasAccountIndex(id)) void refreshAccountDetail(id);
+  for (const id of changed) {
+    const row = accounts.find(a => a.id === id && !a.pendingIndex);
+    if (row) void refreshAccountDetail(id, row.creditsPending && !row.disabled && row.credentialState !== "pending_verify");
+  }
   // The previous schedule read belongs to the old epoch. Refresh once per batch.
   if (accounts.some(a => !a.pendingIndex)) void hydrateAutoClaim();
 }
@@ -6684,8 +6713,23 @@ async function syncAccountCredits() {
           refreshOpenAccountModalIfSafe();
         }
       }
-      if (item.remain !== undefined || item.used !== undefined || item.size !== undefined) {
-        if (account.creditsPending) { account.creditsPending = false; changed = true; }
+      if (item.credits_unavailable && account.creditsPending && !account.creditsUnavailable) {
+        account.creditsUnavailable = true;
+        changed = true;
+      }
+      if (hasCreditBalance(item)) {
+        if (account.creditsPending) {
+          account.creditsPending = false;
+          account.creditsUnavailable = false;
+          invalidateAccountUsage(item.auth_index);
+          changed = true;
+        }
+        const timestamp = item.updated_at ?? item.updated;
+        const updated = timestamp ? normalizeTimeShort(timestamp) : account.credits.updated;
+        if (updated !== account.credits.updated) {
+          account.credits.updated = updated;
+          changed = true;
+        }
         const remain = Number(item.remain) || 0;
         const used = Number(item.used) || 0;
         const size = Number(item.size) || 0;
@@ -6700,7 +6744,6 @@ async function syncAccountCredits() {
           account.credits.size = size;
           account.credits.percent = percent;
           account.credits.usedPercent = usedPercent;
-          account.credits.updated = (item.updated_at ?? item.updated) ? normalizeTimeShort(item.updated_at ?? item.updated) : account.credits.updated;
           changed = true;
         }
         // Package detail (expiry, per-package breakdown) also drives the credit
@@ -6848,7 +6891,8 @@ async function syncAccountCredits() {
   } catch (_) {
     // transient host error
   } finally {
-    if (isCurrentRegionRequest("credits", seq)) creditSyncInFlight = false;
+    // Only one poll can run at a time, even if a manual refresh supersedes it.
+    creditSyncInFlight = false;
   }
 }
 
